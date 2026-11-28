@@ -294,6 +294,11 @@ void Model::load_cards(bool first) {
   if (df_on_)
     for (auto &card : cards_) load_dflash(*card);
   load_experts(first);
+  if (tmax_ && !cards_.empty() && cards_[0]->pc && cards_[0]->pc->wp) {
+    big_ok_ = big_self_check();
+    std::fprintf(stderr, "engine: big tile %s (check against gemm_f16)\n", big_ok_ ? "on" : "off");
+    std::fflush(stderr);
+  }
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
@@ -1184,6 +1189,77 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
     info_.arena_bytes += 2 * eg + ed;
   }
   return hl;
+}
+
+// The big tile against gemm_f16, bit for bit, on this driver: a driver that gets the shape or the packed layout wrong
+// is caught at load, and the plain path stays for the process.
+bool Model::big_self_check() {
+  struct Form {
+    uint32_t T, N, K;
+    bool bf;
+  };
+  bool ok = true;
+  const uint32_t c = 0, zero = 0;
+  // The shapes the prompt path's big calls take once the gates go by shape alone: the plain ones and the tails of N
+  // and rows that are not multiples of 128 (core/tests/gemm_test.cpp has the larger shapes).
+  for (const Form f : {Form{32, 128, 256, false}, Form{40, 324, 64, false}, Form{37, 513, 320, true},
+                       Form{64, 320, 256, false}}) {
+    const uint32_t ks = f.K / 16, nbw = (f.N + 7) / 8, nbx = (f.T + 7) / 8;
+    const uint64_t wg = (uint64_t)((f.N + 127) / 128) * 16, xg = (uint64_t)((f.T + 127) / 128) * 16;
+    ze::List L(*rt_, c, ze::List::immediate);
+    std::vector<uint16_t> W((size_t)f.N * f.K), X((size_t)f.T * f.K);
+    const uint16_t base = f.bf ? 0x3f80 : 0x3c00;
+    for (size_t i = 0; i < W.size(); i++) W[i] = (uint16_t)(base + (i % 13));
+    for (size_t i = 0; i < X.size(); i++) X[i] = (uint16_t)(base + (i % 7));
+    auto *dW = static_cast<uint16_t *>(rt_->alloc_device(c, W.size() * 2));
+    auto *dX = static_cast<uint16_t *>(rt_->alloc_device(c, X.size() * 2));
+    auto *dT = static_cast<uint32_t *>(rt_->alloc_host(4));
+    const size_t n = (size_t)f.T * f.N;
+    auto *dRef = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
+    auto *dR2 = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
+    auto *dY = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
+    auto *dY2 = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
+    auto *dWp = static_cast<uint32_t *>(rt_->alloc_device(c, wg * ks * 64 * 4 + (64u << 10)));
+    auto *dXp = static_cast<uint32_t *>(rt_->alloc_device(c, xg * ks * 64 * 4 + (64u << 10)));
+    *dT = f.T;
+    L.copy(dW, W.data(), W.size() * 2);
+    L.copy(dX, X.data(), X.size() * 2);
+    L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
+             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, 1u, zero, 1.0f, dR2, zero},
+             (f.N + 127) / 128, (f.T + 63) / 64, 1, 64);
+    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, nbw * ks * 8, 1, 1, 8, 1, 1);
+    L.launch(kernel(c, "pack", "pack_a"), {dX, f.T, f.K, f.K, ks, dXp}, nbx * ks * 8, 1, 1, 8, 1, 1);
+    L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
+             {dWp, dXp, f.N, f.K, dT, dY, f.N, 1u, zero, 1.0f, (f.N + 127) / 128, dY2, f.T},
+             ((f.N + 127) / 128) * ((f.T + 127) / 128), 1, 1, 32, 4, 1);
+    L.synchronize();
+    auto *h0 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
+    auto *h1 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
+    auto *h3 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
+    L.copy(h0, dRef, n * 2);
+    L.copy(h1, dY, n * 2);
+    L.copy(h3, dY2, n * 2);
+    L.synchronize();
+    size_t bad = 0, bad2 = 0;
+    for (size_t i = 0; i < n; i++) bad += h0[i] != h1[i], bad2 += h1[i] != h3[i];
+    if (bad || bad2)
+      std::fprintf(stderr, "engine: big tile self-check T %u N %u K %u %s: %zu differ, %zu in Y2\n", f.T, f.N, f.K,
+                   f.bf ? "bf16" : "f16", bad, bad2);
+    ok = ok && bad == 0 && bad2 == 0;
+    rt_->free(h0);
+    rt_->free(h1);
+    rt_->free(h3);
+    rt_->free(dW);
+    rt_->free(dX);
+    rt_->free(dT);
+    rt_->free(dRef);
+    rt_->free(dR2);
+    rt_->free(dY);
+    rt_->free(dY2);
+    rt_->free(dWp);
+    rt_->free(dXp);
+  }
+  return ok;
 }
 
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.

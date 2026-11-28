@@ -6,6 +6,14 @@ engine_add_kernel_module(common SOURCE kernels/common.cl)
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
 engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread)
+# Alchemist's prompt products at a 128 x 128 work-group tile through local memory (kernels/gemm_big.cl), and their
+# operands in the DPAS layout (kernels/pack.cl).
+engine_add_kernel_module(gemm_big SOURCE kernels/gemm_big_absent.cl SOURCE_HPG kernels/gemm_big.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread)
+engine_add_kernel_module(gemm_big_bf16 SOURCE kernels/gemm_big_absent.cl SOURCE_HPG kernels/gemm_big.cl
+                         OPTIONS -DBIG_BF16 -cl-intel-256-GRF-per-thread)
+engine_add_kernel_module(pack SOURCE kernels/pack_absent.cl SOURCE_HPG kernels/pack.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_bf16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -DBF16 -cl-intel-256-GRF-per-thread)
 # bf16 with tiles of 4 tokens, for the prompt's products whose K or N is short (kernels/gemm.cl).
