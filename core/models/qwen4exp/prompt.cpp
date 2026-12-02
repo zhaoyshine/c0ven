@@ -14,6 +14,7 @@
 #include <exception>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "models/qwen4exp/model_impl.h"
 
@@ -160,11 +161,52 @@ void Model::load_prompt(Card &card) {
   P.ub = u16(T * shape_.embd);
   P.pv = f32(T * shape_.embd);
   P.gates = f32(T * shape_.hc);
-  uint64_t w16 = 0;
+  uint64_t w16 = 0, pk_w = 0, pk_x = 0;
+  // The big tile reads whole 128-row tiles of the packed operands: a matrix's rows are rounded up to that tile, so a
+  // shape whose N or rows are not a multiple of 128 still reads within its allocation (kernels/gemm_big.cl's stage).
+  auto packed_rows = [](uint64_t rows) { return (rows + 127) / 128 * 16; };
   for (auto &L : card.layers)
-    for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down})
+    for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down}) {
       w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
+      const uint64_t ks = (m->K + 15) / 16;
+      pk_w = std::max<uint64_t>(pk_w, packed_rows(m->rows) * ks * 64);
+      pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);  // the activation tile's words
+    }
+  // The hyper-connections' and the PLE module's products (gemm's other calls): their rows by K.
+  for (const uint64_t ks : {(uint64_t)(shape_.hc_dim() + 15) / 16, (uint64_t)(shape_.hc_lr + 15) / 16,
+                            (uint64_t)(shape_.embd + 15) / 16}) {
+    const uint64_t rows = ks * 16 == shape_.hc_dim() ? shape_.hc_lr + shape_.hc : shape_.hc_dim();
+    pk_w = std::max<uint64_t>(pk_w, packed_rows(rows) * ks * 64);
+    pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
+  }
   P.w16 = u16(w16);
+  if (rt_->cards()[card.c].ip_version >> 22 == 12 && ((rt_->cards()[card.c].ip_version >> 14) & 0xff) == 55) {
+    // Alchemist's xe can hand a large buffer two virtual pages of one physical page: allocate, fill, read back.
+    auto checked = [&](uint64_t bytes) -> uint8_t * {
+      const uint32_t pat = 0xA5C3A5C3u;
+      for (int t = 0; t < 4; t++) {
+        uint8_t *p = dev(bytes);
+        card.up->fill(p, &pat, 4, bytes);
+        card.up->synchronize();
+        std::vector<uint32_t> back(bytes / 4);
+        card.up->copy(back.data(), p, bytes);
+        card.up->synchronize();
+        bool ok = true;
+        for (size_t i = 0; i < back.size() && ok; i++) ok = back[i] == pat;
+        if (ok) return p;
+        std::fprintf(stderr, "engine: card %u: a %.1f MiB buffer read back wrong; allocating again\n", card.c,
+                     bytes / 1048576.0);
+        rt_->free(p);
+      }
+      return dev(bytes);
+    };
+    P.wp = reinterpret_cast<uint32_t *>(checked(pk_w * 4 + (64u << 10)));
+    P.wcap = pk_w;
+    // The chunk's packed activations, apart from the plain path's dequantised weights: K of a hyper-connection's
+    // product can be hc_dim, whose packed tokens outgrow any dense weight's buffer.
+    P.xp = reinterpret_cast<uint32_t *>(checked(pk_x * 4 + (64u << 10)));
+    P.xcap = pk_x;
+  }
   if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
     const uint32_t z = 0;
     P.prof = u32(shape_.layers * shape_.experts);
@@ -462,6 +504,28 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
+    // Alchemist: the operands to the DPAS layout and the 128 x 128 tile (kernels/gemm_big.cl), the same sums as
+    // gemm's. Where the packed copy does not fit the chunk's buffers, the plain loop stays. N and rows need not be
+    // multiples of the tile: the epilogue masks what lies outside them and the packed operands are read in whole
+    // 128-row tiles.
+    const uint32_t ks = K / 16;
+    const uint64_t ww = (uint64_t)((N + 127) / 128) * 16 * ks * 64;
+    const uint64_t xw = (uint64_t)((rows + 127) / 128) * 16 * ks * 64;
+    const bool big = big_ok_ && P.wp && P.xp && ww <= P.wcap && xw <= P.xcap && K % 32 == 0 && rows > 0 &&
+                     (rt_->cards()[c].ip_version >> 22) == 12 && ((rt_->cards()[c].ip_version >> 14) & 0xff) == 55;
+    if (big) {
+      const std::string tag = " " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(rows);
+      if (opt_.trace) L.label(std::string("pack_b") + tag);
+      L.launch(kernel(c, "pack", "pack_b"), {W, N, K, ks, P.wp}, ((N + 7) / 8) * ks * 8, 1, 1, 8, 1, 1);
+      if (opt_.trace) L.label(std::string("pack_a") + tag);
+      L.launch(kernel(c, "pack", "pack_a"), {x, rows, K, ldx, ks, P.xp}, ((rows + 7) / 8) * ks * 8, 1, 1, 8, 1, 1);
+      const uint32_t nblk = (N + 127) / 128, mblk = (rows + 127) / 128;
+      if (opt_.trace) L.label(std::string("gemm_big_p") + tag);
+      L.launch(kernel(c, bf16 ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
+               {P.wp, P.xp, N, K, n, y, ldy, yhalf ? 1u : 0u, mode, scale, nblk, y2, rows}, nblk * mblk, 1, 1, 32, 4, 1,
+               sig);
+      return;
+    }
     const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
     L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
              (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
@@ -472,6 +536,25 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     std::string mod = std::string("qgemm_") + ggml_type_label(m.type);
     for (auto &ch : mod) ch = (char)std::tolower(ch);
     const uint32_t units = m.K / 32;
+    // Alchemist: dequantised straight into the packed layout and multiplied by the big tile (kernels/gemm_big.cl).
+    const uint32_t kstep = m.K / 16;
+    const uint64_t ww = (uint64_t)((m.rows + 127) / 128) * 16 * kstep * 64;
+    const uint64_t xw = (uint64_t)((T + 127) / 128) * 16 * kstep * 64;
+    const bool big = P.wp && P.xp && big_ok_ && T > 0 && ww <= P.wcap && xw <= P.xcap && m.K % 32 == 0;
+    if (big) {
+      const uint32_t nbx = (T + 7) / 8, nblk = (m.rows + 127) / 128, mblk = (T + 127) / 128;
+      const std::string tag = " " + std::to_string(m.rows) + "x" + std::to_string(m.K) + " T" + std::to_string(T);
+      if (opt_.trace) L.label(std::string("dequant_f16_p") + tag);
+      L.launch(kernel(c, mod, "dequant_f16_p"), {m.p, m.rows, m.bpr, zero, units, P.wp, kstep, card.grids},
+               ((m.rows + 7) / 8) * units * 8, 1, 1, 8, 1, 1);
+      if (opt_.trace) L.label(std::string("pack_a") + tag);
+      L.launch(kernel(c, "pack", "pack_a"), {x, T, m.K, ldx, kstep, P.xp}, nbx * kstep * 8, 1, 1, 8, 1, 1);
+      if (opt_.trace) L.label(std::string("gemm_big_p") + tag);
+      L.launch(kernel(c, "gemm_big", "gemm_big_p"),
+               {P.wp, P.xp, m.rows, m.K, &pplan_->n, y, ldy, yhalf ? 1u : 0u, 0u, 1.0f, nblk, y2, T},
+               nblk * mblk, 1, 1, 32, 4, 1, sig);
+      return;
+    }
     L.launch(kernel(c, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
              (m.rows * units + 63) / 64, 1, 1, 64);
     gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2);
