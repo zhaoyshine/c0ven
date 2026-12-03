@@ -172,10 +172,15 @@ void Model::load_prompt(Card &card) {
       pk_w = std::max<uint64_t>(pk_w, packed_rows(m->rows) * ks * 64);
       pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);  // the activation tile's words
     }
-  // The hyper-connections' and the PLE module's products (gemm's other calls): their rows by K.
-  for (const uint64_t ks : {(uint64_t)(shape_.hc_dim() + 15) / 16, (uint64_t)(shape_.hc_lr + 15) / 16,
-                            (uint64_t)(shape_.embd + 15) / 16}) {
-    const uint64_t rows = ks * 16 == shape_.hc_dim() ? shape_.hc_lr + shape_.hc : shape_.hc_dim();
+  // The hyper-connections', the PLE module's and the indexer's products (gemm's other calls): their rows by K.
+  for (const auto &[rows, K] : {std::pair<uint64_t, uint64_t>{shape_.hc_lr + shape_.hc, shape_.hc_dim()},
+                                {shape_.hc_dim(), shape_.hc_lr},
+                                {shape_.hc_dim(), shape_.embd},
+                                {shape_.embd, shape_.embd},
+                                {2ull * card.nvh, shape_.embd},
+                                {(uint64_t)(shape_.idx_h + 1) * shape_.idx_d, shape_.embd},
+                                {(uint64_t)shape_.experts + 1, shape_.embd}}) {
+    const uint64_t ks = (K + 15) / 16;
     pk_w = std::max<uint64_t>(pk_w, packed_rows(rows) * ks * 64);
     pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
   }
@@ -503,15 +508,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
-    if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
     // Alchemist: the operands to the DPAS layout and the 128 x 128 tile (kernels/gemm_big.cl), the same sums as
     // gemm's. Where the packed copy does not fit the chunk's buffers, the plain loop stays. N and rows need not be
-    // multiples of the tile: the epilogue masks what lies outside them and the packed operands are read in whole
-    // 128-row tiles.
+    // multiples of the tile: the epilogue masks what lies outside them and the stage fills the groups past the packed
+    // rows with zero.
     const uint32_t ks = K / 16;
     const uint64_t ww = (uint64_t)((N + 127) / 128) * 16 * ks * 64;
     const uint64_t xw = (uint64_t)((rows + 127) / 128) * 16 * ks * 64;
-    const bool big = big_ok_ && P.wp && P.xp && ww <= P.wcap && xw <= P.xcap && K % 32 == 0 && rows > 0 &&
+    const bool big = P.big_ok && P.wp && P.xp && ww <= P.wcap && xw <= P.xcap && K % 32 == 0 && rows > 0 &&
                      (rt_->cards()[c].ip_version >> 22) == 12 && ((rt_->cards()[c].ip_version >> 14) & 0xff) == 55;
     if (big) {
       const std::string tag = " " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(rows);
@@ -526,6 +530,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                sig);
       return;
     }
+    if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
     const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
     L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
              (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
@@ -540,7 +545,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint32_t kstep = m.K / 16;
     const uint64_t ww = (uint64_t)((m.rows + 127) / 128) * 16 * kstep * 64;
     const uint64_t xw = (uint64_t)((T + 127) / 128) * 16 * kstep * 64;
-    const bool big = P.wp && P.xp && big_ok_ && T > 0 && ww <= P.wcap && xw <= P.xcap && m.K % 32 == 0;
+    const bool big = P.wp && P.xp && P.big_ok && T > 0 && ww <= P.wcap && xw <= P.xcap && m.K % 32 == 0;
     if (big) {
       const uint32_t nbx = (T + 7) / 8, nblk = (m.rows + 127) / 128, mblk = (T + 127) / 128;
       const std::string tag = " " + std::to_string(m.rows) + "x" + std::to_string(m.K) + " T" + std::to_string(T);

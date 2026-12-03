@@ -144,13 +144,17 @@ __attribute__((intel_reqd_sub_group_size(SG8))) __kernel void gemm_big_p(
 #define BIGP_STAGE(buf, k0)                                                                       \
   {                                                                                               \
     for (uint u = sid; u < BAW / 64; u += nsg) {                                                  \
-      const uint tg = u / BKA, kb = u % BKA;                                                      \
-      const uint8 v = intel_sub_group_block_read8(Xp + ((size_t)(m0 / 8 + tg) * ksteps + (k0) / 16 + kb) * 64); \
+      const uint tg = u / BKA, kb = u % BKA, ga = m0 / 8 + tg;                                    \
+      const uint8 v = ga < mag_a                                                                    \
+                          ? intel_sub_group_block_read8(Xp + ((size_t)min(ga, mag_a - 1) * ksteps + (k0) / 16 + kb) * 64) \
+                          : (uint8)(0);                                                           \
       intel_sub_group_block_write8(la[buf] + u * 64, v);                                \
     }                                                                                             \
     for (uint u = sid; u < BBW / 64; u += nsg) {                                                  \
-      const uint cg = u / BKA, kb = u % BKA;                                                      \
-      const uint8 v = intel_sub_group_block_read8(Wp + ((size_t)(n0 / 8 + cg) * ksteps + (k0) / 16 + kb) * 64); \
+      const uint cg = u / BKA, kb = u % BKA, gb = n0 / 8 + cg;                                    \
+      const uint8 v = gb < mag_b                                                                    \
+                          ? intel_sub_group_block_read8(Wp + ((size_t)min(gb, mag_b - 1) * ksteps + (k0) / 16 + kb) * 64) \
+                          : (uint8)(0);                                                           \
       intel_sub_group_block_write8(lb[buf] + u * 64, v);                                \
     }                                                                                             \
   }

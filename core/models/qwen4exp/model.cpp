@@ -294,11 +294,14 @@ void Model::load_cards(bool first) {
   if (df_on_)
     for (auto &card : cards_) load_dflash(*card);
   load_experts(first);
-  if (tmax_ && !cards_.empty() && cards_[0]->pc && cards_[0]->pc->wp) {
-    big_ok_ = big_self_check();
-    std::fprintf(stderr, "engine: big tile %s (check against gemm_f16)\n", big_ok_ ? "on" : "off");
-    std::fflush(stderr);
-  }
+  if (tmax_)
+    for (auto &card : cards_)
+      if (card->pc && card->pc->wp) {
+        card->pc->big_ok = big_self_check(card->c);
+        std::fprintf(stderr, "engine: card %u: big tile %s (check against gemm_f16)\n", card->c,
+                     card->pc->big_ok ? "on" : "off");
+        std::fflush(stderr);
+      }
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
@@ -1191,15 +1194,15 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   return hl;
 }
 
-// The big tile against gemm_f16, bit for bit, on this driver: a driver that gets the shape or the packed layout wrong
-// is caught at load, and the plain path stays for the process.
-bool Model::big_self_check() {
+// The big tile against gemm_f16, bit for bit, on this card's driver: a driver that gets the shape or the packed layout
+// wrong is caught at load, and the plain path stays for the card.
+bool Model::big_self_check(uint32_t c) {
   struct Form {
     uint32_t T, N, K;
     bool bf;
   };
   bool ok = true;
-  const uint32_t c = 0, zero = 0;
+  const uint32_t zero = 0;
   // The shapes the prompt path's big calls take once the gates go by shape alone: the plain ones and the tails of N
   // and rows that are not multiples of 128 (core/tests/gemm_test.cpp has the larger shapes).
   for (const Form f : {Form{32, 128, 256, false}, Form{40, 324, 64, false}, Form{37, 513, 320, true},

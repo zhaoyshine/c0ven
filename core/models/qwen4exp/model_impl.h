@@ -319,6 +319,7 @@ struct Model::PromptCard {
   // layout, kernels/pack.cl. wp holds the largest dense matrix; xp the chunk's activations.
   uint32_t *wp = nullptr, *xp = nullptr;
   uint64_t wcap = 0, xcap = 0;  // their words
+  bool big_ok = false;          // the tile passed the self-check on this card's driver
   uint32_t *prof = nullptr;  // [layer][expert] rows routed, with Options::profile_routing (card 0)
   // The experts the cards do not cache, streamed in on the copy engine: two layers' worth, used in turn.
   uint8_t *stage = nullptr;
