@@ -1,0 +1,644 @@
+#include "prof/prof.h"
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <unwind.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cxxabi.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "prof/ring.h"
+
+namespace engine::prof {
+namespace {
+
+constexpr size_t kMaxDepth = 64;
+constexpr uint64_t kLostNone = UINT64_MAX;
+constexpr uint32_t kCards = 8;
+
+const char *cat_name(uint16_t c) {
+  switch (static_cast<Cat>(c)) {
+    case Cat::kRequest: return "request";
+    case Cat::kQueue: return "queue";
+    case Cat::kPlan: return "plan";
+    case Cat::kPrompt: return "prompt";
+    case Cat::kDecode: return "decode";
+    case Cat::kDraft: return "draft";
+    case Cat::kLayer: return "layer";
+    case Cat::kKernel: return "kernel";
+    case Cat::kCopy: return "copy";
+    case Cat::kCpuExpert: return "cpu.expert";
+    case Cat::kCpuPool: return "cpu.pool";
+    case Cat::kSwap: return "swap";
+    case Cat::kIo: return "io";
+    case Cat::kNgram: return "ngram";
+    case Cat::kLoad: return "load";
+    case Cat::kSync: return "sync";
+    case Cat::kControl: return "control";
+    case Cat::kSample: return "sample";
+    case Cat::kGpuGap: return "gpu.gap";
+  }
+  return "other";
+}
+
+struct CardClock {
+  uint64_t timer_hz = 0;
+  uint64_t mask = UINT64_MAX;
+  int64_t offset_ns = 0;
+  int64_t error_ns = 0;
+  std::string source;
+};
+
+struct ThreadState {
+  ThreadState(size_t cap, uint16_t s) : ring(cap), slot(s) {}
+
+  Ring<Record> ring;
+  Ring<StackSample> samples{1024};
+  uint16_t slot = 0;
+  uint64_t seq = 0;
+  size_t depth = 0;
+  uint64_t stack[kMaxDepth] = {};
+  Context ctx;
+  uint32_t tid = 0;
+  pthread_t thread{};
+  std::atomic<bool> alive{true};
+  std::atomic<uint64_t> lost_samples{0};
+  std::unique_ptr<char[]> alt_stack;
+  char name[16] = {};
+
+  uint64_t begin(uint64_t *parent, uint16_t *flags) {
+    const uint64_t id = (static_cast<uint64_t>(slot) << 48) | (++seq);
+    *parent = depth ? stack[depth - 1] : 0;
+    *flags = 0;
+    if (depth < kMaxDepth)
+      stack[depth++] = id;
+    else
+      *flags |= kDepthOverflow;
+    return id;
+  }
+
+  uint64_t leaf(uint64_t *parent) {
+    const uint64_t id = (static_cast<uint64_t>(slot) << 48) | (++seq);
+    *parent = depth ? stack[depth - 1] : 0;
+    return id;
+  }
+
+  void note_lost(uint64_t id) {
+    uint64_t first = lost_first.load(std::memory_order_relaxed);
+    while (id < first && !lost_first.compare_exchange_weak(first, id, std::memory_order_relaxed)) {
+    }
+    uint64_t last = lost_last.load(std::memory_order_relaxed);
+    while (id > last && !lost_last.compare_exchange_weak(last, id, std::memory_order_relaxed)) {
+    }
+    lost_count.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void emit(Record &r) {
+    r.thread_slot = slot;
+    if (!ring.try_push(r)) note_lost(r.id);
+  }
+
+  std::atomic<uint64_t> lost_first{kLostNone};
+  std::atomic<uint64_t> lost_last{0};
+  std::atomic<uint64_t> lost_count{0};
+};
+
+struct Profiler {
+  std::atomic<bool> on{false};
+  std::atomic<bool> stopping{false};
+  Config cfg;
+  std::mutex mu;  // threads, start/stop
+  std::condition_variable cv;
+  std::vector<std::shared_ptr<ThreadState>> threads;
+  std::atomic<uint16_t> next_slot{1};
+
+  std::mutex name_mu;
+  std::unordered_map<std::string, uint32_t> name_ids;
+  std::vector<std::string> names{std::string()};
+
+  std::mutex ctl_mu;
+  std::vector<std::string> ctl;
+
+  std::mutex clock_mu;
+  CardClock clocks[kCards];
+
+  std::thread writer;
+  std::thread sampler;
+  FILE *f = nullptr;
+  std::string buf;
+  std::atomic<uint64_t> bytes{0};
+  std::atomic<uint64_t> spans{0};
+  std::atomic<uint64_t> samples{0};
+  std::atomic<uint64_t> dropped{0};
+  std::atomic<uint64_t> lost{0};
+  uint64_t started_ns = 0;
+  std::atomic<uint64_t> files{0};
+  std::string base_path;
+  bool failed = false;
+  std::unordered_set<uint16_t> seen_threads;
+
+  std::string name_of(uint32_t id) {
+    std::lock_guard<std::mutex> lk(name_mu);
+    return id < names.size() ? names[id] : std::string();
+  }
+
+  uint32_t intern_name(const char *s) {
+    if (!s || !*s) return 0;
+    std::lock_guard<std::mutex> lk(name_mu);
+    auto it = name_ids.find(s);
+    if (it != name_ids.end()) return it->second;
+    const uint32_t id = static_cast<uint32_t>(names.size());
+    names.emplace_back(s);
+    name_ids.emplace(names.back(), id);
+    return id;
+  }
+};
+
+Profiler &profiler() {
+  static Profiler p;
+  return p;
+}
+
+thread_local ThreadState *tls_state = nullptr;
+
+struct TlsHolder {
+  std::shared_ptr<ThreadState> state;
+  ~TlsHolder() {
+    if (state) state->alive.store(false, std::memory_order_relaxed);
+  }
+};
+thread_local TlsHolder tls_holder;
+
+struct UnwindBuf {
+  StackSample *sample;
+};
+
+_Unwind_Reason_Code unwind_cb(struct _Unwind_Context *ctx, void *p) {
+  auto *b = static_cast<UnwindBuf *>(p);
+  const uintptr_t ip = _Unwind_GetIP(ctx);
+  if (ip && b->sample->n < 32) b->sample->pc[b->sample->n++] = ip;
+  return _URC_NO_REASON;
+}
+
+void on_sigprof(int, siginfo_t *, void *uctx) {
+  ThreadState *ts = tls_state;
+  if (!ts || !ts->alive.load(std::memory_order_relaxed)) return;
+  StackSample s;
+  s.id = (static_cast<uint64_t>(ts->slot) << 48) | (++ts->seq);
+  s.trace = ts->ctx.trace, s.plan = ts->ctx.plan, s.slot = ts->ctx.slot, s.thread_slot = ts->slot;
+  if (auto *uc = static_cast<ucontext_t *>(uctx)) s.pc[s.n++] = uc->uc_mcontext.gregs[REG_RIP];
+  UnwindBuf b{&s};
+  _Unwind_Backtrace(unwind_cb, &b);
+  if (!ts->samples.try_push(s)) ts->lost_samples.fetch_add(1, std::memory_order_relaxed);
+}
+
+ThreadState &state() {
+  if (!tls_holder.state) {
+    Profiler &p = profiler();
+    auto ts = std::make_shared<ThreadState>(p.cfg.ring_records, p.next_slot.fetch_add(1));
+    ts->tid = static_cast<uint32_t>(::syscall(SYS_gettid));
+    ts->thread = pthread_self();
+    pthread_getname_np(pthread_self(), ts->name, sizeof ts->name);
+    if (p.cfg.stacks) {
+      ts->alt_stack = std::make_unique<char[]>(1 << 16);
+      stack_t ss{};
+      ss.ss_sp = ts->alt_stack.get();
+      ss.ss_size = 1 << 16;
+      ss.ss_flags = 0;
+      sigaltstack(&ss, nullptr);
+    }
+    tls_state = ts.get();
+    tls_holder.state = ts;
+    std::lock_guard<std::mutex> lk(p.mu);
+    p.threads.push_back(std::move(ts));
+  }
+  return *tls_holder.state;
+}
+
+void json_escape(std::string &out, const std::string &s) {
+  out += '"';
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char b[8];
+          std::snprintf(b, sizeof b, "\\u%04x", c);
+          out += b;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  out += '"';
+}
+
+void append_flags(std::string &out, uint16_t flags) {
+  if (!flags) return;
+  out += ",\"flags\":[";
+  bool first = true;
+  const std::pair<uint16_t, const char *> all[] = {{static_cast<uint16_t>(kGpu), "gpu"},
+                                                   {static_cast<uint16_t>(kOrphan), "orphan"},
+                                                   {static_cast<uint16_t>(kDepthOverflow), "depth_overflow"},
+                                                   {static_cast<uint16_t>(kTruncated), "truncated"},
+                                                   {static_cast<uint16_t>(kExplicitParent), "explicit_parent"}};
+  for (const auto &[bit, name] : all) {
+    if (!(flags & bit)) continue;
+    if (!first) out += ',';
+    out += '"';
+    out += name;
+    out += '"';
+    first = false;
+  }
+  out += ']';
+}
+
+std::string demangle(const char *name) {
+  if (!name) return {};
+  int status = 0;
+  char *out = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+  if (status != 0 || !out) return name;
+  std::string s(out);
+  std::free(out);
+  return s;
+}
+
+void append_sample(std::string &out, const StackSample &s) {
+  char head[192];
+  std::snprintf(head, sizeof head,
+                "{\"event\":\"sample\",\"id\":%llu,\"trace\":%llu,\"plan\":%u,\"slot\":%d,\"tid\":%u,\"stack\":[",
+                static_cast<unsigned long long>(s.id), static_cast<unsigned long long>(s.trace),
+                static_cast<unsigned>(s.plan), s.slot == UINT32_MAX ? -1 : static_cast<int>(s.slot),
+                static_cast<unsigned>(s.thread_slot));
+  out += head;
+  for (uint16_t i = 0; i < s.n; i++) {
+    if (i) out += ',';
+    char pc[40];
+    std::snprintf(pc, sizeof pc, "{\"pc\":\"0x%llx\"", static_cast<unsigned long long>(s.pc[i]));
+    out += pc;
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void *>(s.pc[i]), &info) && info.dli_sname && *info.dli_sname) {
+      out += ",\"sym\":";
+      json_escape(out, demangle(info.dli_sname));
+    }
+    out += '}';
+  }
+  out += "]}\n";
+}
+
+}  // namespace
+
+bool active() { return profiler().on.load(std::memory_order_relaxed); }
+bool gpu_on() { return active() && profiler().cfg.gpu != 0; }
+const Config &config() { return profiler().cfg; }
+
+uint64_t now_ns() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+}
+
+uint32_t intern(const char *name) { return profiler().intern_name(name); }
+
+Context context() {
+  if (!active()) return {};
+  return state().ctx;
+}
+
+uint64_t current_span() {
+  if (!active()) return 0;
+  ThreadState &s = state();
+  return s.depth ? s.stack[s.depth - 1] : 0;
+}
+
+ContextGuard::ContextGuard(uint64_t trace, uint32_t slot, uint32_t plan) {
+  on_ = active();
+  if (!on_) return;
+  ThreadState &s = state();
+  saved_ = s.ctx;
+  s.ctx = {trace, slot, plan};
+}
+
+ContextGuard::~ContextGuard() {
+  if (on_) state().ctx = saved_;
+}
+
+Scope::Scope(uint32_t name, Cat cat, uint64_t a0, uint64_t a1) {
+  on_ = active();
+  if (!on_) return;
+  name_ = name, cat_ = cat, a0_ = a0, a1_ = a1;
+  ThreadState &s = state();
+  start_ = now_ns();
+  trace_ = s.ctx.trace, slot_ = s.ctx.slot, plan_ = s.ctx.plan;
+  id_ = s.begin(&parent_, &flags_);
+}
+
+Scope::Scope(uint32_t name, Cat cat, uint64_t start_ns, uint64_t end_ns, uint64_t a0, uint64_t a1) {
+  if (!active()) return;
+  ThreadState &s = state();
+  Record r;
+  r.id = s.leaf(&r.parent);
+  r.trace = s.ctx.trace, r.slot = s.ctx.slot, r.plan = s.ctx.plan;
+  r.name = name, r.cat = static_cast<uint16_t>(cat);
+  r.start_ns = start_ns, r.dur_ns = end_ns > start_ns ? end_ns - start_ns : 0;
+  r.arg0 = a0, r.arg1 = a1;
+  s.emit(r);
+}
+
+Scope::~Scope() {
+  if (!on_) return;
+  ThreadState &s = state();
+  if (s.depth) s.depth--;
+  Record r;
+  r.id = id_, r.parent = parent_;
+  r.trace = trace_, r.slot = slot_, r.plan = plan_;
+  r.name = name_, r.cat = static_cast<uint16_t>(cat_), r.flags = flags_;
+  r.start_ns = start_;
+  const uint64_t end = now_ns();
+  r.dur_ns = end > start_ ? end - start_ : 0;
+  r.arg0 = a0_, r.arg1 = a1_;
+  s.emit(r);
+}
+
+void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint64_t dur_ns, uint64_t a0, uint64_t a1,
+                uint64_t trace, uint32_t slot, uint32_t plan) {
+  if (!active()) return;
+  ThreadState &s = state();
+  Record r;
+  r.id = s.leaf(&r.parent);
+  r.parent = parent;
+  r.flags |= kExplicitParent;
+  r.trace = trace, r.slot = slot, r.plan = plan;
+  r.name = name, r.cat = static_cast<uint16_t>(cat);
+  r.start_ns = start_ns, r.dur_ns = dur_ns, r.arg0 = a0, r.arg1 = a1;
+  s.emit(r);
+}
+
+void gpu_clock(uint32_t card, uint64_t timer_hz, uint64_t mask, int64_t offset_ns, int64_t error_ns,
+               const char *source) {
+  Profiler &p = profiler();
+  if (!p.on.load(std::memory_order_relaxed) || card >= kCards) return;
+  {
+    std::lock_guard<std::mutex> lk(p.clock_mu);
+    p.clocks[card] = {timer_hz, mask, offset_ns, error_ns, source ? source : ""};
+  }
+  char line[512];
+  std::snprintf(line, sizeof line,
+                "{\"event\":\"gpu_clock\",\"card\":%u,\"timer_hz\":%llu,\"mask\":\"0x%llx\",\"offset_ns\":%lld,"
+                "\"error_ns\":%lld,\"source\":\"%s\"}\n",
+                card, static_cast<unsigned long long>(timer_hz), static_cast<unsigned long long>(mask),
+                static_cast<long long>(offset_ns), static_cast<long long>(error_ns), source ? source : "");
+  std::lock_guard<std::mutex> lk(p.ctl_mu);
+  p.ctl.emplace_back(line);
+}
+
+namespace {
+
+uint64_t ticks_to_ns(uint64_t ticks, const CardClock &c) {
+  if (!c.timer_hz) return ticks;
+  const long double ns = static_cast<long double>(ticks & c.mask) * 1e9L / static_cast<long double>(c.timer_hz);
+  const long double out = ns + static_cast<long double>(c.offset_ns);
+  return out > 0 ? static_cast<uint64_t>(out) : 0;
+}
+
+}  // namespace
+
+void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t *ticks, size_t n_ticks, uint64_t parent,
+             uint64_t trace, uint32_t slot, uint32_t plan, bool pairs) {
+  if (!active() || !launches || !ticks || card >= kCards) return;
+  CardClock clock;
+  {
+    std::lock_guard<std::mutex> lk(profiler().clock_mu);
+    clock = profiler().clocks[card];
+  }
+  if (pairs) {
+    for (size_t i = 0; i < n; i++) {
+      const size_t a = 2 * i, b = 2 * i + 1;
+      if (b >= n_ticks) break;
+      const uint64_t start = ticks_to_ns(ticks[a], clock), end = ticks_to_ns(ticks[b], clock);
+      const GpuLaunch &l = launches[i];
+      emit_child(parent, l.name, static_cast<Cat>(l.cat), start, end > start ? end - start : 0, l.layer, l.extra,
+                 trace, slot, plan);
+      if (i + 1 < n && b + 1 < n_ticks) {
+        const uint64_t gap0 = end, gap1 = ticks_to_ns(ticks[b + 1], clock);
+        if (gap1 > gap0)
+          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan);
+      }
+    }
+    return;
+  }
+  // One span per layer, from its first launch's start to its last launch's end.
+  for (size_t i = 0; i < n;) {
+    const uint32_t layer = launches[i].layer;
+    const size_t begin = i;
+    while (i < n && launches[i].layer == layer) i++;
+    const size_t end = i;
+    const uint64_t start = ticks_to_ns(ticks[2 * begin], clock), stop = ticks_to_ns(ticks[2 * end - 1], clock);
+    static const uint32_t kLayer = intern("layer");
+    emit_child(parent, kLayer, Cat::kLayer, start, stop > start ? stop - start : 0, layer, end - begin, trace, slot,
+               plan);
+  }
+}
+
+void start(const Config &c) {
+  Profiler &p = profiler();
+  if (p.on.load()) return;
+  p.cfg = c;
+  p.stopping.store(false);
+  p.bytes.store(0);
+  p.spans.store(0);
+  p.samples.store(0);
+  p.dropped.store(0);
+  p.lost.store(0);
+  p.files.store(0);
+  p.buf.clear();
+  p.base_path = c.path;
+  p.failed = false;
+  p.seen_threads.clear();
+  {
+    std::lock_guard<std::mutex> lk(p.ctl_mu);
+    p.ctl.clear();
+  }
+  p.f = std::fopen(c.path.c_str(), "w");
+  if (!p.f) {
+    p.failed = true;
+    return;
+  }
+  p.files = 1;
+  p.started_ns = now_ns();
+  char meta[512];
+  std::snprintf(meta, sizeof meta,
+                "{\"event\":\"meta\",\"schema\":\"c0ven.profile/1\",\"created_ns\":%llu,\"pid\":%d,"
+                "\"version\":\"%s\",\"abi\":24,\"clock\":\"CLOCK_MONOTONIC\",\"level\":%d,\"gpu\":%d,"
+                "\"stacks\":%s,\"slots\":%u,\"cards\":%u}\n",
+                static_cast<unsigned long long>(p.started_ns), static_cast<int>(::getpid()), c.version.c_str(),
+                c.level, c.gpu, c.stacks ? "true" : "false", c.slots, c.cards);
+  p.buf += meta;
+  p.writer = std::thread([&p] {
+    for (;;) {
+      std::vector<std::shared_ptr<ThreadState>> threads;
+      {
+        std::lock_guard<std::mutex> lk(p.mu);
+        threads = p.threads;
+      }
+      {
+        std::lock_guard<std::mutex> lk(p.ctl_mu);
+        for (std::string &line : p.ctl) p.buf += line;
+        p.ctl.clear();
+      }
+      bool any = false;
+      for (auto &ts : threads) {
+        Record r;
+        while (ts->ring.pop(r)) {
+          any = true;
+          p.spans++;
+          if (!p.seen_threads.count(ts->slot)) {
+            p.seen_threads.insert(ts->slot);
+            char line[256];
+            std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n",
+                          ts->slot, ts->tid, ts->name);
+            p.buf += line;
+          }
+          const std::string name = p.name_of(r.name);
+          char head[256];
+          std::snprintf(head, sizeof head,
+                        "{\"event\":\"span\",\"id\":%llu,\"parent\":%llu,\"trace\":%llu,\"name\":",
+                        static_cast<unsigned long long>(r.id), static_cast<unsigned long long>(r.parent),
+                        static_cast<unsigned long long>(r.trace));
+          p.buf += head;
+          json_escape(p.buf, name);
+          char rest[320];
+          std::snprintf(rest, sizeof rest,
+                        ",\"cat\":\"%s\",\"tid\":%u,\"plan\":%u,\"slot\":%d,\"start_ns\":%llu,\"dur_ns\":%llu,"
+                        "\"args\":{\"a0\":%llu,\"a1\":%llu}",
+                        cat_name(r.cat), ts->slot, r.plan, r.slot == UINT32_MAX ? -1 : static_cast<int>(r.slot),
+                        static_cast<unsigned long long>(r.start_ns), static_cast<unsigned long long>(r.dur_ns),
+                        static_cast<unsigned long long>(r.arg0), static_cast<unsigned long long>(r.arg1));
+          p.buf += rest;
+          append_flags(p.buf, r.flags);
+          p.buf += "}\n";
+        }
+        StackSample sm;
+        while (ts->samples.pop(sm)) {
+          p.samples.fetch_add(1, std::memory_order_relaxed);
+          if (!p.seen_threads.count(ts->slot)) {
+            p.seen_threads.insert(ts->slot);
+            char line[256];
+            std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n",
+                          ts->slot, ts->tid, ts->name);
+            p.buf += line;
+          }
+          append_sample(p.buf, sm);
+        }
+        const uint64_t sl = ts->lost_samples.exchange(0);
+        if (sl) p.dropped.fetch_add(sl, std::memory_order_relaxed);
+        const uint64_t d = ts->lost_count.exchange(0);
+        if (d) {
+          const uint64_t first = ts->lost_first.exchange(kLostNone);
+          const uint64_t last = ts->lost_last.exchange(0);
+          p.lost += d;
+          char line[192];
+          std::snprintf(line, sizeof line,
+                        "{\"event\":\"lost\",\"tid\":%u,\"first\":%llu,\"last\":%llu,\"count\":%llu}\n", ts->slot,
+                        static_cast<unsigned long long>(first == kLostNone ? 0 : first),
+                        static_cast<unsigned long long>(last), static_cast<unsigned long long>(d));
+          p.buf += line;
+        }
+      }
+      if (p.buf.size() >= (1u << 20) || p.failed) {
+        if (p.f && (!p.buf.empty())) {
+          const size_t w = std::fwrite(p.buf.data(), 1, p.buf.size(), p.f);
+          p.bytes += w;
+          p.buf.clear();
+          std::fflush(p.f);
+        }
+      }
+      if (any) continue;
+      std::unique_lock<std::mutex> lk(p.mu);
+      const bool done = p.stopping.load();
+      if (done) break;
+      p.cv.wait_for(lk, std::chrono::milliseconds(p.cfg.flush_ms), [&p] { return p.stopping.load(); });
+    }
+    if (p.f && !p.buf.empty()) {
+      p.bytes += std::fwrite(p.buf.data(), 1, p.buf.size(), p.f);
+      p.buf.clear();
+    }
+    char summary[256];
+    std::snprintf(summary, sizeof summary,
+                  "{\"event\":\"summary\",\"spans\":%llu,\"samples\":%llu,\"dropped\":%llu,\"lost\":%llu,"
+                  "\"bytes\":%llu,\"files\":%llu,\"elapsed_ns\":%llu}\n",
+                  static_cast<unsigned long long>(p.spans.load()),
+                  static_cast<unsigned long long>(p.samples.load()),
+                  static_cast<unsigned long long>(p.dropped.load()),
+                  static_cast<unsigned long long>(p.lost.load()), static_cast<unsigned long long>(p.bytes.load()),
+                  static_cast<unsigned long long>(p.files.load()),
+                  static_cast<unsigned long long>(now_ns() - p.started_ns));
+    if (p.f) {
+      std::fwrite(summary, 1, std::strlen(summary), p.f);
+      std::fflush(p.f);
+      std::fclose(p.f);
+      p.f = nullptr;
+    }
+  });
+  if (c.stacks) {
+    struct sigaction sa {};
+    sa.sa_sigaction = on_sigprof;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, nullptr);
+    p.sampler = std::thread([&p] {
+      while (!p.stopping.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::vector<std::shared_ptr<ThreadState>> threads;
+        {
+          std::lock_guard<std::mutex> lk(p.mu);
+          threads = p.threads;
+        }
+        for (auto &ts : threads)
+          if (ts->alive.load(std::memory_order_relaxed) && ts->thread) pthread_kill(ts->thread, SIGPROF);
+      }
+    });
+  }
+  p.on.store(true);
+}
+
+void stop() {
+  Profiler &p = profiler();
+  if (!p.on.load()) return;
+  p.on.store(false);
+  p.stopping.store(true);
+  p.cv.notify_all();
+  if (p.sampler.joinable()) p.sampler.join();
+  if (p.writer.joinable()) p.writer.join();
+}
+
+void flush() { profiler().cv.notify_all(); }
+
+Stats stats() {
+  Profiler &p = profiler();
+  return {p.spans.load(std::memory_order_relaxed), p.dropped.load(std::memory_order_relaxed),
+          p.bytes.load(std::memory_order_relaxed), p.files.load(std::memory_order_relaxed)};
+}
+
+}  // namespace engine::prof

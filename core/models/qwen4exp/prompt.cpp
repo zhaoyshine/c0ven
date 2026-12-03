@@ -479,6 +479,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const size_t cap = 1 << 16;
     P.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(cap * 8));
     L.trace(P.trace[key], cap);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 1 << 16);
   }
   const uint32_t c = card.c, C = ncards_;
   auto q4 = [&](const char *name) { return kernel(c, prompt_module_, name); };
@@ -646,6 +648,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
 
   L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
   for (uint32_t l = 0; l < shape_.layers; l++) {
+    L.profile_layer(l);
     Layer &Ly = card.layers[l];
     HostLayer &hl = *host_layers_[l];
     if (l == 1) {  // the PLE module

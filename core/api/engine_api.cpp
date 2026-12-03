@@ -30,6 +30,7 @@
 #include "api/sampling.h"
 #include "api/swap_cadence.h"
 #include "cpu/features.h"
+#include "prof/prof.h"
 #include "ze/ze.h"
 
 using engine::Candidate;
@@ -39,6 +40,8 @@ using engine::row_after;
 using engine::row_at;
 using engine::sample_p;
 using engine::StepIn;
+
+namespace prof = engine::prof;
 
 namespace {
 
@@ -100,6 +103,9 @@ struct Slot {
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
   bool lookup_round = false;    // drafts holds the lookup's drafts
   engine_slot_stats stats{};
+  uint64_t trace_id = 0;        // the control plane's request id (engine_tag_request), 0 untagged
+  uint64_t received_ns = 0;     // when the control plane received the request
+  uint64_t admit_ns = 0;        // when engine_admit took it
   uint64_t last_ns = 0;         // when a plan last computed it
   bool resident = false;        // its pages count for the streamed pool's ring (kv_resident)
   // Admit's and admit_images' work on the model, which the engine thread does before its next plan (set_up): the
@@ -198,6 +204,7 @@ struct engine_ctx {
   uint64_t t_open = 0;
   bool stop = false;
   bool asleep = false;
+  bool prof_on = false;
   uint64_t checkpoint_bytes = 0;
   std::string error;
   std::thread thread;
@@ -334,6 +341,18 @@ struct engine_ctx {
     } else if (pos >= info.max_ctx) {
       sl.done = true;
       emit({ENGINE_EVENT_DONE, s, tok, ENGINE_DONE_CONTEXT});
+    }
+    static const uint32_t kToken = prof::intern("decode.token");
+    static const uint32_t kRequest = prof::intern("request");
+    if (prof::active()) {
+      const uint64_t now = prof::now_ns();
+      prof::emit_child(prof::current_span(), kToken, prof::Cat::kDecode, now, 0, pos,
+                       static_cast<uint64_t>(static_cast<uint32_t>(tok)), sl.trace_id, s, prof::context().plan);
+      if (sl.done && sl.trace_id) {
+        const uint64_t begin = sl.received_ns ? sl.received_ns : sl.admit_ns;
+        prof::emit_child(0, kRequest, prof::Cat::kRequest, begin, now > begin ? now - begin : 0, sl.generated,
+                         stop_tok ? 1 : 0, sl.trace_id, s, prof::context().plan);
+      }
     }
     return sl.done;
   }
@@ -712,6 +731,7 @@ struct engine_ctx {
       std::lock_guard<std::mutex> lk(mu);
       const uint64_t t1 = now_ns();
       record({ENGINE_TIMING_PROMPT, plan, n, 0, t0, t1});
+      PROF_MEASURED("prompt.chunk", kPrompt, t0, t1, n, plan);
       stats.prompt_chunks++;
       stats.prompt_rows += n - wrote;
       stats.prompt_ns += t1 - t0;
@@ -837,6 +857,7 @@ struct engine_ctx {
     std::lock_guard<std::mutex> lk(mu);
     const uint64_t t1 = now_ns();
     record({ENGINE_TIMING_PROMPT, plan, n, 0, t0, t1});
+    PROF_MEASURED("prompt.windows", kPrompt, t0, t1, n, plan);
     stats.window_pieces++;
     stats.window_rows += n;
     stats.window_ns += t1 - t0;
@@ -938,6 +959,7 @@ struct engine_ctx {
       const engine::StepStats &ss = model->last_stats();
       misses = ss.misses;
       record({ENGINE_TIMING_DECODE, plan, (uint32_t)rows.size(), ss.misses, t0, t1});
+      PROF_MEASURED("decode.step", kDecode, t0, t1, rows.size(), ss.misses);
       if (rows.size() == 1) window_times.add(1, (t1 - t0) * 1e-6);
       swap_cadence.step((uint32_t)rows.size(), ss.layers_missed, (t1 - t0) * 1e-6);
       stats.steps++;
@@ -1081,6 +1103,7 @@ struct engine_ctx {
       const uint64_t t1 = now_ns();
       const engine::StepStats &ss = model->last_stats();
       record({ENGINE_TIMING_ROUND, plan, (uint32_t)rows.size(), ss.misses, t0, t1});
+      PROF_MEASURED("decode.round", kDecode, t0, t1, rows.size(), ss.misses);
       window_times.add((uint32_t)rows.size(), (t1 - t0) * 1e-6);
       swap_cadence.step((uint32_t)rows.size(), ss.layers_missed, (t1 - t0) * 1e-6);
       Slot &sl = slots[s];
@@ -1198,6 +1221,7 @@ struct engine_ctx {
       const engine::StepStats &ss = model->last_stats();
       misses = ss.misses;
       record({ENGINE_TIMING_ROUND, plan, n, ss.misses, t0, t1});
+      PROF_MEASURED("decode.rounds", kDecode, t0, t1, n, ss.misses);
       window_times.add(n, (t1 - t0) * 1e-6);
       swap_cadence.step(n, ss.layers_missed, (t1 - t0) * 1e-6);
       count_round(n, t1 - t0, ss);
@@ -1282,6 +1306,8 @@ struct engine_ctx {
       engine_step_plan plan;
       std::vector<engine_page_change> pages;
       uint32_t seq;
+      uint64_t trace = 0;
+      uint32_t trace_slot = UINT32_MAX;
       {
         std::unique_lock<std::mutex> lk(mu);
         idle_rounds(lk);
@@ -1295,7 +1321,24 @@ struct engine_ctx {
         step_end_ns = 0;
         writers = 0;
         writing_at_start = writing_slots();
+        uint32_t one = UINT32_MAX;
+        bool same = true;
+        auto note = [&](uint32_t s) {
+          if (s >= slots.size()) return;
+          if (one == UINT32_MAX)
+            one = s;
+          else if (one != s)
+            same = false;
+        };
+        for (uint32_t i = 0; i < plan.nslots && i < ENGINE_MAX_STEP_SLOTS; i++) note(plan.slots[i]);
+        for (uint32_t i = 0; i < plan.npieces && i < ENGINE_MAX_PROMPT_PIECES; i++) note(plan.pieces[i].slot);
+        if (one != UINT32_MAX && same && slots[one].used && slots[one].trace_id) {
+          trace = slots[one].trace_id;
+          trace_slot = one;
+        }
       }
+      prof::ContextGuard prof_ctx(trace, trace_slot, seq);
+      PROF_SCOPE_ARGS("plan", kPlan, seq, trace_slot);
       const uint64_t t_plan = now_ns();
       try {
         std::vector<SetUp> work;
@@ -1318,6 +1361,7 @@ struct engine_ctx {
           if (step_end_ns) {
             const uint64_t t = now_ns();
             record({ENGINE_TIMING_DRAFT, seq, 0, 0, step_end_ns, t});
+            PROF_MEASURED("draft.pass", kDraft, step_end_ns, t, writers, seq);
             stats.draft_passes++;
             stats.draft_ns += t - step_end_ns;
           }
@@ -1339,6 +1383,7 @@ struct engine_ctx {
           const uint64_t t0 = now_ns();
           swapped = model->swap_round(64 / std::max<uint32_t>(1, writers));
           swap_ns = now_ns() - t0;
+          PROF_MEASURED("swap.round", kSwap, t0, t0 + swap_ns, swapped, writers);
         }
         model->kv_ahead();
         const engine::NgramStats ng = model->ngram_stats();
@@ -1475,6 +1520,7 @@ namespace engine {
 
 engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener) {
   if (!config || !config->model_path || !out) return ENGINE_BAD_ARGUMENT;
+  bool prof_started = false;
   try {
     if (const std::string missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
       throw std::runtime_error("this CPU lacks " + missing + ", which this library's ggml build (level " ENGINE_CPU_LEVEL
@@ -1499,7 +1545,25 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.ngram_in_ram = (config->flags & ENGINE_CONFIG_NGRAM_RAM) != 0;
     opt.hugetlb_arena = (config->flags & ENGINE_CONFIG_HUGETLB) != 0;
     opt.ngram_huge_bytes = config->ngram_huge_bytes;
+    if (config->profile && config->profile->path && *config->profile->path)
+      opt.profile_gpu = config->profile->gpu <= 1 ? config->profile->gpu : 2;
     auto e = std::make_unique<engine_ctx>();
+    if (config->profile && config->profile->path && *config->profile->path) {
+      prof::Config pc;
+      pc.path = config->profile->path;
+      pc.level = config->profile->level ? static_cast<int>(config->profile->level) : 3;
+      pc.gpu = config->profile->gpu <= 2 ? static_cast<int>(config->profile->gpu) : 2;
+      pc.stacks = config->profile->stacks != 0;
+      pc.ring_records = config->profile->ring_records ? config->profile->ring_records : 16384;
+      pc.max_bytes = config->profile->max_bytes;
+      pc.flush_ms = config->profile->flush_ms ? config->profile->flush_ms : 1000;
+      pc.version = ENGINE_VERSION;
+      pc.slots = opt.slots;
+      pc.cards = opt.max_cards;  // the most the model may use; the loaded count is in engine_info
+      prof::start(pc);
+      e->prof_on = prof::active();
+      prof_started = e->prof_on;
+    }
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
     const auto &li = e->model->info();
@@ -1565,6 +1629,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     *out = e.release();
     return ENGINE_OK;
   } catch (const std::exception &ex) {
+    if (prof_started) prof::stop();
     open_error = ex.what();
     return ENGINE_ERROR;
   }
@@ -1595,6 +1660,24 @@ engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *
   sl.settings = *settings;
   e->mapped[slot] = e->queued_mapped[slot] = 0;
   sl.prompt.assign(prompt, prompt + n_prompt);
+  sl.admit_ns = now_ns();
+  return ENGINE_OK;
+}
+
+engine_status engine_tag_request(engine_ctx *e, uint32_t slot, uint64_t request_id, uint64_t received_ns) {
+  if (!e) return ENGINE_BAD_ARGUMENT;
+  std::lock_guard<std::mutex> lk(e->mu);
+  if (slot >= e->slots.size() || !e->slots[slot].used) return ENGINE_BAD_ARGUMENT;
+  Slot &sl = e->slots[slot];
+  sl.trace_id = request_id;
+  sl.received_ns = received_ns;
+  if (request_id && prof::active()) {
+    static const uint32_t kQueue = prof::intern("request.queue");
+    const uint64_t begin = received_ns ? received_ns : sl.admit_ns;
+    const uint64_t now = now_ns();
+    prof::emit_child(0, kQueue, prof::Cat::kQueue, begin, now > begin ? now - begin : 0, sl.prompt.size(), 0,
+                     request_id, slot, 0);
+  }
   return ENGINE_OK;
 }
 
@@ -1782,6 +1865,22 @@ engine_status engine_read_stats(engine_ctx *e, engine_stats *out) {
   return ENGINE_OK;
 }
 
+engine_status engine_read_profile(engine_ctx *e, engine_profile_stats *out) {
+  if (!e || !out) return ENGINE_BAD_ARGUMENT;
+  *out = engine_profile_stats{};
+  const prof::Stats s = prof::stats();
+  const prof::Config &c = prof::config();
+  out->spans = s.spans;
+  out->dropped = s.dropped;
+  out->bytes = s.bytes;
+  out->files = s.files;
+  out->enabled = e->prof_on ? 1 : 0;
+  out->level = static_cast<uint32_t>(c.level);
+  out->gpu = static_cast<uint32_t>(c.gpu);
+  out->stacks = c.stacks ? 1 : 0;
+  return ENGINE_OK;
+}
+
 engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, engine_slot_stats *out) {
   if (!e || !out) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
@@ -1860,7 +1959,9 @@ void engine_close(engine_ctx *e) {
   }
   e->cv.notify_all();
   if (e->thread.joinable()) e->thread.join();
+  const bool prof_on = e->prof_on;
   delete e;
+  if (prof_on) prof::stop();
 }
 
 int engine_queue_stuck(void) { return engine::ze::queue_stuck() ? 1 : 0; }
@@ -1902,7 +2003,13 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, checkpoints), ROW(engine_config, routing_profile), ROW(engine_config, mtp_dir),
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
-      SIZE(engine_config),
+      ROW(engine_config, profile), SIZE(engine_config),
+      ROW(engine_profile_config, path), ROW(engine_profile_config, level), ROW(engine_profile_config, gpu),
+      ROW(engine_profile_config, stacks), ROW(engine_profile_config, ring_records),
+      ROW(engine_profile_config, max_bytes), ROW(engine_profile_config, flush_ms), SIZE(engine_profile_config),
+      ROW(engine_profile_stats, spans), ROW(engine_profile_stats, dropped), ROW(engine_profile_stats, bytes),
+      ROW(engine_profile_stats, files), ROW(engine_profile_stats, enabled), ROW(engine_profile_stats, level),
+      ROW(engine_profile_stats, gpu), ROW(engine_profile_stats, stacks), SIZE(engine_profile_stats),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
       ROW(engine_info, arena_bytes), ROW(engine_info, load_seconds), ROW(engine_info, prompt_chunk),

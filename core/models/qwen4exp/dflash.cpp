@@ -293,7 +293,9 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     const float *no_q = nullptr;
     float *no_qout = nullptr;
     const uint32_t kvd = 2 * kd;
+    if (opt_.profile_gpu) L.enable_gpu_profile(opt_.profile_gpu, 8192);
     for (uint32_t l = 0; l < DF_LAYERS; l++) {
+      L.profile_layer(l);
       DfCard::Layer &Ly = D.layers[l];
       bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
       L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
@@ -308,6 +310,8 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   if (opt_.trace) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 8192);
   }
   L.wait({(*devents_)[2 * DF_LAYERS * C + c]});  // the ring holds the context's keys and values
   L.copy(D.h, dfembed_, (size_t)W * E * 4);
@@ -336,6 +340,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   constexpr uint32_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const uint32_t qkvd = qd + 2 * kd;
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
+    L.profile_layer(l);
     DfCard::Layer &Ly = D.layers[l];
     // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
     // keys and values into the ring, attention over the ring, o; then the convolution after it.
