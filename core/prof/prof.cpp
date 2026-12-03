@@ -141,6 +141,7 @@ struct Profiler {
 
   std::thread writer;
   std::thread sampler;
+  std::atomic<bool> sampling_on{false};
   FILE *f = nullptr;
   std::string buf;
   std::atomic<uint64_t> bytes{0};
@@ -466,6 +467,7 @@ void start(const Config &c) {
   if (p.on.load()) return;
   p.cfg = c;
   p.stopping.store(false);
+  p.sampling_on.store(false);
   p.bytes.store(0);
   p.spans.store(0);
   p.samples.store(0);
@@ -608,26 +610,30 @@ void start(const Config &c) {
       p.f = nullptr;
     }
   });
-  if (c.stacks) {
-    struct sigaction sa {};
-    sa.sa_sigaction = on_sigprof;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGPROF, &sa, nullptr);
-    p.sampler = std::thread([&p] {
-      while (!p.stopping.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        std::vector<std::shared_ptr<ThreadState>> threads;
-        {
-          std::lock_guard<std::mutex> lk(p.mu);
-          threads = p.threads;
-        }
-        for (auto &ts : threads)
-          if (ts->alive.load(std::memory_order_relaxed) && ts->thread) pthread_kill(ts->thread, SIGPROF);
-      }
-    });
-  }
   p.on.store(true);
+}
+
+void start_sampling() {
+  Profiler &p = profiler();
+  if (!p.on.load(std::memory_order_relaxed) || !p.cfg.stacks) return;
+  if (p.sampling_on.exchange(true)) return;
+  struct sigaction sa {};
+  sa.sa_sigaction = on_sigprof;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGPROF, &sa, nullptr);
+  p.sampler = std::thread([&p] {
+    while (!p.stopping.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::vector<std::shared_ptr<ThreadState>> threads;
+      {
+        std::lock_guard<std::mutex> lk(p.mu);
+        threads = p.threads;
+      }
+      for (auto &ts : threads)
+        if (ts->alive.load(std::memory_order_relaxed) && ts->thread) pthread_kill(ts->thread, SIGPROF);
+    }
+  });
 }
 
 void stop() {
@@ -637,6 +643,7 @@ void stop() {
   p.stopping.store(true);
   p.cv.notify_all();
   if (p.sampler.joinable()) p.sampler.join();
+  p.sampling_on.store(false);
   if (p.writer.joinable()) p.writer.join();
 }
 

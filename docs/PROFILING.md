@@ -70,7 +70,8 @@ the `gpu.gap` spans and the host scopes around the list.
 
 ## Sampled call stacks
 
-While `stacks` is on, a sampler thread sends `SIGPROF` to each registered thread every 10 ms. The handler records the
+Sampling starts when the model has loaded, so startup and load are not sampled. A sampler thread then sends `SIGPROF`
+to each registered thread every 10 ms. The handler records the
 interrupted PC and up to 64 return addresses with `_Unwind_Backtrace`; the writer resolves them with `dladdr` and
 demangles C++ names. Each sample is one line:
 

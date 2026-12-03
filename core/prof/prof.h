@@ -86,6 +86,9 @@ const Config &config();
 // Starts, or stops, the profiler. start() is ignored while it is already on; stop() drains every ring, writes the
 // summary and joins the writer. Neither is on the hot path.
 void start(const Config &c);
+// Starts the 100 Hz stack sampler. engine_open calls it once the model is loaded, so startup is not sampled; spans
+// and GPU timestamps are recorded from the start.
+void start_sampling();
 void stop();
 void flush();
 

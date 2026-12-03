@@ -1633,6 +1633,8 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->mapped.assign(opt.slots, 0);
     e->queued_mapped.assign(opt.slots, 0);
     e->top.assign(opt.slots, 0);
+    // The model is loaded: sample stacks from here on, not through the load.
+    prof::start_sampling();
     e->thread = std::thread([p = e.get()] { p->run(); });
     if (info) *info = e->info;
     *out = e.release();
