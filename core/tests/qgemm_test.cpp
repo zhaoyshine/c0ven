@@ -2,7 +2,8 @@
 // every type the engine reads and on real weights of the file, against ggml's CPU dequantisation of the same blocks
 // multiplied in double precision by the same fp16 activations. dequant_f16; moe_gate_up_t and moe_down_t in the runs
 // layout (cached experts) and the file's (streamed experts), for card 1's half of an expert, so the slices start
-// mid-row. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances": fp16 products).
+// mid-row. On Alchemist, dequant_f16_p must write the same values in the packed layout of kernels/gemm_big.cl and no
+// word past the buffer. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances": fp16 products).
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -80,6 +81,46 @@ int main() {
     ck.check(what.c_str(), ref, dO);
     rt.free(dW);
     rt.free(dO);
+  };
+
+  const ze::Card &cd = rt.cards()[card];
+  const bool big = (cd.ip_version >> 22) == 12 && ((cd.ip_version >> 14) & 0xff) == 55;
+  if (!big) std::printf("no Alchemist big tile on this card: dequant_f16_p not run\n");
+  auto dequant_p = [&](uint32_t type, const std::string &name, const uint8_t *blocks, uint32_t rows, uint32_t K) {
+    if (!big || K % 32) return;
+    const uint32_t bpr = K / quant_block_values(type), units = K / 32, ksteps = K / 16, sent = 0xDEADBEEFu;
+    const uint64_t words = (uint64_t)((rows + 127) / 128) * 16 * ksteps * 64;
+    std::vector<uint8_t> runs(runs_bytes(type, (uint64_t)rows * bpr));
+    to_runs(type, {{blocks, (uint64_t)bpr * quant_block_bytes(type), 0, rows, 0, bpr}}, runs.data());
+    std::vector<uint32_t> seed(8 * words + 64, sent), back(seed.size());
+    auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
+    auto *dP = static_cast<uint32_t *>(rt.alloc_device(card, seed.size() * 4));
+    L.copy(dW, runs.data(), runs.size());
+    L.copy(dP, seed.data(), seed.size() * 4);
+    uint32_t zero = 0;
+    L.launch(lib.get(card, "qgemm_" + lower(ggml_type_label(type)), "dequant_f16_p"),
+             {dW, rows, bpr, zero, units, dP, ksteps, grids}, ((rows + 7) / 8) * units, 1, 1, 8, 1, 1);
+    L.synchronize();
+    L.copy(back.data(), dP, back.size() * 4);
+    L.synchronize();
+    std::vector<float> wf((size_t)rows * K);
+    ggml_get_type_traits((ggml_type)type)->to_float(blocks, wf.data(), (int64_t)wf.size());
+    std::vector<uint16_t> got(wf.size());
+    for (uint32_t r = 0; r < rows; r++)
+      for (uint32_t k = 0; k < K; k++)
+        got[(size_t)r * K + k] =
+            (uint16_t)(back[((size_t)(r / 8) * ksteps + k / 16) * 64 + ((k % 16) / 2) * 8 + (r % 8)] >> (16 * (k % 2)));
+    const std::string what = std::string("dequant_f16_p ") + ggml_type_label(type) + " " + name;
+    ck.check(what.c_str(), std::vector<double>(wf.begin(), wf.end()), got.data());
+    bool full = true, tail = true;
+    for (uint64_t i = 0; i < (uint64_t)((rows + 7) / 8) * ksteps * 64; i++) full = full && back[i] != sent;
+    for (uint64_t i = words; i < seed.size(); i++) tail = tail && back[i] == sent;
+    ck.failures += !full;
+    ck.failures += !tail;
+    std::printf("%-58s %s\n", (what + ": every group").c_str(), full ? "written" : "FAIL, a group left unwritten");
+    std::printf("%-58s %s\n", (what + ": buffer").c_str(), tail ? "inside" : "FAIL, wrote past the buffer");
+    rt.free(dW);
+    rt.free(dP);
   };
 
   // The expert products: card 1's half of an expert of F rows (gate and up) or F values a row (down), so the slices
@@ -217,6 +258,7 @@ int main() {
     const uint32_t qk = quant_block_values(type), F = 1024;
     std::vector<uint8_t> dense = test::random_blocks(type, 200 * E / qk, rng);
     dequant(type, "random blocks", dense.data(), 200, E);
+    dequant_p(type, "random blocks", dense.data(), 200, E);
     std::vector<uint8_t> g = test::random_blocks(type, F * E / qk, rng), u = test::random_blocks(type, F * E / qk, rng);
     std::vector<uint8_t> d = test::random_blocks(type, E * F / qk, rng);
     for (bool file : {false, true}) {
@@ -245,6 +287,7 @@ int main() {
         }
       EXPECT(t, "no dense tensor of type %s", ggml_type_label(type));
       dequant(type, t->name, t->data, 200, (uint32_t)t->shape[0]);
+      dequant_p(type, t->name, t->data, 200, (uint32_t)t->shape[0]);
     }
 
     // Expert 7 of one layer per gate type, and of one per down type: card 1's half of 640.

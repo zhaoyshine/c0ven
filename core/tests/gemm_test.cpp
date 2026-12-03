@@ -2,7 +2,8 @@
 // inputs multiplied in double precision. This also checks the register layout of the DPAS builtins that
 // kernels/include/builtins.h states. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances"). The bf16
 // modules with other tiles (gemm_bf16_t4n<TN>) and the banded order must give the plain launch's bits, and the second
-// output Y2 of an fp16 product the first's.
+// output Y2 of an fp16 product the first's. On Alchemist, kernels/pack.cl's pack_b and pack_a must fill every packed
+// group and no word past the buffer, and kernels/gemm_big.cl's gemm_big_p must give gemm_f16's bits.
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -139,6 +140,85 @@ int main() {
       rt.free(dT);
       rt.free(dY);
     }
+  {
+    const ze::Card &cd = rt.cards()[card];
+    const bool big = (cd.ip_version >> 22) == 12 && ((cd.ip_version >> 14) & 0xff) == 55;
+    if (!big) std::printf("no Alchemist big tile on this card: pack_b, pack_a, gemm_big_p not run\n");
+    for (Shape s : {Shape{32, 128, 256}, Shape{40, 324, 64}, Shape{37, 513, 320}, Shape{64, 320, 256},
+                    Shape{100, 513, 2560}, Shape{37, 2560, 320}}) {
+      if (!big) break;
+      const uint32_t zero = 0, ks = s.K / 16, nb = (s.N + 7) / 8, nt = (s.T + 7) / 8, sent = 0xDEADBEEFu;
+      const uint64_t ww = (uint64_t)((s.N + 127) / 128) * 16 * ks * 64;
+      const uint64_t xw = (uint64_t)((s.T + 127) / 128) * 16 * ks * 64;
+      std::vector<uint16_t> W((size_t)s.N * s.K), X((size_t)s.T * s.K);
+      for (size_t i = 0; i < W.size(); i++) W[i] = ggml_fp32_to_fp16(normal(rng) * 0.05f);
+      for (size_t i = 0; i < X.size(); i++) X[i] = ggml_fp32_to_fp16(normal(rng));
+      std::vector<uint32_t> seed_w(8 * ww + 64, sent), seed_x(8 * xw + 64, sent), back_w(seed_w.size()),
+          back_x(seed_x.size());
+      const size_t n = (size_t)s.T * s.N;
+      auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
+      auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, X.size() * 2));
+      auto *dWp = static_cast<uint32_t *>(rt.alloc_device(card, seed_w.size() * 4));
+      auto *dXp = static_cast<uint32_t *>(rt.alloc_device(card, seed_x.size() * 4));
+      auto *dT = static_cast<uint32_t *>(rt.alloc_host(4));
+      auto *dY1 = static_cast<uint16_t *>(rt.alloc_device(card, n * 2));
+      auto *dY2a = static_cast<uint16_t *>(rt.alloc_device(card, n * 2));
+      auto *dYb = static_cast<uint16_t *>(rt.alloc_device(card, n * 2));
+      auto *dY2b = static_cast<uint16_t *>(rt.alloc_device(card, n * 2));
+      auto *h1 = static_cast<uint16_t *>(rt.alloc_host(n * 2));
+      auto *h2 = static_cast<uint16_t *>(rt.alloc_host(n * 2));
+      *dT = s.T;
+      L.copy(dW, W.data(), W.size() * 2);
+      L.copy(dX, X.data(), X.size() * 2);
+      L.copy(dWp, seed_w.data(), seed_w.size() * 4);
+      L.copy(dXp, seed_x.data(), seed_x.size() * 4);
+      L.launch(lib.get(card, "pack", "pack_b"), {dW, s.N, s.K, ks, dWp}, nb * ks, 1, 1, 8, 1, 1);
+      L.launch(lib.get(card, "pack", "pack_a"), {dX, s.T, s.K, s.K, ks, dXp}, nt * ks, 1, 1, 8, 1, 1);
+      L.synchronize();
+      L.copy(back_w.data(), dWp, back_w.size() * 4);
+      L.copy(back_x.data(), dXp, back_x.size() * 4);
+      L.synchronize();
+      bool full = true, tail = true, full_x = true, tail_x = true;
+      for (uint64_t i = 0; i < (uint64_t)nb * ks * 64; i++) full = full && back_w[i] != sent;
+      for (uint64_t i = ww; i < seed_w.size(); i++) tail = tail && back_w[i] == sent;
+      for (uint64_t i = 0; i < (uint64_t)nt * ks * 64; i++) full_x = full_x && back_x[i] != sent;
+      for (uint64_t i = xw; i < seed_x.size(); i++) tail_x = tail_x && back_x[i] == sent;
+      failures += !full;
+      failures += !tail;
+      failures += !full_x;
+      failures += !tail_x;
+      std::printf("pack_b T %4u N %4u K %5u: %s\n", s.T, s.N, s.K, full ? "every group packed" : "FAIL, a group left unwritten");
+      std::printf("pack_b T %4u N %4u K %5u: %s\n", s.T, s.N, s.K, tail ? "inside the buffer" : "FAIL, wrote past the buffer");
+      std::printf("pack_a T %4u N %4u K %5u: %s\n", s.T, s.N, s.K, full_x ? "every group packed" : "FAIL, a group left unwritten");
+      std::printf("pack_a T %4u N %4u K %5u: %s\n", s.T, s.N, s.K, tail_x ? "inside the buffer" : "FAIL, wrote past the buffer");
+      L.launch(lib.get(card, "gemm_f16", "gemm"),
+               {dW, s.N, s.K, s.K, dX, s.K, dT, dY1, s.N, 1u, zero, 1.0f, dY2a, zero}, (s.N + 127) / 128,
+               (s.T + 63) / 64, 1, 64);
+      L.launch(lib.get(card, "gemm_big", "gemm_big_p"),
+               {dWp, dXp, s.N, s.K, dT, dYb, s.N, 1u, 0u, 1.0f, (s.N + 127) / 128, dY2b, s.T},
+               ((s.N + 127) / 128) * ((s.T + 127) / 128), 1, 1, 32, 4, 1);
+      L.synchronize();
+      L.copy(h1, dY1, n * 2);
+      L.copy(h2, dYb, n * 2);
+      L.synchronize();
+      bool same = std::memcmp(h1, h2, n * 2) == 0;
+      failures += !same;
+      std::printf("gemm_big_p T %4u N %4u K %5u: %s\n", s.T, s.N, s.K,
+                  same ? "same bits as gemm_f16" : "FAIL, not gemm_f16's bits");
+      L.copy(h1, dY2a, n * 2);
+      L.copy(h2, dY2b, n * 2);
+      L.synchronize();
+      bool same2 = std::memcmp(h1, h2, n * 2) == 0;
+      failures += !same2;
+      std::printf("gemm_big_p T %4u N %4u K %5u: Y2 %s\n", s.T, s.N, s.K,
+                  same2 ? "same bits as gemm_f16" : "FAIL, not gemm_f16's bits");
+      for (void *p : {static_cast<void *>(dW), static_cast<void *>(dX), static_cast<void *>(dWp),
+                      static_cast<void *>(dXp), static_cast<void *>(dT), static_cast<void *>(dY1),
+                      static_cast<void *>(dY2a), static_cast<void *>(dYb), static_cast<void *>(dY2b),
+                      static_cast<void *>(h1), static_cast<void *>(h2)})
+        rt.free(p);
+    }
+  }
   EXPECT(failures == 0, "%d case(s) over tolerance", failures);
   std::printf("PASS\n");
   return 0;
