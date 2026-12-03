@@ -9,9 +9,8 @@ This page holds the decisions and their reasons.
 ## Where it writes
 
 The profiler is always on. `engine_open` starts it, `engine_close` stops it, and the core prints the file's path to
-stderr. The path is beside the cache directory: with `ENGINE_CACHE_DIR=/run/cache` it is
-`/run/c0ven-profile-<pid>.jsonl`; without it, `$TMPDIR/c0ven-profile-<pid>.jsonl`, else
-`/tmp/c0ven-profile-<pid>.jsonl`.
+stderr. The path is `ENGINE_CACHE_DIR/c0ven-profile-<pid>.jsonl` when that variable is set, else
+`$TMPDIR/c0ven-profile-<pid>.jsonl`, else `/tmp/c0ven-profile-<pid>.jsonl`.
 
 There are no switches. Every plan is recorded in full: host scopes, a timestamp pair around every kernel launch,
 100 Hz stack samples. It cannot start later: recorded lists bake the timestamps and metadata at record time.
