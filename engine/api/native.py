@@ -52,7 +52,6 @@ from engine.api.interface import (
     OpenConfig,
     PageChange,
     PageOp,
-    ProfileConfig,
     SlotSettings,
     SlotStats,
     StepPlan,
@@ -427,18 +426,6 @@ class NativeEngine:
         self._vision_path = config.vision_path.encode()
         if self._vision_path:
             c.vision_path = self._vision_path
-        if config.profile is not None:
-            pc = abi.CProfileConfig()
-            self._profile_path = config.profile.path.encode()
-            pc.path = self._profile_path
-            pc.level = config.profile.level
-            pc.gpu = config.profile.gpu
-            pc.stacks = 1 if config.profile.stacks else 0
-            pc.ring_records = config.profile.ring_records
-            pc.max_bytes = config.profile.max_bytes
-            pc.flush_ms = config.profile.flush_ms
-            self._profile_config = pc
-            c.profile = ctypes.pointer(pc)
         info = self._core.open(c)
         if info.api_version != abi.ABI_VERSION:
             self._core.close()

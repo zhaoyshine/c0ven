@@ -63,7 +63,7 @@ struct StackSample {
   uint32_t slot = UINT32_MAX;
   uint16_t thread_slot = 0;
   uint16_t n = 0;
-  uint64_t pc[32] = {};
+  uint64_t pc[64] = {};
 };
 
 struct Config {
@@ -164,7 +164,6 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
 
 }  // namespace engine::prof
 
-#if defined(ENGINE_PROFILE) && ENGINE_PROFILE
 #define PROF_JOIN2(a, b) a##b
 #define PROF_JOIN(a, b) PROF_JOIN2(a, b)
 #define PROF_SCOPE(name, category)                                                     \
@@ -179,8 +178,3 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
   static const uint32_t PROF_JOIN(prof_name_, __LINE__) = ::engine::prof::intern(name);            \
   ::engine::prof::Scope PROF_JOIN(prof_scope_, __LINE__)(PROF_JOIN(prof_name_, __LINE__),          \
                                                          ::engine::prof::Cat::category, start_ns, end_ns, a0, a1)
-#else
-#define PROF_SCOPE(name, category) ((void)0)
-#define PROF_SCOPE_ARGS(name, category, a0, a1) ((void)0)
-#define PROF_MEASURED(name, category, start_ns, end_ns, a0, a1) ((void)0)
-#endif

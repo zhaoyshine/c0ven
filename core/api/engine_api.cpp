@@ -8,7 +8,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <unistd.h>
+
 #include <cstdio>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -154,6 +157,15 @@ thread_local std::string open_error;
 uint64_t now_ns() {
   return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// The always-on profile's file: ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per process.
+std::string profile_path() {
+  const char *dir = std::getenv("ENGINE_CACHE_DIR");
+  const char *tmp = std::getenv("TMPDIR");
+  std::string base = dir && *dir ? dir : (tmp && *tmp ? tmp : "/tmp");
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  return base + "/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
 }
 
 constexpr size_t kTimingRing = 4096;
@@ -1545,24 +1557,21 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.ngram_in_ram = (config->flags & ENGINE_CONFIG_NGRAM_RAM) != 0;
     opt.hugetlb_arena = (config->flags & ENGINE_CONFIG_HUGETLB) != 0;
     opt.ngram_huge_bytes = config->ngram_huge_bytes;
-    if (config->profile && config->profile->path && *config->profile->path)
-      opt.profile_gpu = config->profile->gpu <= 1 ? config->profile->gpu : 2;
+    opt.profile_gpu = 2;
     auto e = std::make_unique<engine_ctx>();
-    if (config->profile && config->profile->path && *config->profile->path) {
+    {
       prof::Config pc;
-      pc.path = config->profile->path;
-      pc.level = config->profile->level ? static_cast<int>(config->profile->level) : 3;
-      pc.gpu = config->profile->gpu <= 2 ? static_cast<int>(config->profile->gpu) : 2;
-      pc.stacks = config->profile->stacks != 0;
-      pc.ring_records = config->profile->ring_records ? config->profile->ring_records : 16384;
-      pc.max_bytes = config->profile->max_bytes;
-      pc.flush_ms = config->profile->flush_ms ? config->profile->flush_ms : 1000;
+      pc.path = profile_path();
+      pc.level = 3;
+      pc.gpu = 2;
+      pc.stacks = true;
       pc.version = ENGINE_VERSION;
       pc.slots = opt.slots;
       pc.cards = opt.max_cards;  // the most the model may use; the loaded count is in engine_info
       prof::start(pc);
       e->prof_on = prof::active();
       prof_started = e->prof_on;
+      std::fprintf(stderr, "profile: %s\n", pc.path.c_str());
     }
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
@@ -2003,10 +2012,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, checkpoints), ROW(engine_config, routing_profile), ROW(engine_config, mtp_dir),
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
-      ROW(engine_config, profile), SIZE(engine_config),
-      ROW(engine_profile_config, path), ROW(engine_profile_config, level), ROW(engine_profile_config, gpu),
-      ROW(engine_profile_config, stacks), ROW(engine_profile_config, ring_records),
-      ROW(engine_profile_config, max_bytes), ROW(engine_profile_config, flush_ms), SIZE(engine_profile_config),
+      SIZE(engine_config),
       ROW(engine_profile_stats, spans), ROW(engine_profile_stats, dropped), ROW(engine_profile_stats, bytes),
       ROW(engine_profile_stats, files), ROW(engine_profile_stats, enabled), ROW(engine_profile_stats, level),
       ROW(engine_profile_stats, gpu), ROW(engine_profile_stats, stacks), SIZE(engine_profile_stats),

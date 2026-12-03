@@ -40,7 +40,6 @@ from engine.api.interface import (
     EngineFacts,
     Image,
     OpenConfig,
-    ProfileConfig,
 )
 from engine.gguf_files import first_shard
 from engine.memory_plan import (
@@ -281,18 +280,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--decode-share", type=float, default=SchedulerOptions().decode_share)
     p.add_argument("--chunk-rows", type=int, default=SchedulerOptions().chunk_rows)
     p.add_argument("--realtime", action="store_true", help="the mock sleeps for the step times it reports")
-    p.add_argument(
-        "--profile",
-        nargs="?",
-        const="",
-        type=Path,
-        help="write the runtime profile to PATH (docs/PROFILING.md); with no PATH, in ENGINE_CACHE_DIR",
-    )
-    p.add_argument("--profile-gpu", choices=("off", "layers", "pairs"), default="pairs")
-    p.add_argument("--profile-stacks", choices=("on", "off"), default="on")
-    p.add_argument("--profile-level", type=int, choices=(1, 2, 3), default=3)
-    p.add_argument("--profile-ring", type=int, default=16384)
-    p.add_argument("--profile-max-bytes", type=int, default=0)
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args(argv)
     if args.backend == "native" and args.model is None:
@@ -621,44 +608,16 @@ def main(argv: list[str] | None = None) -> int:
         cost = working.with_name(f"cost-{working.name.removeprefix('working-')}")
         if (kept := read_working(working)) is not None:
             options = dataclasses.replace(options, working_per_card=kept)
-    profile: ProfileConfig | None = None
-    prof_path = args.profile if args.profile is not None else (
-        Path(os.environ["ENGINE_PROFILE"]) if os.environ.get("ENGINE_PROFILE") else None
-    )
-    if prof_path is not None:
-        if str(prof_path) == "":
-            prof_path = Path(os.environ.get("ENGINE_CACHE_DIR", ".")) / f"profile-{os.getpid()}.jsonl"
-        profile = ProfileConfig(
-            path=str(prof_path),
-            level=args.profile_level,
-            gpu={"off": 0, "layers": 1, "pairs": 2}[args.profile_gpu],
-            stacks=args.profile_stacks == "on",
-            ring_records=args.profile_ring,
-            max_bytes=args.profile_max_bytes,
-        )
-        log.info("profile: %s", prof_path)
     try:
         config, plan = model.open_config(
-            args.model if native else None,
-            options,
-            args.deterministic,
-            draft,
-            args.table_cache,
-            profile=profile,
-            **workers,
+            args.model if native else None, options, args.deterministic, draft, args.table_cache, **workers
         )
         mem_total = the_host.mem_total if the_host is not None else None
         in_ram, ngram_huge = ngram_placement(args.ngram_ram, plan, mem_total) if native else (False, 0)
         if in_ram or ngram_huge:
             options = dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge)
             config, plan = model.open_config(
-                args.model,
-                options,
-                args.deterministic,
-                draft,
-                args.table_cache,
-                profile=profile,
-                **workers,
+                args.model, options, args.deterministic, draft, args.table_cache, **workers
             )
     except PlanError as exc:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)

@@ -1,28 +1,19 @@
 # Profiling
 
-The engine writes a runtime profile: one JSONL file of hierarchical spans, each with an exact start and duration,
-plus sampled C++ call stacks. It is off until a run names a file. A plan that runs while it is on is recorded in
-full: host work, each card's kernel launches and the time between them.
+The engine writes a runtime profile every run: one JSONL file of hierarchical spans, each with an exact start and
+duration, plus sampled C++ call stacks. Every plan is recorded in full: host work, each card's kernel launches and
+the time between them.
 
 This page holds the decisions and their reasons.
 
-## Turning it on
+## Where it writes
 
-The engine process takes:
+The profiler is always on. `engine_open` starts it, `engine_close` stops it, and the core prints the file's path to
+stderr. The path is `ENGINE_CACHE_DIR/c0ven-profile-<pid>.jsonl` when that variable is set, else
+`$TMPDIR/c0ven-profile-<pid>.jsonl`, else `/tmp/c0ven-profile-<pid>.jsonl`.
 
-    --profile [PATH]          write the profile to PATH; without PATH, ENGINE_CACHE_DIR/profile-<pid>.jsonl
-    --profile-level N         1 host scopes, 2 with layers, 3 with every kernel; default 3
-    --profile-gpu MODE        off | layers | pairs; default pairs
-    --profile-stacks MODE     on | off; default on
-    --profile-ring N          records per thread before the oldest are counted lost; default 16384
-    --profile-max-bytes N     start PATH.partN.jsonl past this many bytes; default 0, one file
-    --profile-flush-ms N      the writer's idle wait; default 1000
-
-`ENGINE_PROFILE` sets the path when `--profile` is absent. With no sub-option the profile is complete: host scopes,
-a timestamp pair around every kernel launch, and 100 Hz stack samples.
-
-The profiler starts at open and stops at close. It cannot be toggled later: recorded lists bake the timestamps and
-metadata at record time.
+There are no switches. Every plan is recorded in full: host scopes, a timestamp pair around every kernel launch,
+100 Hz stack samples. It cannot start later: recorded lists bake the timestamps and metadata at record time.
 
 ## What a span is
 
@@ -80,7 +71,7 @@ the `gpu.gap` spans and the host scopes around the list.
 ## Sampled call stacks
 
 While `stacks` is on, a sampler thread sends `SIGPROF` to each registered thread every 10 ms. The handler records the
-interrupted PC and up to 32 return addresses with `_Unwind_Backtrace`; the writer resolves them with `dladdr` and
+interrupted PC and up to 64 return addresses with `_Unwind_Backtrace`; the writer resolves them with `dladdr` and
 demangles C++ names. Each sample is one line:
 
     {"event":"sample","id":9060,"trace":7,"plan":55,"slot":-1,"tid":1,
@@ -116,9 +107,9 @@ derived from the same raw spans; self time is a span's duration less the union o
 
 ## Limits
 
-- A profile-on run is slower than the same run off, most with `gpu=pairs`; use it to attribute time, not to claim a
+- The profiler makes a run slower than an unprofiled build would be; use it to attribute time, not to claim a
   performance number.
-- `together()` overlap is off while GPU profiling is on, so overlapped launches appear serialized.
+- `together()` overlap is off while recording GPU windows, so overlapped launches appear serialized.
 - Host durations are `steady_clock` nanoseconds; each read costs about 20 ns. A span's start and end are separate
   reads, so nested spans agree to that cost.
 - GPU durations carry the tick (52 ns) and the timestamp command's write latency; the `gpu_clock` line gives the

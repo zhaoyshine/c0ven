@@ -19,8 +19,8 @@ arena to `engine_info`; version 13 the loader's threads, the n-gram table in RAM
 rates; version 19 the arena in reserved huge pages (`HUGETLB`); version 20 `engine_queue_stuck`; version 21 the
 counters of steps and rounds run while a slot reads its prompt and the timing record of the draft pass (ADR-0071);
 version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the cache's rows in `engine_info`
-(ADR-0070); version 24 the runtime profiler (`engine_profile_config`, `engine_profile_stats`,
-`engine_tag_request`, `engine_read_profile`) and `engine_config.profile` (docs/PROFILING.md).
+(ADR-0070); version 24 the always-on runtime profiler (`engine_profile_stats`, `engine_tag_request`,
+`engine_read_profile`; docs/PROFILING.md).
 """
 
 from __future__ import annotations
@@ -85,20 +85,6 @@ class CTimingKind(IntEnum):
     DRAFT = 4
 
 
-class CProfileConfig(ctypes.Structure):
-    """`engine_profile_config`: where the profiler writes, and what it collects (docs/PROFILING.md)."""
-
-    _fields_ = (
-        ("path", ctypes.c_char_p),
-        ("level", ctypes.c_uint32),
-        ("gpu", ctypes.c_uint32),
-        ("stacks", ctypes.c_uint32),
-        ("ring_records", ctypes.c_uint32),
-        ("max_bytes", ctypes.c_uint64),
-        ("flush_ms", ctypes.c_uint32),
-    )
-
-
 class CProfileStats(ctypes.Structure):
     """`engine_profile_stats`: the profiler's totals since open."""
 
@@ -134,7 +120,6 @@ class CConfig(ctypes.Structure):
         ("kv_pages", ctypes.c_uint32),
         ("kv_resident_cells", ctypes.c_uint32),
         ("ngram_huge_bytes", ctypes.c_uint64),
-        ("profile", ctypes.POINTER(CProfileConfig)),
     )
 
 
@@ -351,7 +336,6 @@ class CAbiRow(ctypes.Structure):
 
 STRUCTS: dict[str, type[ctypes.Structure]] = {
     "engine_config": CConfig,
-    "engine_profile_config": CProfileConfig,
     "engine_profile_stats": CProfileStats,
     "engine_info": CInfo,
     "engine_settings": CSettings,

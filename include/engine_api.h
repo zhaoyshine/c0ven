@@ -35,19 +35,6 @@ typedef enum {
 
 typedef struct engine_ctx engine_ctx;
 
-/* The runtime profiler (docs/PROFILING.md): off unless engine_config.profile names it. When on it writes one JSONL
- * file of hierarchical spans: host scopes, and each card's kernel launches with their own clock, under the plan that
- * recorded them. Turned on once at open, before any plan; every plan after it is traced in full. */
-typedef struct {
-  const char *path;       /* the file to write; null: off */
-  uint32_t level;         /* 1 host scopes, 2 with layers, 3 with every kernel; default 3 */
-  uint32_t gpu;           /* 0 off, 1 one span per layer, 2 a timestamp pair around every launch; default 2 */
-  uint32_t stacks;        /* sample call stacks: 1 on, 0 off; default on where the build has the sampler */
-  uint32_t ring_records;  /* records per thread before the oldest are counted lost; default 16384 */
-  uint64_t max_bytes;     /* rotate to <path>.partN.jsonl past this many bytes; 0: one file */
-  uint32_t flush_ms;      /* how long the writer waits with nothing to do; default 1000 */
-} engine_profile_config;
-
 /* What open loads and allocates. Zero means the default given here. */
 typedef struct {
   const char *model_path;      /* the first shard of the GGUF */
@@ -76,7 +63,6 @@ typedef struct {
                                   own memory; without it the row cache, as many rows as they hold, when that is more
                                   than the default 1,048,576. If they cannot be mapped, the log says so and the table
                                   is read from the file with the default cache. 0: none */
-  const engine_profile_config *profile; /* null: no profile */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -320,7 +306,7 @@ typedef struct {
 } engine_slot_stats;
 
 /* The profiler's totals since open (docs/PROFILING.md): the spans written, those its rings dropped (and so are
- * missing from the file), the bytes written, and the file parts. */
+ * missing from the file), the bytes written, and the file parts. The profile is always on. */
 typedef struct {
   uint64_t spans;
   uint64_t dropped;

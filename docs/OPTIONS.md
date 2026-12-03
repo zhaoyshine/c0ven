@@ -44,12 +44,10 @@ each card, for a card that also drives a desktop (`python -m engine --help` list
 
 ## Profiling
 
-`--engine-arg '--profile=/tmp/run.jsonl'` turns on the runtime profile for the whole run: host spans, a timestamp
-pair around every kernel launch, and 100 Hz sampled C++ stacks ([PROFILING.md](PROFILING.md)). Without a path the
-file goes in `ENGINE_CACHE_DIR`. With no other option it records everything; `--profile-gpu off|layers|pairs`,
-`--profile-stacks on|off`, `--profile-level 1|2|3`, `--profile-ring N`, `--profile-max-bytes N` and
-`--profile-flush-ms N` tune it. `ENGINE_PROFILE` sets the path when the flag is absent. The profile makes the run
-slower, most with `gpu=pairs`, so use it to find where time goes, not to measure a performance number.
+The runtime profile is always on: host spans, a timestamp pair around every kernel launch, and 100 Hz sampled C++
+stacks ([PROFILING.md](PROFILING.md)). The file is `ENGINE_CACHE_DIR/c0ven-profile-<pid>.jsonl` when that variable is
+set, else `$TMPDIR`, else `/tmp`, and the engine prints its path. There are no flags. The profile makes the run
+slower, so use it to find where time goes, not to measure a performance number.
 
 ## Reserved huge pages
 

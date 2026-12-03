@@ -28,8 +28,7 @@ def test_fields_do_not_overlap():
 
 def test_sizes_from_the_header():
     """Sizes worked out by hand from engine_api.h, on x86-64."""
-    assert ctypes.sizeof(abi.CConfig) == 104
-    assert ctypes.sizeof(abi.CProfileConfig) == 40
+    assert ctypes.sizeof(abi.CConfig) == 96
     assert ctypes.sizeof(abi.CProfileStats) == 48
     assert ctypes.sizeof(abi.CInfo) == 176
     assert ctypes.sizeof(abi.CCard) == 120

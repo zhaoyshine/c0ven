@@ -193,7 +193,7 @@ struct UnwindBuf {
 _Unwind_Reason_Code unwind_cb(struct _Unwind_Context *ctx, void *p) {
   auto *b = static_cast<UnwindBuf *>(p);
   const uintptr_t ip = _Unwind_GetIP(ctx);
-  if (ip && b->sample->n < 32) b->sample->pc[b->sample->n++] = ip;
+  if (ip && b->sample->n < 64) b->sample->pc[b->sample->n++] = ip;
   return _URC_NO_REASON;
 }
 
@@ -481,9 +481,16 @@ void start(const Config &c) {
     p.ctl.clear();
   }
   p.f = std::fopen(c.path.c_str(), "w");
-  if (!p.f) {
-    p.failed = true;
-    return;
+  if (p.f) {
+    p.base_path = c.path;
+  } else {
+    const std::string alt = "/tmp/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+    p.f = std::fopen(alt.c_str(), "w");
+    if (!p.f) {
+      p.failed = true;
+      return;
+    }
+    p.base_path = alt;
   }
   p.files = 1;
   p.started_ns = now_ns();

@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from engine.api.interface import OpenConfig, ProfileConfig, Tensor
+from engine.api.interface import OpenConfig, Tensor
 from engine.memory_plan import MemoryPlan, PlanOptions, plan
 from engine.models.qwen4exp.draft import DFLASH_FILES, read_shapes, split_layout_error
 from engine.models.qwen4exp.memory import model_memory
@@ -80,7 +80,6 @@ def open_config(
     table_cache: Path | None = None,
     *,
     cpu_workers: int = CPU_WORKERS,
-    profile: ProfileConfig | None = None,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """The config for `open`. Without a model file the tensor table is the committed IQ3_S one and no tensors are
     passed: enough for the mock and the reference. draft: the draft layer's directory, or None for no drafting.
@@ -112,7 +111,6 @@ def open_config(
         vocab_size=table.vocab,
         deterministic=deterministic,
         draft_dir=str(draft) if draft is not None else "",
-        profile=profile,
         ngram_in_ram=options.ngram_in_ram,
         ngram_hugetlb=options.ngram_hugetlb,
     )
