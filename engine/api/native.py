@@ -52,6 +52,7 @@ from engine.api.interface import (
     OpenConfig,
     PageChange,
     PageOp,
+    ProfileConfig,
     SlotSettings,
     SlotStats,
     StepPlan,
@@ -136,6 +137,7 @@ def load_library(path: Path | None = None) -> ctypes.CDLL:
             ctypes.c_int,
         ),
         "engine_admit_images": ([_ctx, _u32, ctypes.POINTER(abi.CImage), _u32], ctypes.c_int),
+        "engine_tag_request": ([_ctx, _u32, ctypes.c_uint64, ctypes.c_uint64], ctypes.c_int),
         "engine_release": ([_ctx, _u32], ctypes.c_int),
         "engine_submit": ([_ctx, ctypes.POINTER(abi.CStepPlan)], ctypes.c_int),
         "engine_poll": ([_ctx, ctypes.POINTER(abi.CEvent), _u32, _p_u32], ctypes.c_int),
@@ -145,6 +147,7 @@ def load_library(path: Path | None = None) -> ctypes.CDLL:
         "engine_drop": ([_ctx, _u32], ctypes.c_int),
         "engine_read_timing": ([_ctx, ctypes.POINTER(abi.CTiming), _u32, _p_u32], ctypes.c_int),
         "engine_read_stats": ([_ctx, ctypes.POINTER(abi.CStats)], ctypes.c_int),
+        "engine_read_profile": ([_ctx, ctypes.POINTER(abi.CProfileStats)], ctypes.c_int),
         "engine_read_slot_stats": ([_ctx, _u32, ctypes.POINTER(abi.CSlotStats)], ctypes.c_int),
         "engine_sleep": ([_ctx], ctypes.c_int),
         "engine_wake": ([_ctx, ctypes.POINTER(abi.CInfo)], ctypes.c_int),
@@ -201,6 +204,7 @@ class Core(Protocol):
     def open(self, config: abi.CConfig) -> abi.CInfo: ...
     def admit(self, slot: int, settings: abi.CSettings, prompt: Sequence[int]) -> None: ...
     def admit_images(self, slot: int, images: Sequence[Image]) -> None: ...
+    def tag_request(self, slot: int, request_id: int, received_ns: int) -> None: ...
     def release(self, slot: int) -> None: ...
     def submit(self, plan: abi.CStepPlan) -> bool:
         """False if the core's plan queue is full."""
@@ -213,6 +217,7 @@ class Core(Protocol):
     def drop(self, checkpoint_id: int) -> None: ...
     def read_timing(self, cap: int) -> list[abi.CTiming]: ...
     def read_stats(self) -> abi.CStats: ...
+    def read_profile(self) -> abi.CProfileStats: ...
     def slot_stats(self, slot: int) -> abi.CSlotStats:
         """Raises EngineError for a slot not admitted."""
         ...
@@ -262,6 +267,9 @@ class CtypesCore:
             c.pixels = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
         self._check(self._lib.engine_admit_images(self._ctx, slot, arr, len(images)), "admit_images")
 
+    def tag_request(self, slot: int, request_id: int, received_ns: int) -> None:
+        self._check(self._lib.engine_tag_request(self._ctx, slot, request_id, received_ns), "tag_request")
+
     def release(self, slot: int) -> None:
         self._check(self._lib.engine_release(self._ctx, slot), "release")
 
@@ -303,6 +311,11 @@ class CtypesCore:
     def read_stats(self) -> abi.CStats:
         out = abi.CStats()
         self._check(self._lib.engine_read_stats(self._ctx, ctypes.byref(out)), "read_stats")
+        return out
+
+    def read_profile(self) -> abi.CProfileStats:
+        out = abi.CProfileStats()
+        self._check(self._lib.engine_read_profile(self._ctx, ctypes.byref(out)), "read_profile")
         return out
 
     def slot_stats(self, slot: int) -> abi.CSlotStats:
@@ -414,6 +427,18 @@ class NativeEngine:
         self._vision_path = config.vision_path.encode()
         if self._vision_path:
             c.vision_path = self._vision_path
+        if config.profile is not None:
+            pc = abi.CProfileConfig()
+            self._profile_path = config.profile.path.encode()
+            pc.path = self._profile_path
+            pc.level = config.profile.level
+            pc.gpu = config.profile.gpu
+            pc.stacks = 1 if config.profile.stacks else 0
+            pc.ring_records = config.profile.ring_records
+            pc.max_bytes = config.profile.max_bytes
+            pc.flush_ms = config.profile.flush_ms
+            self._profile_config = pc
+            c.profile = ctypes.pointer(pc)
         info = self._core.open(c)
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
@@ -485,7 +510,15 @@ class NativeEngine:
         log.info("core awake: %d experts per layer, %.1f s", info.experts_per_layer, info.load_seconds)
         return self._facts(info)
 
-    def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
+    def admit(
+        self,
+        slot: int,
+        settings: SlotSettings,
+        prompt: tuple[int, ...],
+        images: tuple[Image, ...] = (),
+        trace_id: int = 0,
+        received_ns: int = 0,
+    ) -> None:
         _ = self.info
         if slot in self._slots:
             raise EngineError(ErrorCode.WRONG_STATE, f"slot {slot} is in use")
@@ -508,6 +541,12 @@ class NativeEngine:
         if images:
             try:
                 self._core.admit_images(slot, images)
+            except EngineError:
+                self._core.release(slot)
+                raise
+        if trace_id:
+            try:
+                self._core.tag_request(slot, trace_id, received_ns)
             except EngineError:
                 self._core.release(slot)
                 raise

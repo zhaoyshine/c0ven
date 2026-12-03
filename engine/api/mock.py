@@ -182,7 +182,15 @@ class MockEngine:
             fetch_rows=self._fetch_rows,
         )
 
-    def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
+    def admit(
+        self,
+        slot: int,
+        settings: SlotSettings,
+        prompt: tuple[int, ...],
+        images: tuple[Image, ...] = (),
+        trace_id: int = 0,
+        received_ns: int = 0,
+    ) -> None:
         config = self.config
         if not 0 <= slot < config.slots:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, f"slot {slot} out of range")

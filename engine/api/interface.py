@@ -126,6 +126,19 @@ class Tensor:
 
 
 @dataclass(frozen=True, slots=True)
+class ProfileConfig:
+    """The runtime profile to write (docs/PROFILING.md): off unless a path is given."""
+
+    path: str
+    level: int = 3
+    gpu: int = 2
+    stacks: bool = True
+    ring_records: int = 16384
+    max_bytes: int = 0
+    flush_ms: int = 1000
+
+
+@dataclass(frozen=True, slots=True)
 class OpenConfig:
     """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
 
@@ -146,6 +159,7 @@ class OpenConfig:
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
+    profile: ProfileConfig | None = None
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
@@ -472,7 +486,13 @@ class TimingStage(IntEnum):
 class Engine(Protocol):
     def open(self, config: OpenConfig) -> EngineFacts: ...
     def admit(
-        self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()
+        self,
+        slot: int,
+        settings: SlotSettings,
+        prompt: tuple[int, ...],
+        images: tuple[Image, ...] = (),
+        trace_id: int = 0,
+        received_ns: int = 0,
     ) -> None: ...
     def release(self, slot: int) -> None: ...
     def submit(self, plan: StepPlan) -> None: ...

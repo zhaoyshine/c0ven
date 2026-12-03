@@ -42,6 +42,15 @@ default it is in RAM when the host has room for it, `--hugepages`, which puts th
 huge pages (see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
 
+## Profiling
+
+`--engine-arg '--profile=/tmp/run.jsonl'` turns on the runtime profile for the whole run: host spans, a timestamp
+pair around every kernel launch, and 100 Hz sampled C++ stacks ([PROFILING.md](PROFILING.md)). Without a path the
+file goes in `ENGINE_CACHE_DIR`. With no other option it records everything; `--profile-gpu off|layers|pairs`,
+`--profile-stacks on|off`, `--profile-level 1|2|3`, `--profile-ring N`, `--profile-max-bytes N` and
+`--profile-flush-ms N` tune it. `ENGINE_PROFILE` sets the path when the flag is absent. The profile makes the run
+slower, most with `gpu=pairs`, so use it to find where time goes, not to measure a performance number.
+
 ## Reserved huge pages
 
 The cards read the expert arena in place. When the kernel moves one of its small pages, a card stops until it can
