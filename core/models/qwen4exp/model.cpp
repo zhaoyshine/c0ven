@@ -1230,8 +1230,8 @@ bool Model::big_self_check(uint32_t c) {
     L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
              {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, 1u, zero, 1.0f, dR2, zero},
              (f.N + 127) / 128, (f.T + 63) / 64, 1, 64);
-    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, nbw * ks * 8, 1, 1, 8, 1, 1);
-    L.launch(kernel(c, "pack", "pack_a"), {dX, f.T, f.K, f.K, ks, dXp}, nbx * ks * 8, 1, 1, 8, 1, 1);
+    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, nbw * ks, 1, 1, 8, 1, 1);
+    L.launch(kernel(c, "pack", "pack_a"), {dX, f.T, f.K, f.K, ks, dXp}, nbx * ks, 1, 1, 8, 1, 1);
     L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
              {dWp, dXp, f.N, f.K, dT, dY, f.N, 1u, zero, 1.0f, (f.N + 127) / 128, dY2, f.T},
              ((f.N + 127) / 128) * ((f.T + 127) / 128), 1, 1, 32, 4, 1);

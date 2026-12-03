@@ -520,9 +520,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (big) {
       const std::string tag = " " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(rows);
       if (opt_.trace) L.label(std::string("pack_b") + tag);
-      L.launch(kernel(c, "pack", "pack_b"), {W, N, K, ks, P.wp}, ((N + 7) / 8) * ks * 8, 1, 1, 8, 1, 1);
+      L.launch(kernel(c, "pack", "pack_b"), {W, N, K, ks, P.wp}, ((N + 7) / 8) * ks, 1, 1, 8, 1, 1);
       if (opt_.trace) L.label(std::string("pack_a") + tag);
-      L.launch(kernel(c, "pack", "pack_a"), {x, rows, K, ldx, ks, P.xp}, ((rows + 7) / 8) * ks * 8, 1, 1, 8, 1, 1);
+      L.launch(kernel(c, "pack", "pack_a"), {x, rows, K, ldx, ks, P.xp}, ((rows + 7) / 8) * ks, 1, 1, 8, 1, 1);
       const uint32_t nblk = (N + 127) / 128, mblk = (rows + 127) / 128;
       if (opt_.trace) L.label(std::string("gemm_big_p") + tag);
       L.launch(kernel(c, bf16 ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
@@ -551,9 +551,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       const std::string tag = " " + std::to_string(m.rows) + "x" + std::to_string(m.K) + " T" + std::to_string(T);
       if (opt_.trace) L.label(std::string("dequant_f16_p") + tag);
       L.launch(kernel(c, mod, "dequant_f16_p"), {m.p, m.rows, m.bpr, zero, units, P.wp, kstep, card.grids},
-               ((m.rows + 7) / 8) * units * 8, 1, 1, 8, 1, 1);
+               ((m.rows + 7) / 8) * units, 1, 1, 8, 1, 1);
       if (opt_.trace) L.label(std::string("pack_a") + tag);
-      L.launch(kernel(c, "pack", "pack_a"), {x, T, m.K, ldx, kstep, P.xp}, nbx * kstep * 8, 1, 1, 8, 1, 1);
+      L.launch(kernel(c, "pack", "pack_a"), {x, T, m.K, ldx, kstep, P.xp}, nbx * kstep, 1, 1, 8, 1, 1);
       if (opt_.trace) L.label(std::string("gemm_big_p") + tag);
       L.launch(kernel(c, "gemm_big", "gemm_big_p"),
                {P.wp, P.xp, m.rows, m.K, &pplan_->n, y, ldy, yhalf ? 1u : 0u, 0u, 1.0f, nblk, y2, T},
