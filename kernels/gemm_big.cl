@@ -1,11 +1,8 @@
 // The prompt path's products on the Alchemist XMX units at a work-group's tile of 128 tokens by 128 rows: a
 // sub-group of 8 computes 32 tokens by 32 rows (2 column groups of 16), and 4 column sub-groups by 4 token
-// sub-groups make the work-group. The work-group's operands go to local memory by all its sub-groups together and
-// double-buffered, so each byte of them is read from L2 once a work-group; they are written there in the DPAS
-// operands' layout (component c of a lane at word 8 c + lane), so each operand is one block read.
-// Structurally inferzero's gemm_xw8 (zero/kernels/gemm_xw8.cl) at 16-bit products.
-//
-// M = *ntok tokens, N rows of W, K columns; W and X are `ldw` / `ldx` elements apart. Y: f32, or fp16 when yhalf.
+// sub-groups make the work-group. Operands arrive in the DPAS layout (kernels/pack.cl, dequant_f16_p) and are
+// double-buffered in local memory so each byte is read from L2 once per work-group.
+// M = *ntok tokens (at most mrows), N rows of W, K columns (a multiple of 32). Y: f32, or fp16 when yhalf.
 #include "builtins.h"
 
 #include "dg2.h"
@@ -34,106 +31,33 @@ static inline float post(float x, uint mode) {
   return x;
 }
 
-__attribute__((intel_reqd_sub_group_size(SG8))) __kernel void gemm_big(
-    __global const ushort *restrict W, uint N, uint K, uint ldw, __global const ushort *restrict X, uint ldx,
-    __global const uint *restrict ntok, __global ushort *restrict Y, uint ldy, uint yhalf, uint mode, float scale,
-    uint nblk) {
-  const uint lane = get_sub_group_local_id();
-  const uint sx = get_local_id(0) / SG8;
-  const uint sy = get_local_id(1);
-  const uint wi = get_local_id(1) * get_local_size(0) + get_local_id(0);
-  const uint nwi = get_local_size(0) * get_local_size(1);
-  const uint g = get_group_id(0);
-  const uint cb = g % nblk, row = g / nblk;
-  const uint T = *ntok;
-  const uint m0 = row * BAX;              // the work-group's first token
-  const uint n0 = cb * BBX;               // its first row of W
-  const uint t0 = m0 + sy * BTM;          // this sub-group's first token
-  const uint c0 = n0 + sx * (16 * BNC);   // its first row
-  __local uint la[2][BAW];
-  __local uint lb[2][BBW];
-  float8 acc[BTG][BNH];
-#pragma unroll
-  for (uint t = 0; t < BTG; t++)
-#pragma unroll
-    for (uint h = 0; h < BNH; h++) acc[t][h] = (float8)0.0f;
-
-  // One stage: the work-group's operands for K values [k0, k0 + BKC). Word i of A: component c = (i >> 3) & 7 of
-  // lane l = i & 7, K step (i >> 6) & (BKA - 1), token group i >> 7. B: lane l = column, component c = K pair.
-#define BIG_STAGE(buf, k0)                                                                                   \
-  {                                                                                                          \
-    for (uint i = wi; i < BAW; i += nwi) {                                                                   \
-      const uint l_ = i & 7, c_ = (i >> 3) & 7, kb_ = (i / 64) % BKA, tg_ = i / (64 * BKA);                  \
-      const uint t_ = m0 + tg_ * 8 + c_, k_ = (k0) + kb_ * 16 + 2 * l_;                                      \
-      la[buf][i] = (t_ < T && k_ + 1 < K) ? *(__global const uint *)&X[(size_t)t_ * ldx + k_] : 0u;           \
-    }                                                                                                        \
-    for (uint i = wi; i < BBW; i += nwi) {                                                                   \
-      const uint l_ = i & 7, c_ = (i >> 3) & 7, kb_ = (i / 64) % BKA, cg_ = i / (64 * BKA);                  \
-      const uint n_ = n0 + cg_ * 8 + l_, k_ = (k0) + kb_ * 16 + 2 * c_;                                      \
-      lb[buf][i] = (n_ < N && k_ + 1 < K) ? *(__global const uint *)&W[(size_t)n_ * ldw + k_] : 0u;           \
-    }                                                                                                        \
-  }
-  const uint stages = (K + BKC - 1) / BKC;
-  BIG_STAGE(0, 0)
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint s = 0; s < stages; s++) {
-    const uint cur = s & 1;
-    if (s + 1 < stages) BIG_STAGE(cur ^ 1, (s + 1) * BKC)
-    // A lane reads one 16-value DPAS operand a block; B's four.
-#pragma unroll
-    for (uint kb = 0; kb < BKA; kb++) {
-      int8 b[BNH];
-#pragma unroll
-      for (uint h = 0; h < BNH; h++)
-        b[h] = as_int8(intel_sub_group_block_read8(lb[cur] + ((sx * BNH + h) * BKA + kb) * 64));
-#pragma unroll
-      for (uint t = 0; t < BTG; t++) {
-        const int8 a = as_int8(intel_sub_group_block_read8(la[cur] + ((sy * BTG + t) * BKA + kb) * 64));
-#pragma unroll
-        for (uint h = 0; h < BNH; h++) acc[t][h] = BIG_DPAS(a, b[h], acc[t][h]);
-      }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  // The epilogue: lane l of a block holds rows c0 + 8 h + l of the 8 tokens t0 + 8 t .. + 7.
-#pragma unroll
-  for (uint t = 0; t < BTG; t++) {
-#pragma unroll
-    for (uint h = 0; h < BNH; h++) {
-      const uint n = c0 + h * SG8 + lane;
-      float r[8];
-      vstore8(acc[t][h], 0, r);
-      for (uint m = 0; m < 8; m++) {
-        r[m] = post(r[m] * scale, mode);
-        const uint tt = t0 + t * 8 + m;
-        if (tt < T && n < N) {
-          if (yhalf)
-            vstore_half(r[m], (ulong)tt * ldy + n, (__global half *)Y);
-          else
-            ((__global float *)Y)[(ulong)tt * ldy + n] = r[m];
-        }
-      }
-    }
-  }
-}
-
-// As gemm_big, with the operands already in the DPAS layout (word 8 c + lane: component c of lane l), so a stage's
-// copy is a block read a unit: inferzero's PACKA / PACKW. A: [token group][K / 16 step][64]; B: [row group][step][64].
+// Operands in the DPAS layout (word 8 c + lane: component c of lane l): A [token group][K / 16 step][64],
+// B [row group][step][64]. band > 0 walks bands of `band` column blocks across all token blocks for L2 reuse of Wp.
 __attribute__((intel_reqd_sub_group_size(SG8))) __kernel void gemm_big_p(
     __global const uint *restrict Wp, __global const uint *restrict Xp, uint N, uint K, __global const uint *restrict ntok,
     __global ushort *restrict Y, uint ldy, uint yhalf, uint mode, float scale, uint nblk,
-    __global ushort *restrict Y2, uint mrows) {
+    __global ushort *restrict Y2, uint mrows, uint band) {
   const uint lane = get_sub_group_local_id();
   const uint sx = get_local_id(0) / SG8;
   const uint sy = get_local_id(1);
   const uint sid = sy * (get_local_size(0) / SG8) + sx;
   const uint nsg = (get_local_size(0) / SG8) * get_local_size(1);
   const uint g = get_group_id(0);
-  const uint cb = g % nblk, row = g / nblk;
-  const uint T = *ntok;
+  uint cb, row;
+  if (band) {
+    const uint tb = (mrows + BAX - 1) / BAX;
+    const uint b = g / (band * tb), rem = g % (band * tb), w = min(band, nblk - b * band);
+    cb = b * band + rem % w;
+    row = rem / w;
+  } else {
+    cb = g % nblk;
+    row = g / nblk;
+  }
+  const uint T = min(*ntok, mrows);
   const uint m0 = row * BAX, n0 = cb * BBX;
+  if (m0 >= T || n0 >= N) return;
   const uint ksteps = (K + 15) / 16;
-  const uint mag_a = (mrows + 7) / 8, mag_b = (N + 7) / 8;  // the groups packed
+  const uint mag_a = (T + 7) / 8, mag_b = (N + 7) / 8;  // active packed groups
   __local uint la[2][BAW];
   __local uint lb[2][BBW];
   float8 acc[BTG][BNH];
@@ -187,12 +111,22 @@ __attribute__((intel_reqd_sub_group_size(SG8))) __kernel void gemm_big_p(
       const uint n = nb + lane;
       float r[8];
       vstore8(acc[t][h], 0, r);
+      for (uint m = 0; m < 8; m++) r[m] = post(r[m] * scale, mode);
+      ushort hv[8];
+      if (yhalf)
+        for (uint m = 0; m < 8; m++) hv[m] = as_ushort(convert_half(r[m]));
+      const bool y_blk16 = yhalf && (ldy % SG8 == 0) && (((ulong)Y % 16) == 0) && (nb + SG8 <= N);
+      const bool y_blk32 = !yhalf && (ldy % SG8 == 0) && (((ulong)Y % 16) == 0) && (nb + SG8 <= N);
       for (uint m = 0; m < 8; m++) {
-        r[m] = post(r[m] * scale, mode);
         const uint tt = m0 + sy * BTM + t * 8 + m;
-        if (tt < T && n < N) {
+        if (tt >= T) break;
+        if (y_blk16) {
+          intel_sub_group_block_write_us(Y + (ulong)tt * ldy + nb, hv[m]);
+        } else if (y_blk32) {
+          intel_sub_group_block_write((__global uint *)Y + (ulong)tt * ldy + nb, as_uint(r[m]));
+        } else if (n < N) {
           if (yhalf)
-            vstore_half(r[m], (ulong)tt * ldy + n, (__global half *)Y);
+            Y[(ulong)tt * ldy + n] = hv[m];
           else
             ((__global float *)Y)[(ulong)tt * ldy + n] = r[m];
         }
@@ -201,14 +135,17 @@ __attribute__((intel_reqd_sub_group_size(SG8))) __kernel void gemm_big_p(
       // a value a lane otherwise.
       if (Y2 && yhalf) {
         if (ldy % SG8 == 0 && ((ulong)Y2 % 16) == 0 && nb + SG8 <= N) {
-          for (uint m = 0; m < 8; m++)
-            if (m0 + sy * BTM + t * 8 + m < T)
-              intel_sub_group_block_write_us(Y2 + (ulong)(m0 + sy * BTM + t * 8 + m) * ldy + nb,
-                                             (ushort)as_ushort(convert_half(r[m])));
+          for (uint m = 0; m < 8; m++) {
+            const uint tt = m0 + sy * BTM + t * 8 + m;
+            if (tt >= T) break;
+            intel_sub_group_block_write_us(Y2 + (ulong)tt * ldy + nb, hv[m]);
+          }
         } else if (n < N) {
-          for (uint m = 0; m < 8; m++)
-            if (m0 + sy * BTM + t * 8 + m < T)
-              vstore_half(r[m], (ulong)(m0 + sy * BTM + t * 8 + m) * ldy + n, (__global half *)Y2);
+          for (uint m = 0; m < 8; m++) {
+            const uint tt = m0 + sy * BTM + t * 8 + m;
+            if (tt >= T) break;
+            Y2[(ulong)tt * ldy + n] = hv[m];
+          }
         }
       }
     }

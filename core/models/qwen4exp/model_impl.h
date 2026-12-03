@@ -314,9 +314,9 @@ struct Model::PromptCard {
   // PLE.
   uint16_t *ub = nullptr;
   float *pv = nullptr, *gates = nullptr;
-  uint16_t *w16 = nullptr;  // a dense weight dequantised to fp16
+  uint16_t *w16 = nullptr;  // a dense weight dequantised to fp16 (on Alchemist, aliases wp)
   // Alchemist's big-tile products (kernels/gemm_big.cl): the dense weight and the chunk's activations in the DPAS
-  // layout, kernels/pack.cl. wp holds the largest dense matrix; xp the chunk's activations.
+  // layout, kernels/pack.cl. wp shares backing memory with w16; xp holds the chunk's packed activations.
   uint32_t *wp = nullptr, *xp = nullptr;
   uint64_t wcap = 0, xcap = 0;  // their words
   bool big_ok = false;          // the tile passed the self-check on this card's driver

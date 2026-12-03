@@ -84,22 +84,23 @@ int main() {
   };
 
   const ze::Card &cd = rt.cards()[card];
-  const bool big = (cd.ip_version >> 22) == 12 && ((cd.ip_version >> 14) & 0xff) == 55;
+  const bool big = cd.is_hpg();
   if (!big) std::printf("no Alchemist big tile on this card: dequant_f16_p not run\n");
   auto dequant_p = [&](uint32_t type, const std::string &name, const uint8_t *blocks, uint32_t rows, uint32_t K) {
     if (!big || K % 32) return;
     const uint32_t bpr = K / quant_block_values(type), units = K / 32, ksteps = K / 16, sent = 0xDEADBEEFu;
+    const uint64_t written = (uint64_t)((rows + 7) / 8) * ksteps * 64;
     const uint64_t words = (uint64_t)((rows + 127) / 128) * 16 * ksteps * 64;
     std::vector<uint8_t> runs(runs_bytes(type, (uint64_t)rows * bpr));
     to_runs(type, {{blocks, (uint64_t)bpr * quant_block_bytes(type), 0, rows, 0, bpr}}, runs.data());
-    std::vector<uint32_t> seed(8 * words + 64, sent), back(seed.size());
+    std::vector<uint32_t> seed(words + 64, sent), back(seed.size());
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
     auto *dP = static_cast<uint32_t *>(rt.alloc_device(card, seed.size() * 4));
     L.copy(dW, runs.data(), runs.size());
     L.copy(dP, seed.data(), seed.size() * 4);
     uint32_t zero = 0;
     L.launch(lib.get(card, "qgemm_" + lower(ggml_type_label(type)), "dequant_f16_p"),
-             {dW, rows, bpr, zero, units, dP, ksteps, grids}, ((rows + 7) / 8) * units, 1, 1, 8, 1, 1);
+             {dW, rows, bpr, zero, units, dP, ksteps, grids}, (units + 7) / 8, (rows + 7) / 8, 1, 64, 1, 1);
     L.synchronize();
     L.copy(back.data(), dP, back.size() * 4);
     L.synchronize();
@@ -113,8 +114,8 @@ int main() {
     const std::string what = std::string("dequant_f16_p ") + ggml_type_label(type) + " " + name;
     ck.check(what.c_str(), std::vector<double>(wf.begin(), wf.end()), got.data());
     bool full = true, tail = true;
-    for (uint64_t i = 0; i < (uint64_t)((rows + 7) / 8) * ksteps * 64; i++) full = full && back[i] != sent;
-    for (uint64_t i = words; i < seed.size(); i++) tail = tail && back[i] == sent;
+    for (uint64_t i = 0; i < written; i++) full = full && back[i] != sent;
+    for (uint64_t i = written; i < seed.size(); i++) tail = tail && back[i] == sent;
     ck.failures += !full;
     ck.failures += !tail;
     std::printf("%-58s %s\n", (what + ": every group").c_str(), full ? "written" : "FAIL, a group left unwritten");

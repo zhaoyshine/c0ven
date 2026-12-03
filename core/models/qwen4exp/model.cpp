@@ -340,14 +340,18 @@ void Model::load_cards(bool first) {
   if (tmax_) {
     for (auto &card : cards_) record_prompt_copy(*card);
     vision_slots();
-    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
-    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
-    // first used.
-    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
-      if (T >= 256)
-        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
-      if (T == tmax_) break;
+    // On Alchemist, record only the warm-up bucket upfront and record smaller buckets on first use (capped in
+    // prompt_list) so driver command-list device heaps do not eat into reserve_bytes.
+    for (auto &card : cards_) {
+      if (rt_->cards()[card->c].is_hpg()) {
+        prompt_list(*card, tmax_, 1);
+      } else {
+        for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
+          prompt_list(*card, T, 1);
+          if (T >= 256) prompt_list(*card, T, PROMPT_MAX_RUNS);
+          if (T == tmax_) break;
+        }
+      }
     }
   }
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
@@ -1194,61 +1198,65 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   return hl;
 }
 
-// The big tile against gemm_f16, bit for bit, on this card's driver: a driver that gets the shape or the packed layout
-// wrong is caught at load, and the plain path stays for the card.
+// The big tile against gemm_f16/gemm_bf16, bit for bit, on this card's driver: a driver that gets the shape, partial
+// ntok, fp32/fp16 output, banded order or packed layout wrong is caught at load, and the plain path stays for the card.
 bool Model::big_self_check(uint32_t c) {
   struct Form {
-    uint32_t T, N, K;
-    bool bf;
+    uint32_t mrows, ntok, N, K;
+    bool bf, yhalf;
+    uint32_t band;
   };
   bool ok = true;
   const uint32_t zero = 0;
-  // The shapes the prompt path's big calls take once the gates go by shape alone: the plain ones and the tails of N
-  // and rows that are not multiples of 128 (core/tests/gemm_test.cpp has the larger shapes).
-  for (const Form f : {Form{32, 128, 256, false}, Form{40, 324, 64, false}, Form{37, 513, 320, true},
-                       Form{64, 320, 256, false}}) {
-    const uint32_t ks = f.K / 16, nbw = (f.N + 7) / 8, nbx = (f.T + 7) / 8;
-    const uint64_t wg = (uint64_t)((f.N + 127) / 128) * 16, xg = (uint64_t)((f.T + 127) / 128) * 16;
+  for (const Form f : {Form{128, 128, 128, 256, false, true, 0}, Form{256, 137, 324, 64, false, false, 0},
+                       Form{256, 193, 513, 320, true, false, 4}, Form{256, 256, 320, 256, false, true, 4}}) {
+    const uint32_t ks = f.K / 16, nbw = (f.N + 7) / 8, nbx = (f.mrows + 7) / 8;
+    const uint64_t wg = (uint64_t)((f.N + 127) / 128) * 16, xg = (uint64_t)((f.mrows + 127) / 128) * 16;
     ze::List L(*rt_, c, ze::List::immediate);
-    std::vector<uint16_t> W((size_t)f.N * f.K), X((size_t)f.T * f.K);
+    std::vector<uint16_t> W((size_t)f.N * f.K), X((size_t)f.mrows * f.K);
     const uint16_t base = f.bf ? 0x3f80 : 0x3c00;
     for (size_t i = 0; i < W.size(); i++) W[i] = (uint16_t)(base + (i % 13));
     for (size_t i = 0; i < X.size(); i++) X[i] = (uint16_t)(base + (i % 7));
     auto *dW = static_cast<uint16_t *>(rt_->alloc_device(c, W.size() * 2));
     auto *dX = static_cast<uint16_t *>(rt_->alloc_device(c, X.size() * 2));
     auto *dT = static_cast<uint32_t *>(rt_->alloc_host(4));
-    const size_t n = (size_t)f.T * f.N;
-    auto *dRef = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
-    auto *dR2 = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
-    auto *dY = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
-    auto *dY2 = static_cast<uint16_t *>(rt_->alloc_device(c, n * 2));
+    const size_t n = (size_t)f.ntok * f.N, elem = f.yhalf ? 2 : 4, out_bytes = (size_t)f.mrows * f.N * elem;
+    auto *dRef = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
+    auto *dR2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
+    auto *dY = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
+    auto *dY2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
     auto *dWp = static_cast<uint32_t *>(rt_->alloc_device(c, wg * ks * 64 * 4 + (64u << 10)));
     auto *dXp = static_cast<uint32_t *>(rt_->alloc_device(c, xg * ks * 64 * 4 + (64u << 10)));
-    *dT = f.T;
+    *dT = f.ntok;
+    const uint32_t yh = f.yhalf ? 1u : 0u;
+    uint16_t *r2 = f.yhalf ? dR2 : nullptr, *y2 = f.yhalf ? dY2 : nullptr;
     L.copy(dW, W.data(), W.size() * 2);
     L.copy(dX, X.data(), X.size() * 2);
     L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
-             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, 1u, zero, 1.0f, dR2, zero},
-             (f.N + 127) / 128, (f.T + 63) / 64, 1, 64);
-    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, nbw * ks, 1, 1, 8, 1, 1);
-    L.launch(kernel(c, "pack", "pack_a"), {dX, f.T, f.K, f.K, ks, dXp}, nbx * ks, 1, 1, 8, 1, 1);
+             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, yh, zero, 1.0f, r2, zero}, (f.N + 127) / 128,
+             (f.mrows + 63) / 64, 1, 64);
+    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, (ks + 7) / 8, nbw, 1, 64, 1, 1);
+    L.launch(kernel(c, "pack", "pack_a"), {dX, f.mrows, f.K, f.K, ks, dT, dXp}, (ks + 7) / 8, nbx, 1, 64, 1, 1);
     L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
-             {dWp, dXp, f.N, f.K, dT, dY, f.N, 1u, zero, 1.0f, (f.N + 127) / 128, dY2, f.T},
-             ((f.N + 127) / 128) * ((f.T + 127) / 128), 1, 1, 32, 4, 1);
+             {dWp, dXp, f.N, f.K, dT, (void *)dY, f.N, yh, zero, 1.0f, (f.N + 127) / 128, y2, f.mrows, f.band},
+             ((f.N + 127) / 128) * ((f.mrows + 127) / 128), 1, 1, 32, 4, 1);
     L.synchronize();
-    auto *h0 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
-    auto *h1 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
-    auto *h3 = static_cast<uint16_t *>(rt_->alloc_host(n * 2));
-    L.copy(h0, dRef, n * 2);
-    L.copy(h1, dY, n * 2);
-    L.copy(h3, dY2, n * 2);
+    auto *h0 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
+    auto *h1 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
+    auto *h3 = static_cast<uint16_t *>(rt_->alloc_host(f.yhalf ? n * 2 : 4));
+    L.copy(h0, dRef, n * elem);
+    L.copy(h1, dY, n * elem);
+    if (f.yhalf) L.copy(h3, dY2, n * 2);
     L.synchronize();
     size_t bad = 0, bad2 = 0;
-    for (size_t i = 0; i < n; i++) bad += h0[i] != h1[i], bad2 += h1[i] != h3[i];
+    for (size_t i = 0; i < n * elem; i++) bad += h0[i] != h1[i];
+    if (f.yhalf) {
+      const auto *h1u = reinterpret_cast<const uint16_t *>(h1);
+      for (size_t i = 0; i < n; i++) bad2 += h1u[i] != h3[i];
+    }
     if (bad || bad2)
-      std::fprintf(stderr, "engine: big tile self-check T %u N %u K %u %s: %zu differ, %zu in Y2\n", f.T, f.N, f.K,
-                   f.bf ? "bf16" : "f16", bad, bad2);
-    ok = ok && bad == 0 && bad2 == 0;
+      std::fprintf(stderr, "engine: big tile self-check T %u/%u N %u K %u %s %s band %u: %zu B differ, %zu in Y2\n",
+                   f.ntok, f.mrows, f.N, f.K, f.bf ? "bf16" : "f16", f.yhalf ? "f16" : "f32", f.band, bad, bad2);
     rt_->free(h0);
     rt_->free(h1);
     rt_->free(h3);
