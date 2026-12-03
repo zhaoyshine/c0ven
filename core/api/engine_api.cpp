@@ -159,12 +159,26 @@ uint64_t now_ns() {
              std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// The always-on profile's file: ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per process.
+// The always-on profile's file, one per process: beside the cache directory when ENGINE_CACHE_DIR is set, else in
+// TMPDIR, else /tmp.
 std::string profile_path() {
+  std::string base;
   const char *dir = std::getenv("ENGINE_CACHE_DIR");
-  const char *tmp = std::getenv("TMPDIR");
-  std::string base = dir && *dir ? dir : (tmp && *tmp ? tmp : "/tmp");
-  while (!base.empty() && base.back() == '/') base.pop_back();
+  if (dir && *dir) {
+    std::string cache = dir;
+    while (cache.size() > 1 && cache.back() == '/') cache.pop_back();
+    const size_t slash = cache.find_last_of('/');
+    if (slash == std::string::npos)
+      base = ".";
+    else if (slash == 0)
+      base = "/";
+    else
+      base = cache.substr(0, slash);
+  } else {
+    const char *tmp = std::getenv("TMPDIR");
+    base = tmp && *tmp ? tmp : "/tmp";
+  }
+  while (base.size() > 1 && base.back() == '/') base.pop_back();
   return base + "/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
 }
 
