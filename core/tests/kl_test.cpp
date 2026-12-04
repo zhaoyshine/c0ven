@@ -232,6 +232,7 @@ int main(int argc, char **argv) {
   const uint32_t prompt = argc > 4 ? (uint32_t)std::stoul(argv[4]) : 0;
 
   qwen4exp::Options opt;
+  opt.hugetlb_arena = true;
   opt.max_cards = argc > 3 ? (uint32_t)std::stoul(argv[3]) : 2;
   opt.max_ctx = 4096;
   opt.prompt_chunk = prompt ? 512 : 0;

@@ -163,6 +163,7 @@ int main(int argc, char **argv) {
   fclose(f);
   engine_config cfg;
   memset(&cfg, 0, sizeof cfg);
+  cfg.flags = ENGINE_CONFIG_HUGETLB;
   cfg.model_path = argv[1];
   cfg.max_ctx = 1024;
   cfg.slots = 2;

@@ -14,6 +14,13 @@ Level Zero has no CPU device, so every kernel test needs a Battlemage card, a B6
 
 ## The levels
 
+The full-model core tests (`batch_test`, `pack_test`, `dflash_test`, `kl_test`, `encoder_test` and `api_test`)
+request reserved huge pages for the expert arena, as the served configurations of `tools/check.py` do. They need
+enough free reserved pages for the whole arena. CTest fails a run if the allocator reports falling back to ordinary
+memory, even when its numerical comparisons pass. Run these tests through CTest so this check applies. With `ctest
+-V`, each load reports how many arena pieces use reserved huge pages; every piece must use them. Missing model or
+reference files still skip a test.
+
 | Level | Checks | Against | Runs on | Time limit |
 | --- | --- | --- | --- | --- |
 | 1. Host | Python: the scheduler, admission, sequence state, the memory plan, the tensor table, the protocol, the front end on the mock engine ([ADR-0022](adr/0022-two-processes-python-and-cpp.md)). C++: layouts shared across the C ABI, ring buffers, the arena's free list | values written in the test; the C ABI's struct sizes and offsets, from both sides; ggml, for the quantised types' tables and CPU dot products | anywhere, no card | 30 s |

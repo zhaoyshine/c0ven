@@ -66,3 +66,7 @@ add_test(NAME api_test COMMAND api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S
 set_tests_properties(api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(api_test ${kernels})
+
+# Numerical agreement cannot make a run with the wrong arena backing pass.
+set_tests_properties(batch_test pack_test dflash_test kl_test encoder_test api_test PROPERTIES
+  FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")

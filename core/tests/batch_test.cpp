@@ -56,6 +56,7 @@ int main(int argc, char **argv) {
   }
   EXPECT(seqs.size() == S, "fewer than %u reference prompts of %u tokens", S, N);
   qwen4exp::Options opt;
+  opt.hugetlb_arena = true;
   opt.slots = S;
   opt.max_ctx = 1024;
   opt.prompt_chunk = 0;
