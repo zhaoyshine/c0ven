@@ -68,6 +68,8 @@ class FakeCore:
     image_tokens_max: int = 256
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
+    tags: dict[int, tuple[int, int]] = field(default_factory=lambda: {})
+    """Each slot's (request id, received ns), as engine_tag_request gave them."""
     cards: int = 2
     npp: int = 0
     kv_pages: int = 0
@@ -120,6 +122,10 @@ class FakeCore:
         assert slot in self.slots, "images for a slot not admitted"
         assert not self.slots[slot].tokens, "images after the slot began"
         self.images[slot] = list(images)
+
+    def tag_request(self, slot: int, request_id: int, received_ns: int) -> None:
+        assert slot in self.slots, "tag for a slot not admitted"
+        self.tags[slot] = (request_id, received_ns)
 
     def release(self, slot: int) -> None:
         self.slots.pop(slot, None)
@@ -280,6 +286,9 @@ class FakeCore:
 
     def read_stats(self) -> abi.CStats:
         return abi.CStats(up_ns=1_000_000_000, plans=self.seq, steps=self.decode_steps, step_rows=self.decode_rows)
+
+    def read_profile(self) -> abi.CProfileStats:
+        return abi.CProfileStats()
 
     def slot_stats(self, slot: int) -> abi.CSlotStats:
         s = self.slots.get(slot)

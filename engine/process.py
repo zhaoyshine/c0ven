@@ -32,7 +32,15 @@ import gguf
 
 import protocol
 from engine import fit, host
-from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
+from engine.api.interface import (
+    CORE_RESERVE,
+    IMAGE_PATCH_BYTES,
+    Engine,
+    EngineError,
+    EngineFacts,
+    Image,
+    OpenConfig,
+)
 from engine.gguf_files import first_shard
 from engine.memory_plan import (
     GIB,

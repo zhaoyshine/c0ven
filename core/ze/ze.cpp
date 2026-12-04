@@ -564,6 +564,7 @@ List::OneUser::~OneUser() {
 }
 
 List::~List() {
+  if (prof_ts_) rt_.free(prof_ts_);
   if (stuck) return;
   if (kind_ == immediate) {
     if (list_) zeCommandListDestroy(list_);
@@ -576,6 +577,37 @@ List::~List() {
     for (ze_event_pool_handle_t pool : split_pools_) zeEventPoolDestroy(pool);
   }
   if (owns_queue_ && queue_) zeCommandQueueDestroy(queue_);
+}
+
+void List::enable_gpu_profile(uint32_t mode, size_t max_launches) {
+  ONE_USER;
+  if (!mode || !max_launches || prof_) return;
+  prof_ = true;
+  prof_mode_ = mode;
+  prof_cap_ = max_launches;
+  prof_ts_ = static_cast<uint64_t *>(rt_.alloc_host(max_launches * 2 * sizeof(uint64_t)));
+  prof_launches_.reserve(max_launches);
+  const Card &c = rt_.cards().at(card_);
+  if (c.timer_hz) {
+    uint64_t host = 0, dev = 0;
+    if (zeDeviceGetGlobalTimestamps(c.device, &host, &dev) == ZE_RESULT_SUCCESS) {
+      const long double ticks_ns = static_cast<long double>(dev & c.timestamp_mask) * 1e9L / c.timer_hz;
+      const int64_t offset = static_cast<int64_t>(host) - static_cast<int64_t>(ticks_ns);
+      prof::gpu_clock(card_, c.timer_hz, c.timestamp_mask, offset, 200, "zeDeviceGetGlobalTimestamps");
+    } else {
+      prof::gpu_clock(card_, c.timer_hz, c.timestamp_mask, 0, 0, "device-ticks");
+    }
+  }
+}
+
+void List::emit_prof(uint32_t part) {
+  if (!prof_ || part >= prof_part_begin_.size()) return;
+  const size_t begin = prof_part_begin_[part];
+  const size_t end =
+      part + 1 < prof_part_begin_.size() ? prof_part_begin_[part + 1] : prof_launches_.size();
+  if (end <= begin || part >= prof_parent_.size()) return;
+  prof::gpu_run(card_, prof_launches_.data() + begin, end - begin, prof_ts_ + 2 * begin, 2 * (end - begin),
+                prof_parent_[part], prof_trace_[part], prof_slot_[part], prof_plan_[part], prof_mode_ != 1);
 }
 
 void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_t gx, uint32_t gy, uint32_t gz,
@@ -597,8 +629,22 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   ZE_CHECK(zeKernelSetGroupSize(k, lx, ly, lz));
   ze_group_count_t g = {gx, gy, gz};
   std::vector<ze_event_handle_t> w(wait);
+  const bool prof_now = prof_ && prof_launches_.size() < prof_cap_;
+  if (prof_now) timestamp(prof_ts_ + 2 * prof_launches_.size());
   ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
-  if (!in_order_ && (!together_ || trace_)) barrier();
+  if (!in_order_ && (!together_ || trace_ || prof_now)) barrier();
+  if (prof_now) {
+    timestamp(prof_ts_ + 2 * prof_launches_.size() + 1);
+    size_t len = 0;
+    ZE_CHECK(zeKernelGetName(k, &len, nullptr));
+    std::string name(len, '\0');
+    ZE_CHECK(zeKernelGetName(k, &len, name.data()));
+    if (!name.empty() && name.back() == '\0') name.pop_back();
+    prof_launches_.push_back({card_, prof_layer_, prof::intern(label_.empty() ? name.c_str() : label_.c_str()),
+                              static_cast<uint16_t>(prof::Cat::kKernel), 0, gx});
+    label_.clear();
+    return;
+  }
   if (trace_ && trace_names_.size() + 1 < trace_cap_) {
     size_t len = 0;
     ZE_CHECK(zeKernelGetName(k, &len, nullptr));
@@ -704,6 +750,7 @@ void List::split() {
   ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
   ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
   parts_.push_back({list_, fence_, false});
+  if (prof_) prof_part_begin_.push_back(prof_launches_.size());
   together_ = false;
 }
 
@@ -721,6 +768,19 @@ void List::execute() {
 void List::execute_part(uint32_t part) {
   ONE_USER;
   if (kind_ != regular) throw std::runtime_error("execute_part() on an immediate list");
+  if (prof_) {
+    if (prof_parent_.size() < parts_.size()) {
+      prof_parent_.resize(parts_.size(), 0);
+      prof_trace_.resize(parts_.size(), 0);
+      prof_slot_.resize(parts_.size(), UINT32_MAX);
+      prof_plan_.resize(parts_.size(), 0);
+    }
+    prof_parent_[part] = prof::current_span();
+    const prof::Context c = prof::context();
+    prof_trace_[part] = c.trace;
+    prof_slot_[part] = c.slot;
+    prof_plan_[part] = c.plan;
+  }
   if (part == 0)
     for (ze_event_handle_t e : split_events_) ZE_CHECK(zeEventHostReset(e));
   Part &p = parts_.at(part);
@@ -847,6 +907,14 @@ void List::synchronize() {
                                " s; its engine may have been reset (the kernel log, /sys/class/devcoredump)");
     }
     check(r, "zeCommandListHostSynchronize");
+    if (prof_) {
+      prof_parent_.assign(1, prof::current_span());
+      const prof::Context c = prof::context();
+      prof_trace_.assign(1, c.trace);
+      prof_slot_.assign(1, c.slot);
+      prof_plan_.assign(1, c.plan);
+      emit_prof(0);
+    }
     return;
   }
   synchronize_part(0);
@@ -864,6 +932,7 @@ void List::synchronize_part(uint32_t part) {
                              " s; its engine may have been reset (the kernel log, /sys/class/devcoredump)");
   }
   check(r, "zeFenceHostSynchronize");
+  emit_prof(part);
 }
 
 void List::reset_list() {

@@ -1325,6 +1325,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   if (opt_.trace) {
     card.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(card.trace[key], 8192);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 8192);
   }
   L.copy(card.plan, plan_, sizeof(StepPlan));
   // The BF16 products, on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), as the reference rounds a
@@ -1417,6 +1419,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   bool normed = false;  // the layer's first norm done by the exchange before it
   size_t mi = 0;
   for (uint32_t l = 0; l < shape_.layers; l++) {
+    L.profile_layer(l);
     Layer &Ly = card.layers[l];
     if (l == 1) {  // the PLE module (MODEL_IO.md, 1.3), after the host has read the rows (ADR-0015)
       L.wait({(*events_)[ngram_ev()]});

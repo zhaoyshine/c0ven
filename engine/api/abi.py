@@ -1,4 +1,4 @@
-"""A hand-written mirror of `include/engine_api.h`, the C ABI, version 9 (ADR-0024, item 6).
+"""A hand-written mirror of `include/engine_api.h`, the C ABI, version 24 (ADR-0024, item 6).
 
 This file and the header must agree byte for byte. `layout()` lists every struct's size and every field's offset in
 the form the core's `engine_abi_layout` returns them, and tests/host/test_abi.py compares the two.
@@ -19,7 +19,8 @@ arena to `engine_info`; version 13 the loader's threads, the n-gram table in RAM
 rates; version 19 the arena in reserved huge pages (`HUGETLB`); version 20 `engine_queue_stuck`; version 21 the
 counters of steps and rounds run while a slot reads its prompt and the timing record of the draft pass (ADR-0071);
 version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the cache's rows in `engine_info`
-(ADR-0070).
+(ADR-0070); version 24 the always-on runtime profiler (`engine_profile_stats`, `engine_tag_request`,
+`engine_read_profile`; docs/PROFILING.md).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 23
+ABI_VERSION = 24
 
 MAX_STOP = 8
 MAX_STEP_SLOTS = 8
@@ -82,6 +83,21 @@ class CTimingKind(IntEnum):
     DECODE = 2
     ROUND = 3
     DRAFT = 4
+
+
+class CProfileStats(ctypes.Structure):
+    """`engine_profile_stats`: the profiler's totals since open."""
+
+    _fields_ = (
+        ("spans", ctypes.c_uint64),
+        ("dropped", ctypes.c_uint64),
+        ("bytes", ctypes.c_uint64),
+        ("files", ctypes.c_uint64),
+        ("enabled", ctypes.c_uint32),
+        ("level", ctypes.c_uint32),
+        ("gpu", ctypes.c_uint32),
+        ("stacks", ctypes.c_uint32),
+    )
 
 
 class CConfig(ctypes.Structure):
@@ -320,6 +336,7 @@ class CAbiRow(ctypes.Structure):
 
 STRUCTS: dict[str, type[ctypes.Structure]] = {
     "engine_config": CConfig,
+    "engine_profile_stats": CProfileStats,
     "engine_info": CInfo,
     "engine_settings": CSettings,
     "engine_page_change": CPageChange,
