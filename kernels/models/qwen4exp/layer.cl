@@ -123,6 +123,105 @@ __kernel void hc_mix(__global const float *n, __global const float *a, __global 
 // to_bf16_rows), 16 or 8 of W's value-major rows a sub-group (4 values' a for the 4 streams), then hc_mix's sum in
 // stream order. A work-group's sub-groups write 32 values of x, also as bf16 into xb (rows Q_EMBD apart) and as a8
 // into xa (rows Q_EMBD + Q_EMBD / 8 bytes apart). Groups (Q_HC_DIM / 128), 128.
+#ifdef ENGINE_HPG
+#if Q_HC_LR != 320
+#error "hc_up_mix_xmx HPG expects Q_HC_LR == 320"
+#endif
+REQD_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ushort *lrb, __global const float *n,
+                                    __global const StepPlan *plan, __global float *x, __global uchar *xa,
+                                    __global ushort *xb) {
+  __local uint lru[8][Q_HC_LR / 2];
+  __local float ns[8][Q_HC][32];
+  __local float xs[8][32];
+  const uint g = get_group_id(0), sg = sg_id(), nsg = get_num_sub_groups(), lane = sg_lane();
+  const uint lid = get_local_id(0), lsz = get_local_size(0), ntok = plan->nrows, per_sg = 32u / nsg;
+  for (uint t0 = 0; t0 < ntok; t0 += 8) {
+    const uint tm = min(8u, ntok - t0);
+    const uint total = tm * (Q_HC_LR / 2);
+    __global const uint *src = (__global const uint *)(lrb + (ulong)t0 * Q_HC_LR);
+    for (uint idx = lid; idx < total; idx += lsz) lru[idx / (Q_HC_LR / 2)][idx % (Q_HC_LR / 2)] = src[idx];
+    const uint ntotal = tm * Q_HC * 32u;
+    for (uint idx = lid; idx < ntotal; idx += lsz) {
+      const uint ms = idx >> 5, j = idx & 31u, m = ms / Q_HC, s = ms % Q_HC;
+      ns[m][s][j] = n[(ulong)(t0 + m) * Q_HC_DIM + (ulong)s * Q_EMBD + g * 32u + j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint vi = 0; vi < per_sg; vi++) {
+      const uint local_i = sg * per_sg + vi;
+      const uint i = g * 32u + local_i;
+      for (uint s = 0; s < Q_HC; s++) {
+        __global const ushort *wrow = W + ((ulong)i * Q_HC + s) * Q_HC_LR;
+        float a[8];
+        {
+          const uint4 w0 = intel_sub_group_block_read4((__global const uint *)wrow);
+          const float f0 = as_float(w0.s0 << 16), f1 = as_float(w0.s0 & 0xffff0000u);
+          const float f2 = as_float(w0.s1 << 16), f3 = as_float(w0.s1 & 0xffff0000u);
+          const float f4 = as_float(w0.s2 << 16), f5 = as_float(w0.s2 & 0xffff0000u);
+          const float f6 = as_float(w0.s3 << 16), f7 = as_float(w0.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[lane], u1 = lm[16 + lane], u2 = lm[32 + lane], u3 = lm[48 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] = (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint4 w1 = intel_sub_group_block_read4((__global const uint *)(wrow + 128));
+          const float f0 = as_float(w1.s0 << 16), f1 = as_float(w1.s0 & 0xffff0000u);
+          const float f2 = as_float(w1.s1 << 16), f3 = as_float(w1.s1 & 0xffff0000u);
+          const float f4 = as_float(w1.s2 << 16), f5 = as_float(w1.s2 & 0xffff0000u);
+          const float f6 = as_float(w1.s3 << 16), f7 = as_float(w1.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[64 + lane], u1 = lm[80 + lane], u2 = lm[96 + lane], u3 = lm[112 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] += (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint2 w2 = intel_sub_group_block_read2((__global const uint *)(wrow + 256));
+          const float f0 = as_float(w2.s0 << 16), f1 = as_float(w2.s0 & 0xffff0000u);
+          const float f2 = as_float(w2.s1 << 16), f3 = as_float(w2.s1 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[128 + lane], u1 = lm[144 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float av = sg_sum(a[m] + (p0 + p1));
+            if (lane == 0) {
+              const float term = ns[m][s][local_i] * sigmoid(av);
+              xs[m][local_i] = s == 0 ? term : xs[m][local_i] + term;
+            }
+          }
+        }
+      }
+      if (lane == 0) {
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          if (m >= tm) break;
+          const float out_v = xs[m][local_i] * Q_HC_MEAN;
+          const uint row = t0 + m;
+          x[(ulong)row * Q_EMBD + i] = out_v;
+          xb[(ulong)row * Q_EMBD + i] = f32_to_bf16(out_v);
+          xs[m][local_i] = out_v;
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint m = sg; m < tm; m += nsg)
+      a8_store(vload2(lane, xs[m]), xa + (ulong)(t0 + m) * (Q_EMBD + Q_EMBD / 8), Q_EMBD, g);
+    if (t0 + 8 < ntok) barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+#else
 #define UPM_SGS (128 / XMX_LANES)
 REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ushort *lrb, __global const float *n,
                                         __global const StepPlan *plan, __global float *x, __global uchar *xa,
@@ -164,6 +263,7 @@ REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const
   for (uint m = sg_id(); m < ntok; m += UPM_SGS)
     xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
 }
+#endif
 
 // After an exchange (1.2): y = the cards' partial sums added in card order, R_s += 2 sigma(inject_s / 4) y. P holds
 // ncards blocks of [width][Q_EMBD]; inject rows are inj_stride apart. Groups (Q_EMBD / 64, width), 64.
@@ -179,38 +279,60 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
 // same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
-__kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
-                              uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
-                              __global float *R, __global float *out, __global ushort *outb) {
+REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
+                                      uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
+                                      __global float *R, __global float *out, __global ushort *outb) {
   __local float red[64];
-  uint s = get_group_id(0), r = get_group_id(1);
+  const uint s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   const float g = 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN);
-  ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
-  // Every load first, so they are in flight together (P may be in host memory), then the updates.
-  float v[Q_EMBD / 256], y[Q_EMBD / 256], y1[Q_EMBD / 256];
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    v[k] = R[base + i];
-    y[k] = P[(ulong)r * Q_EMBD + i];
-    y1[k] = ncards > 1 ? P[((ulong)width + r) * Q_EMBD + i] : 0.0f;
-  }
+  const ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
+  __global const float *p0 = P + (ulong)r * Q_EMBD;
+  __global const float *p1 = ncards > 1 ? P + ((ulong)width + r) * Q_EMBD : p0;
+  __global float *rb = R + base;
+  __global float *ob = out + base;
+  __global ushort *obb = outb + base;
+  __global const float *gb = gamma + (ulong)s * Q_EMBD;
+  const uint vecs = Q_EMBD / 4;
+  float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f;
   float ss = 0.0f;
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float yy = y[k];
-    if (ncards > 1) yy += y1[k];
-    v[k] = v[k] + g * yy;
-    R[base + i] = v[k];
-    ss += v[k] * v[k];
+  if (lid < vecs) {
+    float4 yy = vload4(lid, p0);
+    if (ncards > 1) yy += vload4(lid, p1);
+    v0 = vload4(lid, rb) + g * yy;
+    vstore4(v0, lid, rb);
+    ss += dot(v0, v0);
+  }
+  if (lid + 256 < vecs) {
+    float4 yy = vload4(lid + 256, p0);
+    if (ncards > 1) yy += vload4(lid + 256, p1);
+    v1 = vload4(lid + 256, rb) + g * yy;
+    vstore4(v1, lid + 256, rb);
+    ss += dot(v1, v1);
+  }
+  if (lid + 512 < vecs) {
+    float4 yy = vload4(lid + 512, p0);
+    if (ncards > 1) yy += vload4(lid + 512, p1);
+    v2 = vload4(lid + 512, rb) + g * yy;
+    vstore4(v2, lid + 512, rb);
+    ss += dot(v2, v2);
   }
   ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float o = v[k] * rs * gamma[s * Q_EMBD + i];
-    out[base + i] = o;
-    outb[base + i] = f32_to_bf16(o);
+  const float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  if (lid < vecs) {
+    const float4 o = v0 * rs * vload4(lid, gb);
+    vstore4(o, lid, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid, obb);
+  }
+  if (lid + 256 < vecs) {
+    const float4 o = v1 * rs * vload4(lid + 256, gb);
+    vstore4(o, lid + 256, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 256, obb);
+  }
+  if (lid + 512 < vecs) {
+    const float4 o = v2 * rs * vload4(lid + 512, gb);
+    vstore4(o, lid + 512, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 512, obb);
   }
 }
 
@@ -655,14 +777,14 @@ REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *
                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
                                  __global const uint *ncells, __global const StepPlan *plan, __global float *part,
                                  __global const uint *where) {
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
+  __local float q[ATT_GQA][16][17], p[ATT_GQA][ATT_SPLIT];
   __local uint cl[ATT_SPLIT];
   uint c = get_group_id(0), r = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
   ROW_OR_RETURN(r)
   uint n = ncells[r], i0 = s * ATT_SPLIT;
   if (i0 >= n) return;
   uint m = min((uint)ATT_SPLIT, n - i0);
-  for (uint h = 0; h < ATT_GQA; h++) q[h][d] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
+  for (uint h = 0; h < ATT_GQA; h++) q[h][d >> 4][d & 15u] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
   __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS + i0;
   if (d < m) {
     const uint pos = cells[d], page = kv_page(pt, npp, plan->rows[r].slot, pos);
@@ -680,10 +802,15 @@ REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *
     char16 v = vload16(0, (__global const char *)(blk + 2 + 16 * (lane % 2)));
     float kv[16] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7, v.s8, v.s9, v.sa, v.sb, v.sc, v.sd, v.se, v.sf};
     for (uint h = 0; h < ATT_GQA; h++) {
-      __local const float *qh = &q[h][16 * lane];
-      float part_ = 0.0f;
-      for (uint t = 0; t < 16; t++) part_ += qh[t] * kv[t];
-      float dot = sub_group_reduce_add(db * part_);
+      __local const float *qh = q[h][lane];
+      float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+      for (uint t = 0; t < 16; t += 4) {
+        p0 = fma(qh[t], kv[t], p0);
+        p1 = fma(qh[t + 1], kv[t + 1], p1);
+        p2 = fma(qh[t + 2], kv[t + 2], p2);
+        p3 = fma(qh[t + 3], kv[t + 3], p3);
+      }
+      float dot = sub_group_reduce_add(db * ((p0 + p1) + (p2 + p3)));
       if (lane == 0) p[h][i] = dot * Q_ATT_SCALE;
     }
   }
@@ -818,9 +945,17 @@ static inline int route(uint r, __global const float *rl, __global const int *sl
                         __global MissJob *job, __global const StepPlan *plan, __local uint2 *cand) {
   const uint lane = sg_lane();
   __global const float *logits = rl + (ulong)r * (Q_EXPERTS + 1);
-  const float2 ms = rt_softmax(logits);
   uint key[RT_PER];
-  for (uint j = 0; j < RT_PER; j++) key[j] = topk_key(logits[lane + SG_SIZE * j]);
+  float mx = -INFINITY;
+  for (uint j = 0; j < RT_PER; j++) {
+    const float lv = logits[lane + SG_SIZE * j];
+    mx = fmax(mx, lv);
+    key[j] = topk_key(lv);
+  }
+  mx = sub_group_reduce_max(mx);
+  float sum = 0.0f;
+  for (uint j = 0; j < RT_PER; j++) sum += exp(rt_value(key[j]) - mx);
+  const float2 ms = (float2)(mx, sub_group_reduce_add(sum));
   const uint2 win = rt_top(key, cand);
   const int id = (int)win.y, slot = lane < Q_USED ? slot_map[id] : 0;
   const uint n = rt_finish(r, id, rt_value(win.x), slot, ms, ids_all, w_all, slots_all, nmiss, job);
@@ -916,15 +1051,13 @@ static inline void group_slots(__global const int *slots, __global const StepPla
         seen++;
       }
   bool head = s >= 0 && leader == a;
-  scan[a] = head ? 1 : 0;
+  const uint s_inc = sub_group_scan_inclusive_add(head ? 1u : 0u);
+  if (sg_lane() == SG_SIZE - 1) scan[sg_id()] = s_inc;
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1; off < GROUP_WG; off <<= 1) {
-    uint v = a >= off ? scan[a - off] : 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    scan[a] += v;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  if (head) head_of[a] = scan[a] - 1;
+  uint prefix = 0u;
+  for (uint k = 0; k < sg_id(); k++) prefix += scan[k];
+  const uint total_inc = prefix + s_inc;
+  if (head) head_of[a] = total_inc - 1;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (s >= 0) {
     uint g = head_of[leader];
@@ -936,11 +1069,11 @@ static inline void group_slots(__global const int *slots, __global const StepPla
       groups[g].n = cnt;
     }
   }
-  if (a == GROUP_WG - 1) *ngroups = scan[GROUP_WG - 1];
+  if (a == GROUP_WG - 1) *ngroups = total_inc;
 }
 
-__kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
-                        __global uint *ngroups) {
+REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
+                                __global uint *ngroups) {
   __local int sl[GROUP_WG];
   __local uint head_of[GROUP_WG], scan[GROUP_WG];
   group_slots(slots, plan, groups, ngroups, sl, head_of, scan);

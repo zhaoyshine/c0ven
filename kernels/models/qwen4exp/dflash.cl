@@ -188,22 +188,19 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
   const uint lane = sg_lane(), sg = sg_id(), nsg = get_num_sub_groups();
   const float scale = 0.08838834764831845f;  // 1 / sqrt(DF_D)
   {
-    // Work-item d scores cell d % DF_SPLIT against half the pairs on its own: no reduction across work-items.
-    const uint i = d % DF_SPLIT, j0 = d / DF_SPLIT * (DF_PAIRS / 2), at = lo + i0 + i;
-    float sc[DF_PAIRS / 2];
-    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++) sc[k] = 0.0f;
-    if (i < m) {
+    for (uint i = sg; i < m; i += nsg) {
+      const uint at = lo + i0 + i;
       __global const float *kr = rk + ((base + at % DF_RING) * nkv + c) * DF_D;
-      for (uint e = 0; e < DF_D; e += 16) {
-        const float16 kv = vload16(0, kr + e);
-        __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++) {
-          const float16 qv = vload16(0, &q[j0 + k][e]);
-          sc[k] += dot(kv.s0123, qv.s0123) + dot(kv.s4567, qv.s4567) + dot(kv.s89ab, qv.s89ab) +
-                   dot(kv.scdef, qv.scdef);
-        }
+      const float8 kv = as_float8(intel_sub_group_block_read8((__global const uint *)kr));
+      for (uint j = 0; j < np; j++) {
+        __local const float *qj = q[j];
+        const float s0 = fma(kv.s0, qj[lane], kv.s1 * qj[16 + lane]);
+        const float s1 = fma(kv.s2, qj[32 + lane], kv.s3 * qj[48 + lane]);
+        const float s2 = fma(kv.s4, qj[64 + lane], kv.s5 * qj[80 + lane]);
+        const float s3 = fma(kv.s6, qj[96 + lane], kv.s7 * qj[112 + lane]);
+        const float sc = sub_group_reduce_add((s0 + s1) + (s2 + s3));
+        if (lane == 0) p[j][i] = at >= plan->rows[b0 + j / DF_GQA].lo ? sc * scale : -INFINITY;
       }
-      __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++)
-        if (j0 + k < np) p[j0 + k][i] = at >= plan->rows[b0 + (j0 + k) / DF_GQA].lo ? sc[k] * scale : -INFINITY;
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
