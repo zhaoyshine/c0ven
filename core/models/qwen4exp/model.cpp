@@ -1314,6 +1314,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   const uint32_t c = card.c, C = ncards_;
   auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
   auto q4 = [&](const char *name) { return kernel(c, rows_module(layer_module_, W), name); };
+  auto q4_256 = [&](const char *name) { return kernel(c, rows_module(layer_module_ + "_256", W), name); };
   const float one = 1.0f, quarter = 1.0f / (float)shape_.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
   const uint32_t zero = 0, mode_silu = 1;
   // The kernels read the plan from the card's copy: a word in host memory makes each launch slower
@@ -1329,8 +1330,22 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   // The BF16 products, on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), as the reference rounds a
   // BF16 product's activation (docs/spec/MODEL_LAYER.md, section 6) and the prompt path's gemm_bf16 takes it. K split
   // in 4, or in 16 for a few rows.
+  const bool hpg = rt_->cards()[c].is_hpg();
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
+    if (hpg) {
+      if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
+      if (rows <= 1024) {
+        uint32_t ks = (rows < 128 || K >= 8192) ? 8u : 4u;
+        while (ks > 1 && K % (16 * ks) != 0) ks /= 2;
+        L.launch(common("mv_bf16_ks_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
+                 16 * ks);
+      } else {
+        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+                 1, 64);
+      }
+      return;
+    }
     const uint32_t ks = rows < 128 ? 16 : 4;
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
     L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, (rows + 15) / 16, 1,
@@ -1351,9 +1366,14 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+    if (hpg) {
+      L.launch(common("mv_bf16_ks_hpg"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw,
+                                          mode_silu, quarter, post, 8u, card.lrb16}, lw, 1, 1, 16 * 8);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                       quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+    }
+    L.launch(q4_256("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
              shape_.hc_dim() / 128, 1, 1, 128);
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
@@ -1420,8 +1440,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
+      L.launch(q4_256("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
+                                     card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
                4 * shape_.gdn_d);
       out_product(Ly.out, p1, l);
     } else {
@@ -1462,8 +1482,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
         L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
                  1024, 1, 1, 64);
       }
-      L.launch(q4("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
-                                  plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
+      L.launch(q4_256("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
+                                      plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
       L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, plan, card.att, card.o, card.oa8}, card.nq, W, 1,
                shape_.att_key);
       out_product(Ly.o, p1, l);
@@ -1487,8 +1507,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
                kSgSize);
     else
-      L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
-                                    card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
+      L.launch(q4_256("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
+                                        card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
