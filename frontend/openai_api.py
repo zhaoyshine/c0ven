@@ -25,7 +25,7 @@ from frontend.template import Conversation, Efforts
 
 type JSONObject = dict[str, Any]
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 """OpenAI's levels. "none" turns thinking off; each other becomes the nearest level the template accepts."""
 JSON_INSTRUCTION = "Answer with a single JSON value only, with no other text."
 
@@ -175,7 +175,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         effort = None if asked == "none" else efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
-        messages = _with_json_instruction(messages, cast(JSONObject, fmt))
+        messages = with_json_instruction(messages, cast(JSONObject, fmt))
     conversation = Conversation(
         messages,
         tools or None,
@@ -198,7 +198,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     return request, bool(body.get("stream"))
 
 
-def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[JSONObject]:
+def with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[JSONObject]:
     """JSON output is prompted, then checked (as Strata's server does): the instruction goes in the system
     message."""
     instruction = JSON_INSTRUCTION

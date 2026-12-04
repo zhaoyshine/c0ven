@@ -101,13 +101,27 @@ def mapping(efforts: Efforts) -> dict[str, str | None]:
 def test_efforts_of_the_three_level_template_map_as_before():
     efforts = ChatTemplate(LEVEL_TEMPLATE).efforts
     assert efforts == Efforts(("low", "medium", "xhigh"), integers=False)
-    assert mapping(efforts) == {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+    assert mapping(efforts) == {
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "xhigh",
+        "xhigh": "xhigh",
+        "max": "xhigh",
+    }
 
 
 def test_efforts_of_the_budget_template():
     efforts = ChatTemplate(BUDGET_TEMPLATE).efforts
     assert efforts == Efforts(("low", "medium", "high", "max"), integers=True)
-    assert mapping(efforts) == {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "max"}
+    assert mapping(efforts) == {
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "max",
+        "max": "max",
+    }
 
 
 def test_a_template_that_ignores_the_effort_takes_every_level():

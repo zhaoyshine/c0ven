@@ -137,6 +137,21 @@ def test_an_image_from_the_anthropic_api_reaches_the_engine(model: Model, tokeni
     assert sent[0].tokens <= 64
 
 
+def test_an_image_from_the_responses_api_reaches_the_engine(model: Model, tokenizer: Tokenizer):
+    engine = FakeEngine(tokenizer, image_tokens_max=64)
+    url = "data:image/png;base64," + base64.b64encode(png(256, 256)).decode()
+    content = [{"type": "input_text", "text": "What is it?"}, {"type": "input_image", "image_url": url}]
+    with TestClient(create_app(model, engine)) as client:
+        r = client.post(
+            "/v1/responses",
+            json={"input": [{"role": "user", "content": content}], "reasoning": {"effort": "none"}},
+        )
+    assert r.status_code == 200, r.text
+    (sent,) = engine.images
+    (im,) = sent
+    assert im.tokens == 64
+
+
 def test_images_are_refused_by_an_engine_without_them(model: Model, tokenizer: Tokenizer):
     engine = FakeEngine(tokenizer)
     url = "data:image/png;base64," + base64.b64encode(png(64, 64)).decode()
