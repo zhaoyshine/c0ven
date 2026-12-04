@@ -605,7 +605,7 @@ void List::emit_prof(uint32_t part) {
   const size_t begin = prof_part_begin_[part];
   const size_t end =
       part + 1 < prof_part_begin_.size() ? prof_part_begin_[part + 1] : prof_launches_.size();
-  if (end <= begin || begin >= prof_parent_.size()) return;
+  if (end <= begin || part >= prof_parent_.size()) return;
   prof::gpu_run(card_, prof_launches_.data() + begin, end - begin, prof_ts_ + 2 * begin, 2 * (end - begin),
                 prof_parent_[part], prof_trace_[part], prof_slot_[part], prof_plan_[part], prof_mode_ != 1);
 }
