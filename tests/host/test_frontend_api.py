@@ -799,7 +799,6 @@ def test_responses_refuses_bad_truncation(client: TestClient, value: str):
 @pytest.mark.parametrize(
     "body",
     [
-        {"tools": [{"type": "web_search"}]},
         {"tools": [RESPONSES_TOOL], "tool_choice": "required"},
         {"reasoning": {"effort": "bogus"}},
         {"input": [{"type": "web_search_call"}]},
@@ -807,6 +806,11 @@ def test_responses_refuses_bad_truncation(client: TestClient, value: str):
 )
 def test_responses_refuses_unsupported_fields(client: TestClient, body: dict[str, object]):
     assert client.post("/v1/responses", json={"input": "hi", **body}).status_code == 400
+
+
+def test_responses_skips_non_function_tools(client: TestClient):
+    body = responses(client, tools=[{"type": "web_search", "name": "web_search"}, RESPONSES_TOOL])
+    assert body["tools"] == [RESPONSES_TOOL]
 
 
 def test_responses_refuses_empty_input(client: TestClient):

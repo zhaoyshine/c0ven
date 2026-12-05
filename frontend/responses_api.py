@@ -2,13 +2,14 @@
 reasoning.
 
 The API is stateless: it stores no response, so `previous_response_id`, `conversation`, `background` and `prompt` are
-refused, as are tools other than functions. Input items become the template's messages; output items carry the
+refused. Tools other than functions are skipped. Input items become the template's messages; output items carry the
 model's reasoning, text and calls.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -24,6 +25,8 @@ from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts
 
 type JSONObject = dict[str, Any]
+
+log = logging.getLogger("frontend.responses")
 
 EFFORTS = openai_api.EFFORTS
 """OpenAI's levels. "none" turns thinking off; each other becomes the nearest level the template accepts."""
@@ -205,7 +208,8 @@ def _tools(raw: object) -> tuple[list[JSONObject], list[JSONObject]]:
     for i, tool in enumerate(array(raw or [], "tools")):
         tool = obj(tool, f"tools[{i}]")
         if tool.get("type") != "function":
-            raise BadRequest(f"tools[{i}]: only function tools are supported, not {tool.get('type')!r}")
+            log.warning("skipping tool %r: only function tools are supported", tool.get("type"))
+            continue
         name = tool.get("name")
         if not isinstance(name, str) or not name:
             raise BadRequest(f"tools[{i}]: a function tool needs a name")
