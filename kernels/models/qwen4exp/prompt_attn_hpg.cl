@@ -84,7 +84,7 @@ REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const flo
       __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
         ushort r[16][8];
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) {
-          const uint ck = sub_group_broadcast(cell[k >> 3], k & 7u);
+          const uint ck = i0 + k < n ? cells[i0 + k] : cells[i0];
           const ushort8 v = intel_sub_group_block_read_us8((__global const ushort *)(vh + ((ulong)ck * nkv + c) * Q_ATT_D) +
                                                            64 * qd);
           r[k][0] = v.s0;

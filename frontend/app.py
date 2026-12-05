@@ -4,6 +4,7 @@
 | Endpoint | What |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions |
+| `POST /v1/responses` | OpenAI Responses, stateless |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages |
 | `GET /v1/models`, `/models` | the loaded model, its context and modalities |
 | `GET /health`, `/api/health` | the engine's status and context: 200 once it is READY, 503 while it loads or sleeps |
@@ -35,7 +36,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from frontend import admin as admin_routes
-from frontend import anthropic_api, generate, openai_api
+from frontend import anthropic_api, generate, openai_api, responses_api
 from frontend.admin import Admin
 from frontend.body import obj
 from frontend.engine_client import EngineUnavailable
@@ -297,6 +298,33 @@ def create_app(
 
         return StreamingResponse(_kept_alive(events()), media_type="text/event-stream")
 
+    async def responses(request: Request) -> Response:
+        admitting()
+        body = await _body(request)
+        req, streaming, meta = responses_api.parse(body, model.defaults, model.template.efforts)
+        prompt = await render(req)
+        req = replace(req, max_tokens=generate.budget(engine, prompt, req.max_tokens, default_max_tokens))
+        pieces = recorded(generate.stream(model, engine, req, prompt), "responses")
+        if not streaming:
+            result = await _unless_gone(request, generate.collect(pieces))
+            if result is None:
+                return Response(status_code=499)  # nginx's "client closed request", for the access log
+            assert result.end is not None
+            if result.end.error is not None:
+                return error(500, result.end.error, "server_error")
+            return JSONResponse(responses_api.response(result, model.name, meta))
+
+        async def events() -> AsyncGenerator[bytes]:
+            async for name, data in responses_api.stream_events(pieces, model.name, meta):
+                yield _sse(data, name)
+
+        return StreamingResponse(_kept_alive(events()), media_type="text/event-stream")
+
+    async def responses_input_tokens(request: Request) -> Response:
+        body = await _body(request)
+        req, _, _ = responses_api.parse(body, model.defaults, model.template.efforts)
+        return JSONResponse({"object": "response.input_tokens", "input_tokens": len((await render(req)).ids)})
+
     async def messages(request: Request) -> Response:
         admitting()
         body = await _body(request)
@@ -408,6 +436,8 @@ def create_app(
 
     routes = [
         Route("/v1/chat/completions", guarded(chat_completions), methods=["POST"]),
+        Route("/v1/responses", guarded(responses), methods=["POST"]),
+        Route("/v1/responses/input_tokens", guarded(responses_input_tokens), methods=["POST"]),
         Route("/v1/messages", guarded(messages), methods=["POST"]),
         Route("/v1/messages/count_tokens", guarded(count_tokens), methods=["POST"]),
         Route("/v1/models", models),

@@ -191,12 +191,14 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
     for (uint i = sg; i < m; i += nsg) {
       const uint at = lo + i0 + i;
       __global const float *kr = rk + ((base + at % DF_RING) * nkv + c) * DF_D;
-      const float4 k0 = vload4(lane, kr);
-      const float4 k1 = vload4(lane + 16, kr);
+      const float8 kv = as_float8(intel_sub_group_block_read8((__global const uint *)kr));
       for (uint j = 0; j < np; j++) {
-        const float4 q0 = vload4(lane, &q[j][0]);
-        const float4 q1 = vload4(lane + 16, &q[j][0]);
-        const float sc = sub_group_reduce_add(dot(k0, q0) + dot(k1, q1));
+        __local const float *qj = q[j];
+        const float s0 = fma(kv.s0, qj[lane], kv.s1 * qj[16 + lane]);
+        const float s1 = fma(kv.s2, qj[32 + lane], kv.s3 * qj[48 + lane]);
+        const float s2 = fma(kv.s4, qj[64 + lane], kv.s5 * qj[80 + lane]);
+        const float s3 = fma(kv.s6, qj[96 + lane], kv.s7 * qj[112 + lane]);
+        const float sc = sub_group_reduce_add((s0 + s1) + (s2 + s3));
         if (lane == 0) p[j][i] = at >= plan->rows[b0 + j / DF_GQA].lo ? sc * scale : -INFINITY;
       }
     }

@@ -99,6 +99,18 @@ int main() {
             std::printf("%s T %4u N %4u K %5u mode %u: %s\n", mod.c_str(), s.T, s.N, s.K, mode,
                         same ? "same bits" : "FAIL, not gemm_bf16's bits");
           }
+          {
+            std::fill(dY, dY + (size_t)s.T * s.N, NAN);
+            const std::string mod = "gemm_bf16_t4n2s11";
+            L.launch(lib.get(card, mod, "gemm"),
+                     {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero},
+                     (s.N + 16 * 2 * 11 - 1) / (16 * 2 * 11), (s.T + 31) / 32, 1, 16 * 11);
+            L.synchronize();
+            const bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
+            failures += !same;
+            std::printf("%s T %4u N %4u K %5u mode %u: %s\n", mod.c_str(), s.T, s.N, s.K, mode,
+                        same ? "same bits" : "FAIL, not gemm_bf16's bits");
+          }
         }
         std::memcpy(dY, y0.data(), y0.size() * 4);
         if (s.N % 32 == 0) {

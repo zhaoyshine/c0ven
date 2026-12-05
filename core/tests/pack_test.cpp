@@ -77,6 +77,7 @@ int main(int argc, char **argv) {
   EXPECT(prompts["agent-turn4"].size() >= MID + RUN, "reference prompt agent-turn4 not found");
   EXPECT(prompts["doc-32k"].size() >= DEEP + RUN, "reference prompt doc-32k not found");
   qwen4exp::Options opt;
+  opt.hugetlb_arena = true;
   opt.slots = S;
   opt.max_ctx = 16384;
   opt.vision_path = vision;

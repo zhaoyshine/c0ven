@@ -213,15 +213,18 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   __global const uchar *hm = FIELD(1, k);
   uint shift = 2 * (s % 4);
 #ifndef LAYOUT_FILE
-  const uint8 qv = vload8(0, (__global const uint *)qs);
-  const uint8 hmv = vload8(0, (__global const uint *)hm);
-  const uint qwa[8] = {qv.s0, qv.s1, qv.s2, qv.s3, qv.s4, qv.s5, qv.s6, qv.s7};
-  const uint hwa[8] = {hmv.s0, hmv.s1, hmv.s2, hmv.s3, hmv.s4, hmv.s5, hmv.s6, hmv.s7};
-  for (uint i = 0; i < 8; i++) {
-    uint low = (qwa[i] >> shift) & 0x03030303u;
-    uint h = (hwa[i] >> s) & 0x01010101u;
-    w[i] = sub_bytes(low | (h << 2), 0x04040404u);
-  }
+  const uint4 q0 = vload4(0, (__global const uint *)qs);
+  const uint4 h0 = vload4(0, (__global const uint *)hm);
+  w[0] = sub_bytes(((q0.s0 >> shift) & 0x03030303u) | (((h0.s0 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[1] = sub_bytes(((q0.s1 >> shift) & 0x03030303u) | (((h0.s1 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[2] = sub_bytes(((q0.s2 >> shift) & 0x03030303u) | (((h0.s2 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[3] = sub_bytes(((q0.s3 >> shift) & 0x03030303u) | (((h0.s3 >> s) & 0x01010101u) << 2), 0x04040404u);
+  const uint4 q1 = vload4(1, (__global const uint *)qs);
+  const uint4 h1 = vload4(1, (__global const uint *)hm);
+  w[4] = sub_bytes(((q1.s0 >> shift) & 0x03030303u) | (((h1.s0 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[5] = sub_bytes(((q1.s1 >> shift) & 0x03030303u) | (((h1.s1 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[6] = sub_bytes(((q1.s2 >> shift) & 0x03030303u) | (((h1.s2 >> s) & 0x01010101u) << 2), 0x04040404u);
+  w[7] = sub_bytes(((q1.s3 >> shift) & 0x03030303u) | (((h1.s3 >> s) & 0x01010101u) << 2), 0x04040404u);
 #else
   for (uint i = 0; i < 8; i++) {
     uint low = (dec_u32(qs + 4 * i) >> shift) & 0x03030303u;
@@ -330,6 +333,28 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   // Q4_K: y = d * sc * q - dmin * m; Q5_K adds bit 4 of q from qh.
   __global const uchar *qs = FIELD(0, k) + 32 * (s / 2);
   uint shift = 4 * (s & 1);
+#if QTYPE == QT_Q5_K
+  __global const uchar *qh = FIELD(1, k);
+#ifndef LAYOUT_FILE
+  const uint4 q0 = vload4(0, (__global const uint *)qs);
+  const uint4 h0 = vload4(0, (__global const uint *)qh);
+  w[0] = ((q0.s0 >> shift) & 0x0f0f0f0fu) | (((h0.s0 >> s) & 0x01010101u) << 4);
+  w[1] = ((q0.s1 >> shift) & 0x0f0f0f0fu) | (((h0.s1 >> s) & 0x01010101u) << 4);
+  w[2] = ((q0.s2 >> shift) & 0x0f0f0f0fu) | (((h0.s2 >> s) & 0x01010101u) << 4);
+  w[3] = ((q0.s3 >> shift) & 0x0f0f0f0fu) | (((h0.s3 >> s) & 0x01010101u) << 4);
+  const uint4 q1 = vload4(1, (__global const uint *)qs);
+  const uint4 h1 = vload4(1, (__global const uint *)qh);
+  w[4] = ((q1.s0 >> shift) & 0x0f0f0f0fu) | (((h1.s0 >> s) & 0x01010101u) << 4);
+  w[5] = ((q1.s1 >> shift) & 0x0f0f0f0fu) | (((h1.s1 >> s) & 0x01010101u) << 4);
+  w[6] = ((q1.s2 >> shift) & 0x0f0f0f0fu) | (((h1.s2 >> s) & 0x01010101u) << 4);
+  w[7] = ((q1.s3 >> shift) & 0x0f0f0f0fu) | (((h1.s3 >> s) & 0x01010101u) << 4);
+#else
+  for (uint i = 0; i < 8; i++) w[i] = (dec_u32(qs + 4 * i) >> shift) & 0x0f0f0f0fu;
+  for (uint i = 0; i < 8; i++) w[i] |= ((dec_u32(qh + 4 * i) >> s) & 0x01010101u) << 4;
+#endif
+  __global const uchar *sc = FIELD(2, k);
+  __global const uchar *dm = FIELD(3, k);
+#else
 #ifndef LAYOUT_FILE
   const uint8 qv = vload8(0, (__global const uint *)qs);
   const uint qwa[8] = {qv.s0, qv.s1, qv.s2, qv.s3, qv.s4, qv.s5, qv.s6, qv.s7};
@@ -337,18 +362,6 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
 #else
   for (uint i = 0; i < 8; i++) w[i] = (dec_u32(qs + 4 * i) >> shift) & 0x0f0f0f0fu;
 #endif
-#if QTYPE == QT_Q5_K
-  __global const uchar *qh = FIELD(1, k);
-#ifndef LAYOUT_FILE
-  const uint8 qhv = vload8(0, (__global const uint *)qh);
-  const uint hwa[8] = {qhv.s0, qhv.s1, qhv.s2, qhv.s3, qhv.s4, qhv.s5, qhv.s6, qhv.s7};
-  for (uint i = 0; i < 8; i++) w[i] |= ((hwa[i] >> s) & 0x01010101u) << 4;
-#else
-  for (uint i = 0; i < 8; i++) w[i] |= ((dec_u32(qh + 4 * i) >> s) & 0x01010101u) << 4;
-#endif
-  __global const uchar *sc = FIELD(2, k);
-  __global const uchar *dm = FIELD(3, k);
-#else
   __global const uchar *sc = FIELD(1, k);
   __global const uchar *dm = FIELD(2, k);
 #endif
@@ -369,15 +382,18 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   __global const uchar *qh = FIELD(1, k) + 32 * h;
   uint lshift = 4 * (q4 >> 1), hshift = 2 * q4;
 #ifndef LAYOUT_FILE
-  const uint8 qlv = vload8(0, (__global const uint *)ql);
-  const uint8 qhv = vload8(0, (__global const uint *)qh);
-  const uint lwa[8] = {qlv.s0, qlv.s1, qlv.s2, qlv.s3, qlv.s4, qlv.s5, qlv.s6, qlv.s7};
-  const uint hwa[8] = {qhv.s0, qhv.s1, qhv.s2, qhv.s3, qhv.s4, qhv.s5, qhv.s6, qhv.s7};
-  for (uint i = 0; i < 8; i++) {
-    uint low = (lwa[i] >> lshift) & 0x0f0f0f0fu;
-    uint high = ((hwa[i] >> hshift) & 0x03030303u) << 4;
-    w[i] = sub_bytes(low | high, 0x20202020u);
-  }
+  const uint4 l0 = vload4(0, (__global const uint *)ql);
+  const uint4 h0 = vload4(0, (__global const uint *)qh);
+  w[0] = sub_bytes(((l0.s0 >> lshift) & 0x0f0f0f0fu) | (((h0.s0 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[1] = sub_bytes(((l0.s1 >> lshift) & 0x0f0f0f0fu) | (((h0.s1 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[2] = sub_bytes(((l0.s2 >> lshift) & 0x0f0f0f0fu) | (((h0.s2 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[3] = sub_bytes(((l0.s3 >> lshift) & 0x0f0f0f0fu) | (((h0.s3 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  const uint4 l1 = vload4(1, (__global const uint *)ql);
+  const uint4 h1 = vload4(1, (__global const uint *)qh);
+  w[4] = sub_bytes(((l1.s0 >> lshift) & 0x0f0f0f0fu) | (((h1.s0 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[5] = sub_bytes(((l1.s1 >> lshift) & 0x0f0f0f0fu) | (((h1.s1 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[6] = sub_bytes(((l1.s2 >> lshift) & 0x0f0f0f0fu) | (((h1.s2 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+  w[7] = sub_bytes(((l1.s3 >> lshift) & 0x0f0f0f0fu) | (((h1.s3 >> hshift) & 0x03030303u) << 4), 0x20202020u);
 #else
   for (uint i = 0; i < 8; i++) {
     uint low = (dec_u32(ql + 4 * i) >> lshift) & 0x0f0f0f0fu;

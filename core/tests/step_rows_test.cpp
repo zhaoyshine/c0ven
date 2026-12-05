@@ -136,36 +136,51 @@ int main() {
     const uint32_t zero = 0;
     const float one = 1.0f;
     uint16_t *no_yb = nullptr;
-    std::vector<float> first8;
     const struct {
       const char *module;
       uint32_t n;
     } runs[] = {{"common_r8", 8}, {"common", 8}, {"common", 12}, {"common", 16}};
-    for (const auto &run : runs) {
-      const uint32_t n = run.n;
-      *ntok = n;
-      std::fill(y, y + (size_t)STEP_MAX_ROWS * N, NAN);
-      L.launch(lib.get(card, run.module, "mv_xmx_bf16"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, ks, no_yb},
-               (N + 15) / 16, 1, 1, 16 * ks);
-      L.synchronize();
-      double big = 0, worst = 0;
-      for (uint32_t t = 0; t < n; t++)
-        for (uint32_t i = 0; i < N; i++) {
-          double ref = 0;
-          for (uint32_t k = 0; k < K; k++)
-            ref += (double)from_bf16(W[(size_t)i * K + k]) * from_bf16(X[(size_t)t * K + k]);
-          big = std::max(big, std::fabs(ref));
-          worst = std::max(worst, std::fabs(ref - y[(size_t)t * N + i]));
+    auto check = [&](const char *name, auto &&launch) {
+      std::vector<float> first8;
+      for (const auto &run : runs) {
+        const uint32_t n = run.n;
+        *ntok = n;
+        std::fill(y, y + (size_t)STEP_MAX_ROWS * N, NAN);
+        launch(run.module);
+        L.synchronize();
+        double big = 0, worst = 0;
+        for (uint32_t t = 0; t < n; t++)
+          for (uint32_t i = 0; i < N; i++) {
+            double ref = 0;
+            for (uint32_t k = 0; k < K; k++)
+              ref += (double)from_bf16(W[(size_t)i * K + k]) * from_bf16(X[(size_t)t * K + k]);
+            big = std::max(big, std::fabs(ref));
+            worst = std::max(worst, std::fabs(ref - y[(size_t)t * N + i]));
+          }
+        if (!(worst <= 2e-3 * big)) {
+          std::printf("FAIL %s (%s), %u rows: off by %g of %g\n", name, run.module, n, worst, big);
+          failures++;
         }
-      if (!(worst <= 2e-3 * big)) {
-        std::printf("FAIL mv_xmx_bf16 (%s), %u rows: off by %g of %g\n", run.module, n, worst, big);
-        failures++;
+        if (first8.empty()) first8.assign(y, y + (size_t)8 * N);
+        else if (std::memcmp(first8.data(), y, (size_t)8 * N * 4) != 0) {
+          std::printf("FAIL %s (%s), %u rows: rows 0-7 differ from common_r8's 8-row product\n", name, run.module, n);
+          failures++;
+        }
       }
-      if (first8.empty()) first8.assign(y, y + (size_t)8 * N);
-      else if (std::memcmp(first8.data(), y, (size_t)8 * N * 4) != 0) {
-        std::printf("FAIL mv_xmx_bf16 (%s), %u rows: rows 0-7 differ from common_r8's 8-row product\n", run.module, n);
-        failures++;
-      }
+    };
+    check("mv_xmx_bf16", [&](const char *module) {
+      L.launch(lib.get(card, module, "mv_xmx_bf16"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, ks, no_yb},
+               (N + 15) / 16, 1, 1, 16 * ks);
+    });
+    if (rt.cards()[card].is_hpg()) {
+      check("mv_bf16_ks_hpg", [&](const char *module) {
+        L.launch(lib.get(card, module, "mv_bf16_ks_hpg"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, ks, no_yb}, N, 1,
+                 1, 16 * ks);
+      });
+      check("mv_bf16_hpg", [&](const char *module) {
+        L.launch(lib.get(card, module, "mv_bf16_hpg"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, no_yb},
+                 (N + 7) / 8, 1, 1, 64);
+      });
     }
   }
 

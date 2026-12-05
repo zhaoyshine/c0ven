@@ -241,6 +241,7 @@ int main(int argc, char **argv) {
   EXPECT(toks.size() >= 64, "no reference prompt of 64 tokens");
   for (size_t i = toks.size(); i <= N; i++) toks.push_back(toks[i % 64]);
   qwen4exp::Options opt;
+  opt.hugetlb_arena = true;
   opt.slots = 2;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 0;

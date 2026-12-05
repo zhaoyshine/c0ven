@@ -8,11 +8,19 @@ backend at `3cf0325` and ggml ([ADR-0012](adr/0012-correctness-reference.md)). B
 [reference outputs](measurements/REFERENCE_OUTPUTS.md). Tests use `pytest`, `numpy` to compare tensors, and plain
 executables under `ctest` for the core's unit tests ([ADR-0004](adr/0004-write-or-reuse.md)).
 
-Level Zero has no CPU device, so every kernel test needs a Battlemage card, a B60 or a
-[B65](measurements/MEASUREMENTS.md#2026-11-12-arc-pro-b65) ([ADR-0001](adr/0001-level-zero-from-scratch.md)).
+Level Zero has no CPU device, so every kernel test needs a GPU card: a Battlemage, B60 or
+[B65](measurements/MEASUREMENTS.md#2026-11-12-arc-pro-b65), or an Alchemist, Arc A770
+([ADR-0001](adr/0001-level-zero-from-scratch.md), [ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 "The machine" means [the test machine](measurements/MEASUREMENTS.md#the-test-machine).
 
 ## The levels
+
+The full-model core tests (`batch_test`, `pack_test`, `dflash_test`, `kl_test`, `encoder_test` and `api_test`)
+request reserved huge pages for the expert arena, as the served configurations of `tools/check.py` do. They need
+enough free reserved pages for the whole arena. CTest fails a run if the allocator reports falling back to ordinary
+memory, even when its numerical comparisons pass. Run these tests through CTest so this check applies. With `ctest
+-V`, each load reports how many arena pieces use reserved huge pages; every piece must use them. Missing model or
+reference files still skip a test.
 
 | Level | Checks | Against | Runs on | Time limit |
 | --- | --- | --- | --- | --- |

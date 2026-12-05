@@ -1343,7 +1343,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
         L.launch(common("mv_bf16_ks_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
                  16 * ks);
       } else {
-        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1,
                  1, 64);
       }
       return;
@@ -1375,8 +1375,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
                                        quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
     }
-    L.launch(q4_256("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, 128);
+    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+             shape_.hc_dim() / 128, 1, 1, hpg ? 256u : 128u);
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
@@ -1443,9 +1443,10 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4_256("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                     card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+      L.launch(W == 1 ? q4_256("gdn_recur") : q4("gdn_recur"),
+               {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm, card.nkh,
+                card.nvh, plan, card.o, card.Sw, card.oa8},
+               card.nvh, W, 1, 4 * shape_.gdn_d);
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
