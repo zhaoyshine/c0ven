@@ -278,7 +278,8 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
 }
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
-// same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
+// same order as the two kernels, and step_rows_test's reference for their split. Up to two cards. Groups (Q_HC, width),
+// 256.
 REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
                                       uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
                                       __global float *R, __global float *out, __global ushort *outb) {
@@ -315,6 +316,62 @@ REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint
     if (ncards > 1) yy += vload4(lid + 512, p1);
     v2 = vload4(lid + 512, rb) + g * yy;
     vstore4(v2, lid + 512, rb);
+    ss += dot(v2, v2);
+  }
+  ss = wg_sum(ss, red);
+  const float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  if (lid < vecs) {
+    const float4 o = v0 * rs * vload4(lid, gb);
+    vstore4(o, lid, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid, obb);
+  }
+  if (lid + 256 < vecs) {
+    const float4 o = v1 * rs * vload4(lid + 256, gb);
+    vstore4(o, lid + 256, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 256, obb);
+  }
+  if (lid + 512 < vecs) {
+    const float4 o = v2 * rs * vload4(lid + 512, gb);
+    vstore4(o, lid + 512, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 512, obb);
+  }
+}
+
+// hc_combine_norm's two halves, split for more work-groups on the cards' partial sums: the combine's values and the
+// norm's sums in the same order. Groups (Q_EMBD / 64, width), 64 and (Q_HC, width), 256.
+__kernel void hc_combine_pair(__global const float *P, uint ncards, uint width, __global const float *inject,
+                              uint inj_stride, __global const StepPlan *plan, __global float *R) {
+  uint i = get_global_id(0), r = get_group_id(1);
+  ROW_OR_RETURN(r)
+  float y = P[(ulong)r * Q_EMBD + i];
+  if (ncards > 1) y = y + P[((ulong)width + r) * Q_EMBD + i];
+  for (uint s = 0; s < Q_HC; s++)
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN) * y;
+}
+
+REQD_SG __kernel void hc_norm_next(__global const float *R, __global const float *gamma, __global const StepPlan *plan,
+                                   __global float *out, __global ushort *outb) {
+  __local float red[64];
+  const uint s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+  ROW_OR_RETURN(r)
+  const ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
+  __global const float *rb = R + base;
+  __global float *ob = out + base;
+  __global ushort *obb = outb + base;
+  __global const float *gb = gamma + (ulong)s * Q_EMBD;
+  const uint vecs = Q_EMBD / 4;
+  float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f;
+  float ss = 0.0f;
+  if (lid < vecs) {
+    v0 = vload4(lid, rb);
+    ss += dot(v0, v0);
+  }
+  if (lid + 256 < vecs) {
+    v1 = vload4(lid + 256, rb);
+    ss += dot(v1, v1);
+  }
+  if (lid + 512 < vecs) {
+    v2 = vload4(lid + 512, rb);
     ss += dot(v2, v2);
   }
   ss = wg_sum(ss, red);
