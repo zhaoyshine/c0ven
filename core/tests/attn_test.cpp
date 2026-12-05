@@ -38,12 +38,13 @@ int main() {
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t nq = Q_ATT_H / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * Q_ATT_SLOTS;
     // K and V for every position, the queries (scaled by 1/16 as the kernel takes them) and the gates.
-    std::vector<uint16_t> kh((size_t)ctx * nkv * Q_ATT_D), vh(kh.size()), q16((size_t)n * nq * Q_ATT_D),
-        qt((size_t)n * Q_ATT_D * hp, 0);
+    std::vector<uint16_t> kh((size_t)ctx * nkv * Q_ATT_D), vh((size_t)(ctx + 1) * nkv * Q_ATT_D),
+        q16((size_t)n * nq * Q_ATT_D), qt((size_t)n * Q_ATT_D * hp, 0);
     std::vector<float> Q((size_t)n * nq * 2 * Q_ATT_D);
     for (size_t i = 0; i < kh.size(); i++)
       kh[i] = ggml_fp32_to_fp16(normal(rng) * (cs.rising ? 1.0f + 3.0f * (float)(i / (nkv * Q_ATT_D)) / ctx : 1.0f));
     for (auto &x : vh) x = ggml_fp32_to_fp16(normal(rng));
+    for (size_t i = (size_t)ctx * nkv * Q_ATT_D; i < vh.size(); i++) vh[i] = 0x7c00;
     for (auto &x : Q) x = normal(rng) * 2.0f;
     for (uint32_t t = 0; t < n; t++)
       for (uint32_t h = 0; h < nq; h++)
@@ -54,7 +55,7 @@ int main() {
         }
     // Each row's cells, as p_idx_merge lays them out: the whole blocks in increasing order, then the partial one's
     // `extra` cells, then the tail.
-    std::vector<uint32_t> cells((size_t)n * Q_IDX_CELLS), ncells(n);
+    std::vector<uint32_t> cells((size_t)n * Q_IDX_CELLS + 32, ctx), ncells(n);
     for (uint32_t t = 0; t < n; t++) {
       uint32_t nkv_t = pos0 + t + 1;
       uint32_t *c = &cells[(size_t)t * Q_IDX_CELLS];
