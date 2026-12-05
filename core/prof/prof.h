@@ -70,7 +70,7 @@ struct Config {
   std::string path;          // empty: off
   int level = 3;             // 1 host, 2 host and layers, 3 everything
   int gpu = 2;               // 0 off, 1 per layer, 2 per launch
-  bool stacks = true;        // sample call stacks at 100 Hz
+  bool stacks = true;        // sample call stacks at 50 Hz
   size_t ring_records = 16384;
   uint64_t max_bytes = 0;    // 0: one file
   unsigned flush_ms = 1000;
@@ -86,7 +86,7 @@ const Config &config();
 // Starts, or stops, the profiler. start() is ignored while it is already on; stop() drains every ring, writes the
 // summary and joins the writer. Neither is on the hot path.
 void start(const Config &c);
-// Starts the 100 Hz stack sampler. engine_open calls it once the model is loaded, so startup is not sampled; spans
+// Starts the 50 Hz stack sampler. engine_open calls it once the model is loaded, so startup is not sampled; spans
 // and GPU timestamps are recorded from the start.
 void start_sampling();
 void stop();

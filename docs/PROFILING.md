@@ -14,7 +14,7 @@ else `$TMPDIR/profiles/...`, else `/tmp/profiles/...`; the name holds the run's 
 is created when it is missing.
 
 There are no switches. Every plan is recorded in full: host scopes, a timestamp pair around every kernel launch,
-100 Hz stack samples. It cannot start later: recorded lists bake the timestamps and metadata at record time.
+50 Hz stack samples. It cannot start later: recorded lists bake the timestamps and metadata at record time.
 
 ## What a span is
 
@@ -72,7 +72,7 @@ the `gpu.gap` spans and the host scopes around the list.
 ## Sampled call stacks
 
 Sampling starts when the model has loaded, so startup and load are not sampled. A sampler thread then sends `SIGPROF`
-to each registered thread every 10 ms. The handler records the
+to each registered thread every 20 ms. The handler records the
 interrupted PC and up to 64 return addresses with `_Unwind_Backtrace`; the writer resolves them with `dladdr` and
 demangles C++ names. Each sample is one line:
 

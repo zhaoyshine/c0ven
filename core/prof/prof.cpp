@@ -626,7 +626,7 @@ void start_sampling() {
   sigaction(SIGPROF, &sa, nullptr);
   p.sampler = std::thread([&p] {
     while (!p.stopping.load(std::memory_order_relaxed)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
       std::vector<std::shared_ptr<ThreadState>> threads;
       {
         std::lock_guard<std::mutex> lk(p.mu);
