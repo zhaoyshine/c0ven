@@ -1,4 +1,4 @@
-"""The two HTTP APIs, with a fake engine behind them."""
+"""The HTTP APIs, with a fake engine behind them."""
 
 from __future__ import annotations
 
@@ -20,8 +20,12 @@ import protocol
 from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
+from frontend import responses_api
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
+from frontend.generate import End, Finish
 from frontend.model import Model
+from frontend.output import THINK_END, Content, Piece
+from frontend.responses_api import _Stream  # pyright: ignore[reportPrivateUsage]
 from frontend.template import ChatTemplate
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
@@ -29,6 +33,11 @@ CALL = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</paramete
 TOOL = {
     "type": "function",
     "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+RESPONSES_TOOL = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
 }
 
 
@@ -62,6 +71,18 @@ def chat(client: TestClient, **body: object) -> Any:
     r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], **body})
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def responses(client: TestClient, **body: object) -> Any:
+    r = client.post("/v1/responses", json={"input": "hi", **body})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def responses_stream(client: TestClient, **body: object) -> list[tuple[str | None, Any]]:
+    r = client.post("/v1/responses", json={"input": "hi", "stream": True, **body})
+    assert r.status_code == 200, r.text
+    return sse(r.text)
 
 
 def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
@@ -292,6 +313,8 @@ def test_openai_stop_string_stops_the_engine(client: TestClient, engine: FakeEng
         ("/v1/messages", {"max_tokens": 64}),
         ("/v1/chat/completions", {"stream": True}),
         ("/v1/messages", {"max_tokens": 64, "stream": True}),
+        ("/v1/responses", {"input": "hi"}),
+        ("/v1/responses", {"input": "hi", "stream": True}),
     ],
 )
 def test_a_client_gone_stops_its_request(model: Model, engine: FakeEngine, path: str, body: dict[str, object]):
@@ -397,7 +420,6 @@ def test_openai_refuses_a_prompt_that_fills_the_context(client: TestClient, engi
         {"messages": [{"role": "user", "content": "x"}], "top_k": 0},
         {"messages": [{"role": "user", "content": "x"}], "temperature": "hot"},
         {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]},
-        {"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "max"},
     ],
 )
 def test_openai_bad_requests(client: TestClient, body: dict[str, object]):
@@ -678,3 +700,305 @@ def test_no_metrics_are_logged_by_default(client: TestClient, caplog: pytest.Log
     caplog.set_level("INFO", logger="frontend.metrics")
     chat(client)
     assert not [r for r in caplog.records if r.name == "frontend.metrics"]
+
+
+def test_responses_message(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHello."
+    body = responses(client)
+    assert body["object"] == "response"
+    assert body["status"] == "completed"
+    assert body["store"] is False
+    assert body["truncation"] == "disabled"
+    assert isinstance(body["completed_at"], int)
+    assert [item["type"] for item in body["output"]] == ["reasoning", "message"]
+    assert body["output"][1]["content"] == [
+        {"type": "output_text", "text": "Hello.", "annotations": [], "logprobs": []}
+    ]
+
+
+def test_responses_reasoning_item(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHello."
+    item = responses(client)["output"][0]
+    assert item["summary"] == []
+    assert item["content"] == [{"type": "reasoning_text", "text": "Hmm."}]
+    assert item["status"] == "completed"
+
+
+def test_responses_usage(client: TestClient, engine: FakeEngine):
+    engine.output = "Hello."
+    engine.reused = 3
+    usage = responses(client, reasoning={"effort": "none"})["usage"]
+    assert usage["input_tokens"] == len(engine.prompts[0])
+    assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+    assert usage["input_tokens_details"] == {"cached_tokens": 3, "cache_write_tokens": 0}
+    assert usage["output_tokens_details"] == {"reasoning_tokens": 0}
+    assert usage["total_time"] == 0.003
+
+
+def test_responses_function_call_item(client: TestClient, engine: FakeEngine):
+    engine.output = CALL
+    tool = {**RESPONSES_TOOL, "strict": True}
+    body = responses(client, tools=[tool], reasoning={"effort": "none"})
+    (call,) = body["output"]
+    assert call["type"] == "function_call"
+    assert call["name"] == "get_weather"
+    assert json.loads(call["arguments"]) == {"city": "Paris"}
+    assert call["call_id"].startswith("call_")
+    assert call["id"].startswith("fc_")
+    assert call["status"] == "completed"
+    assert body["tool_choice"] == "auto"
+    assert body["tools"] == [tool]
+
+
+def test_responses_json_schema_output(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    engine.output = '{"a": 1}'
+    fmt = {"type": "json_schema", "name": "answer", "schema": {"type": "object"}}
+    body = responses(client, text={"format": fmt}, reasoning={"effort": "none"})
+    assert body["text"] == {"format": fmt}
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert "single JSON value" in prompt
+    assert '"type": "object"' in prompt
+
+
+def test_responses_invalid_json_is_400(client: TestClient, engine: FakeEngine):
+    engine.output = "not json"
+    r = client.post(
+        "/v1/responses",
+        json={"input": "hi", "text": {"format": {"type": "json_object"}}, "reasoning": {"effort": "none"}},
+    )
+    assert r.status_code == 400
+
+
+def test_responses_length_is_incomplete(client: TestClient, engine: FakeEngine):
+    engine.output = "Hello."
+    engine.finish = protocol.Finish.LENGTH
+    body = responses(client)
+    assert body["status"] == "incomplete"
+    assert body["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert body["output"][0]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"store": True},
+        {"previous_response_id": "resp_x"},
+        {"conversation": "conv_x"},
+        {"background": True},
+    ],
+)
+def test_responses_refuses_stateful_fields(client: TestClient, body: dict[str, object]):
+    assert client.post("/v1/responses", json={"input": "hi", **body}).status_code == 400
+
+
+@pytest.mark.parametrize("value", ["auto", "historic"])
+def test_responses_refuses_bad_truncation(client: TestClient, value: str):
+    assert client.post("/v1/responses", json={"input": "hi", "truncation": value}).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"tools": [RESPONSES_TOOL], "tool_choice": "required"},
+        {"reasoning": {"effort": "bogus"}},
+        {"input": [{"type": "web_search_call"}]},
+    ],
+)
+def test_responses_refuses_unsupported_fields(client: TestClient, body: dict[str, object]):
+    assert client.post("/v1/responses", json={"input": "hi", **body}).status_code == 400
+
+
+def test_responses_skips_non_function_tools(client: TestClient):
+    body = responses(client, tools=[{"type": "web_search", "name": "web_search"}, RESPONSES_TOOL])
+    assert body["tools"] == [RESPONSES_TOOL]
+
+
+def test_responses_refuses_empty_input(client: TestClient):
+    assert client.post("/v1/responses", json={"input": []}).status_code == 400
+
+
+def test_responses_accepts_store_false(client: TestClient):
+    assert client.post("/v1/responses", json={"input": "hi", "store": False}).status_code == 200
+
+
+def test_responses_accepts_encrypted_reasoning_include(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHi."
+    body = responses(client, include=["reasoning.encrypted_content"])
+    assert "encrypted_content" not in body["output"][0]
+    assert client.post("/v1/responses", json={"input": "hi", "include": []}).status_code == 200
+
+
+def test_responses_refuses_other_include(client: TestClient):
+    r = client.post("/v1/responses", json={"input": "hi", "include": ["message.output_text.logprobs"]})
+    assert r.status_code == 400
+
+
+def test_responses_accepts_effort_max(client: TestClient, engine: FakeEngine):
+    engine.output = "Hello."
+    assert client.post("/v1/responses", json={"input": "hi", "reasoning": {"effort": "max"}}).status_code == 200
+    assert (
+        client.post(
+            "/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "max"}
+        ).status_code
+        == 200
+    )
+
+
+def test_responses_input_tokens(client: TestClient):
+    r = client.post("/v1/responses/input_tokens", json={"input": "hi"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["object"] == "response.input_tokens"
+    assert body["input_tokens"] == responses(client)["usage"]["input_tokens"]
+
+
+def test_responses_stream_event_order(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHi!"
+    events = responses_stream(client)
+    names = [name for name, _ in events]
+    structural = [name for name in names if name not in ("response.reasoning_text.delta", "response.output_text.delta")]
+    assert structural == [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.reasoning_text.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    assert not any(name and name.startswith("response.reasoning_summary_") for name in names)
+
+
+def test_responses_stream_sequence_numbers(client: TestClient, engine: FakeEngine):
+    events = responses_stream(client)
+    assert [data["sequence_number"] for _, data in events] == list(range(len(events)))
+
+
+def test_responses_stream_reasoning(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHi!"
+    events = responses_stream(client)
+    deltas = [data["delta"] for name, data in events if name == "response.reasoning_text.delta"]
+    assert "".join(deltas) == "Hmm."
+
+
+def test_responses_stream_function_call_events(client: TestClient, engine: FakeEngine):
+    engine.output = CALL
+    events = responses_stream(client, tools=[RESPONSES_TOOL], reasoning={"effort": "none"})
+    added = next(data["item"] for name, data in events if name == "response.output_item.added")
+    delta = next(data for name, data in events if name == "response.function_call_arguments.delta")
+    done = next(data for name, data in events if name == "response.function_call_arguments.done")
+    final = next(data["response"] for name, data in events if name == "response.completed")
+    assert delta["item_id"] == done["item_id"] == added["id"]
+    assert added["call_id"] == final["output"][0]["call_id"]
+    assert json.loads(delta["delta"]) == {"city": "Paris"}
+
+
+def test_responses_stream_incomplete(client: TestClient, engine: FakeEngine):
+    engine.output = "Hello."
+    engine.finish = protocol.Finish.LENGTH
+    events = responses_stream(client)
+    assert events[-1][0] == "response.incomplete"
+    assert events[-1][1]["response"]["status"] == "incomplete"
+
+
+def test_responses_stream_error(model: Model):
+    meta = responses_api.parse({"input": "hi"}, model.defaults, model.template.efforts)[2]
+
+    async def pieces() -> AsyncGenerator[Content | End]:
+        yield Content("hi")
+        yield End(Finish.ERROR, 1, 1, 0, error="boom")
+
+    async def collect() -> list[tuple[str, Any]]:
+        return [event async for event in responses_api.stream_events(pieces(), "m", meta)]
+
+    events = asyncio.run(collect())
+    assert [name for name, _ in events][-2:] == ["error", "response.failed"]
+    items = [item for _, data in events for item in data.get("response", {}).get("output", [])]
+    assert all(item.get("status") != "failed" for item in items)
+
+
+def test_responses_stream_ignores_an_unknown_piece(model: Model):
+    meta = responses_api.parse({"input": "hi"}, model.defaults, model.template.efforts)[2]
+    stream = _Stream("m", meta)
+    assert stream.piece(cast(Piece, object())) == []
+
+
+def test_responses_renders_instructions_and_history(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    items = [
+        {"role": "user", "content": "weather?"},
+        {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "rain"},
+        {"role": "user", "content": "and tomorrow?"},
+    ]
+    responses(client, input=items, instructions="Be brief.", tools=[RESPONSES_TOOL], reasoning={"effort": "none"})
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert "<|im_start|>system\nBe brief." in prompt
+    assert "<function=get_weather>" in prompt
+    assert "<|im_start|>tool\nrain" in prompt
+
+
+def test_responses_reasoning_is_kept(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    items = [
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Earlier thought."}]},
+        {"role": "user", "content": "hi"},
+    ]
+    responses(client, input=items)
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert "<think>\nEarlier thought.\n</think>" in prompt
+
+
+def test_responses_effort_maps_to_template_level(model: Model, engine: FakeEngine, tokenizer: Tokenizer):
+    with TestClient(create_app(replace(model, template=ChatTemplate(LEVEL_TEMPLATE)), engine)) as client:
+        responses(client, reasoning={"effort": "high"})
+    assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).startswith("effort xhigh\n")
+
+
+def test_responses_is_recorded_as_responses_api(client: TestClient):
+    responses(client)
+    metrics = client.get("/metrics").json()
+    assert metrics["recent"][-1]["api"] == "responses"
+    assert metrics["totals"]["requests"] == 1
+
+
+def test_responses_is_stateless(client: TestClient):
+    first = responses(client)
+    second = responses(client)
+    assert first["id"] != second["id"]
+    assert first["previous_response_id"] is None
+    assert second["previous_response_id"] is None
+
+
+def test_responses_input_tokens_is_not_recorded(client: TestClient):
+    before = client.get("/metrics").json()["totals"]["requests"]
+    r = client.post("/v1/responses/input_tokens", json={"input": "hi"})
+    assert r.status_code == 200
+    assert client.get("/metrics").json()["totals"]["requests"] == before
+
+
+def test_responses_effort_none_turns_thinking_off(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    engine.output = "Hello."
+    responses(client, reasoning={"effort": "none"})
+    assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
+
+
+def test_responses_stream_completed_at(client: TestClient):
+    events = responses_stream(client)
+    created = next(data["response"] for name, data in events if name == "response.created")
+    completed = next(data["response"] for name, data in events if name == "response.completed")
+    assert created["completed_at"] is None
+    assert isinstance(completed["completed_at"], int)
+
+
+@pytest.mark.parametrize("tier", ["auto", "default"])
+def test_responses_accepts_service_tier(client: TestClient, tier: str):
+    assert client.post("/v1/responses", json={"input": "hi", "service_tier": tier}).status_code == 200
+
+
+def test_responses_uses_default_max_tokens(model: Model, engine: FakeEngine):
+    with TestClient(create_app(model, engine, default_max_tokens=100)) as client:
+        assert client.post("/v1/responses", json={"input": "hi"}).status_code == 200
+    assert engine.max_news == [100]
