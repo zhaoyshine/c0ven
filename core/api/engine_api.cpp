@@ -17,6 +17,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -159,13 +160,22 @@ uint64_t now_ns() {
              std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// The always-on profile's file: ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per process.
+// The always-on profile's file: under profiles/ in ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per process.
 std::string profile_path() {
   const char *dir = std::getenv("ENGINE_CACHE_DIR");
   const char *tmp = std::getenv("TMPDIR");
   std::string base = dir && *dir ? dir : (tmp && *tmp ? tmp : "/tmp");
   while (!base.empty() && base.back() == '/') base.pop_back();
-  return base + "/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+  std::error_code ec;
+  std::string folder = base + "/profiles";
+  std::filesystem::create_directories(folder, ec);
+  if (!std::filesystem::is_directory(folder, ec)) {
+    folder = "/tmp/profiles";
+    std::filesystem::create_directories(folder, ec);
+    if (!std::filesystem::is_directory(folder, ec))
+      return "/tmp/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+  }
+  return folder + "/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
 }
 
 constexpr size_t kTimingRing = 4096;
