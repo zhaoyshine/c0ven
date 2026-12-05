@@ -194,7 +194,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             flush()
             output = item.get("output")
             if not isinstance(output, str):
-                output = _parts_text(output, f"{what}.output")
+                output = _user_content(output, f"{what}.output", images)
             message: JSONObject = {"role": "tool", "content": output}
             call_id = item.get("call_id")
             if isinstance(call_id, str) and call_id:
