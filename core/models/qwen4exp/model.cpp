@@ -1341,8 +1341,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
         L.launch(common("mv_bf16_ks_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
                  16 * ks);
       } else {
-        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1,
-                 1, 64);
+        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+                 1, 32);
       }
       return;
     }
@@ -1358,7 +1358,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   // The hyper-connection mix of block i (0: mixer, 1: MoE) into card.x and its a8 card.xa8. down's 320 rows and
   // inject's 4 follow each other in memory: one product (matvec_bf16_ks, a work-group per row) writes lr then the
   // inject values into lri.
-  // normed: the exchange before it did the norm (hc_combine_norm).
+  // normed: the exchange before it did the norm (hc_norm_next).
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, bool normed) {
     const uint32_t post = shape_.hc_lr, lw = shape_.hc_lr + shape_.hc;
     if (!normed) L.launch(q4("rms_norm"), {card.R, norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
@@ -1376,16 +1376,17 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
              shape_.hc_dim() / 128, 1, 1, hpg ? 256u : 128u);
   };
-  // next_norm: the norm of the block that follows, done with the combine, or null.
+  // next_norm: the norm of the block that follows, done after the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm)
-      L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    else
+    if (next_norm) {
+      L.launch(q4("hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+      L.launch(q4("hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
+    } else {
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+    }
   };
   const size_t ex_layer = (size_t)C * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
   // The mixer's out product, this card's partial sums into ex1_; from 2 rows via card memory and one copy to host

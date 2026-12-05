@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "models/qwen4exp/kernel_sizes.h"
+#include "models/qwen4exp/layout.h"
 #include "moe_tile.h"
 #include "step.h"
 #include "test_util.h"
@@ -118,6 +119,54 @@ int main() {
       }
   }
 
+  // hc_combine_norm and its two halves: the same R, out and outb, bit for bit, with one and two cards.
+  {
+    const uint32_t width = STEP_MAX_ROWS, lw = Q_HC_LR + Q_HC;
+    auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+    auto *P = static_cast<float *>(rt.alloc_host((size_t)2 * width * Q_EMBD * 4));
+    auto *inject = static_cast<float *>(rt.alloc_host((size_t)width * lw * 4));
+    auto *gamma = static_cast<float *>(rt.alloc_host((size_t)Q_HC * Q_EMBD * 4));
+    auto *Rf = static_cast<float *>(rt.alloc_host((size_t)width * Q_HC_DIM * 4));
+    auto *Rn = static_cast<float *>(rt.alloc_host((size_t)width * Q_HC_DIM * 4));
+    auto *Of = static_cast<float *>(rt.alloc_host((size_t)width * Q_HC_DIM * 4));
+    auto *On = static_cast<float *>(rt.alloc_host((size_t)width * Q_HC_DIM * 4));
+    auto *Bf = static_cast<uint16_t *>(rt.alloc_host((size_t)width * Q_HC_DIM * 2));
+    auto *Bn = static_cast<uint16_t *>(rt.alloc_host((size_t)width * Q_HC_DIM * 2));
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (size_t i = 0; i < (size_t)2 * width * Q_EMBD; i++) P[i] = normal(rng);
+    P[0] = -0.0f;
+    P[1] = 0.0f;
+    P[(size_t)width * Q_EMBD] = -0.0f;
+    P[(size_t)width * Q_EMBD + 1] = -0.0f;
+    for (size_t i = 0; i < (size_t)width * lw; i++) inject[i] = normal(rng);
+    for (size_t i = 0; i < (size_t)Q_HC * Q_EMBD; i++) gamma[i] = 0.5f * normal(rng) + 1.0f;
+    for (uint32_t ncards : {1u, 2u})
+      for (uint32_t nrows : {1u, 2u, 8u, 16u}) {
+        std::memset(plan, 0, sizeof(StepPlan));
+        plan->nrows = nrows;
+        const size_t n = (size_t)nrows * Q_HC_DIM;
+        std::fill(Rf, Rf + n, 0.25f);
+        std::fill(Rn, Rn + n, 0.25f);
+        std::memset(Of, 0, n * 4);
+        std::memset(On, 0, n * 4);
+        std::memset(Bf, 0, n * 2);
+        std::memset(Bn, 0, n * 2);
+        L.launch(lib.get(card, "qwen4exp", "hc_combine_norm"), {P, ncards, width, inject, lw, gamma, plan, Rf, Of, Bf},
+                 Q_HC, nrows, 1, 256);
+        L.launch(lib.get(card, "qwen4exp", "hc_combine_pair"), {P, ncards, width, inject, lw, plan, Rn},
+                 Q_EMBD / 64, nrows, 1, 64);
+        L.launch(lib.get(card, "qwen4exp", "hc_norm_next"), {Rn, gamma, plan, On, Bn}, Q_HC, nrows, 1, 256);
+        L.synchronize();
+        const bool ok = std::memcmp(Rf, Rn, n * 4) == 0 && std::memcmp(Of, On, n * 4) == 0 &&
+                        std::memcmp(Bf, Bn, n * 2) == 0;
+        if (!ok) {
+          std::printf("FAIL hc_combine split, %u cards, %u rows\n", ncards, nrows);
+          failures++;
+        }
+      }
+  }
+
   // mv_xmx_bf16 at 8 rows from the build for 8 (common_r8), and at 8, 12 and 16 from the build for 16.
   {
     const uint32_t N = 96, K = 256, ks = 4;
@@ -179,7 +228,7 @@ int main() {
       });
       check("mv_bf16_hpg", [&](const char *module) {
         L.launch(lib.get(card, module, "mv_bf16_hpg"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, no_yb},
-                 (N + 7) / 8, 1, 1, 64);
+                 (N + 3) / 4, 1, 1, 32);
       });
     }
   }

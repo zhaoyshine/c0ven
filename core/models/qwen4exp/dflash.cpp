@@ -289,8 +289,8 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
         L.launch(common("mv_bf16_ks_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
                  16 * ks, 1, 1, signal);
       } else {
-        L.launch(common("mv_bf16_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1,
-                 1, 64, 1, 1, signal);
+        L.launch(common("mv_bf16_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+                 1, 32, 1, 1, signal);
       }
       return;
     }
