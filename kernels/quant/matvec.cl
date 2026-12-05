@@ -38,11 +38,10 @@ static inline void row_dot(__global const uchar *W, ulong n, uint r, uint bpr, _
     ulong k = (ulong)r * bpr + u / UNITS_PER_BLOCK;
     decode_unit(W, n, k, u % UNITS_PER_BLOCK, w, &lo, &hi, &mn, &mh GRID_ARG);
     for (uint t = 0; t < MAXT; t++) {
-      if (t < ntok) {
-        uint q[8];
-        float da = load_act(act + t * act_stride, K, u, q);
-        acc[t] += da * unit_dot(w, q, lo, hi, mn, mh);
-      }
+      if (t >= ntok) break;
+      uint q[8];
+      float da = load_act(act + t * act_stride, K, u, q);
+      acc[t] += da * unit_dot(w, q, lo, hi, mn, mh);
     }
   }
   for (uint t = 0; t < MAXT; t++) acc[t] = lanes_sum(acc[t]);
@@ -110,11 +109,10 @@ static inline void row_dot_g(__global const uchar *W, ulong n, uint r, uint bpr,
     ulong k = (ulong)r * bpr + u / UNITS_PER_BLOCK;
     decode_unit(W, n, k, u % UNITS_PER_BLOCK, w, &lo, &hi, &mn, &mh GRID_ARG);
     for (uint t = 0; t < MOE_GROUP_MAX; t++) {
-      if (t < na) {
-        uint q[8];
-        float da = load_act(act + (asg[t] / div) * act_stride, K, u, q);
-        acc[t] += da * unit_dot(w, q, lo, hi, mn, mh);
-      }
+      if (t >= na) break;
+      uint q[8];
+      float da = load_act(act + (asg[t] / div) * act_stride, K, u, q);
+      acc[t] += da * unit_dot(w, q, lo, hi, mn, mh);
     }
   }
   for (uint t = 0; t < MOE_GROUP_MAX; t++) acc[t] = lanes_sum(acc[t]);

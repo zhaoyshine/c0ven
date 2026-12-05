@@ -275,12 +275,25 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   const float one = 1.0f;
   DraftPlan *pl = block ? D.bplan : D.cplan;
   const uint32_t *nrows = &pl->nrows;
+  const bool hpg = rt_->cards()[c].is_hpg();
   uint16_t *no_yb = nullptr;
   // The BF16 products on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), K split in 4, as the draft
   // layer's.
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
                     ze_event_handle_t signal = nullptr) {
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
+    if (hpg) {
+      if (rows <= 1024) {
+        uint32_t ks = 4u;
+        while (ks > 1 && K % (16 * ks) != 0) ks /= 2;
+        L.launch(common("mv_bf16_ks_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
+                 16 * ks, 1, 1, signal);
+      } else {
+        L.launch(common("mv_bf16_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+                 1, 64, 1, 1, signal);
+      }
+      return;
+    }
     L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
              (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
   };
