@@ -163,7 +163,14 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             match item.get("role"):
                 case "system" | "developer":
                     flush()
-                    out.append({"role": "system", "content": _parts_text(item.get("content"), what)})
+                    text = _parts_text(item.get("content"), what)
+                    if not out:
+                        out.append({"role": "system", "content": text})
+                    elif out[0]["role"] == "system":
+                        first = str(out[0]["content"])
+                        out[0]["content"] = f"{first}\n\n{text}" if first and text else first + text
+                    else:
+                        out.insert(0, {"role": "system", "content": text})
                 case "user":
                     flush()
                     out.append({"role": "user", "content": _user_content(item.get("content"), what, images)})

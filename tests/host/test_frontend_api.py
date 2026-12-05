@@ -716,6 +716,42 @@ def test_responses_message(client: TestClient, engine: FakeEngine):
     ]
 
 
+def test_responses_merges_a_later_system_message_into_the_first(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer
+):
+    r = client.post(
+        "/v1/responses",
+        json={
+            "instructions": "Be kind.",
+            "input": [
+                {"role": "user", "content": "Hi"},
+                {"role": "developer", "content": "Be brief."},
+                {"role": "user", "content": "Again"},
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert prompt.startswith("<|im_start|>system\nBe kind.\n\nBe brief.<|im_end|>\n<|im_start|>user\nHi")
+
+
+def test_responses_hoists_a_system_message_without_instructions(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer
+):
+    r = client.post(
+        "/v1/responses",
+        json={
+            "input": [
+                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": "Later."},
+            ]
+        },
+    )
+    assert r.status_code == 200, r.text
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert prompt.startswith("<|im_start|>system\nLater.<|im_end|>\n<|im_start|>user\nHi")
+
+
 def test_responses_reasoning_item(client: TestClient, engine: FakeEngine):
     engine.output = f"Hmm.\n{THINK_END}\n\nHello."
     item = responses(client)["output"][0]
