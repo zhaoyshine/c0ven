@@ -8,13 +8,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -160,8 +160,15 @@ uint64_t now_ns() {
              std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// The always-on profile's file: under profiles/ in ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per process.
+// The always-on profile's file: under profiles/ in ENGINE_CACHE_DIR when set, else TMPDIR, else /tmp, one per run.
 std::string profile_path() {
+  std::timespec ts{};
+  ::clock_gettime(CLOCK_REALTIME, &ts);
+  std::tm tm{};
+  ::localtime_r(&ts.tv_sec, &tm);
+  char name[64];
+  std::snprintf(name, sizeof name, "c0ven-profile-%04d%02d%02d-%02d%02d%02d-%03ld.jsonl", tm.tm_year + 1900,
+                tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000);
   const char *dir = std::getenv("ENGINE_CACHE_DIR");
   const char *tmp = std::getenv("TMPDIR");
   std::string base = dir && *dir ? dir : (tmp && *tmp ? tmp : "/tmp");
@@ -172,10 +179,9 @@ std::string profile_path() {
   if (!std::filesystem::is_directory(folder, ec)) {
     folder = "/tmp/profiles";
     std::filesystem::create_directories(folder, ec);
-    if (!std::filesystem::is_directory(folder, ec))
-      return "/tmp/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+    if (!std::filesystem::is_directory(folder, ec)) return std::string("/tmp/") + name;
   }
-  return folder + "/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+  return folder + "/" + name;
 }
 
 constexpr size_t kTimingRing = 4096;
@@ -1581,7 +1587,6 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
       prof::start(pc);
       e->prof_on = prof::active();
       prof_started = e->prof_on;
-      std::fprintf(stderr, "profile: %s\n", pc.path.c_str());
     }
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();

@@ -486,7 +486,8 @@ void start(const Config &c) {
   if (p.f) {
     p.base_path = c.path;
   } else {
-    const std::string alt = "/tmp/c0ven-profile-" + std::to_string(::getpid()) + ".jsonl";
+    const size_t slash = c.path.rfind('/');
+    const std::string alt = "/tmp/" + (slash == std::string::npos ? c.path : c.path.substr(slash + 1));
     p.f = std::fopen(alt.c_str(), "w");
     if (!p.f) {
       p.failed = true;
@@ -494,6 +495,7 @@ void start(const Config &c) {
     }
     p.base_path = alt;
   }
+  std::fprintf(stderr, "engine: profile: %s\n", p.base_path.c_str());
   p.files = 1;
   p.started_ns = now_ns();
   char meta[512];
