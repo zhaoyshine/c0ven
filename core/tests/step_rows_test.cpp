@@ -167,6 +167,56 @@ int main() {
       }
   }
 
+  // hc_up_mix_xmx and its 16-value split: the same x, xb and xa, bit for bit.
+  if (rt.cards()[card].is_hpg()) {
+    const uint32_t rows = STEP_MAX_ROWS;
+    const size_t wsize = (size_t)Q_HC_DIM * Q_HC_LR;
+    const size_t a8 = (size_t)Q_EMBD + Q_EMBD / 8;
+    auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, wsize * 2));
+    auto *dL = static_cast<uint16_t *>(rt.alloc_device(card, (size_t)rows * Q_HC_LR * 2));
+    auto *dN = static_cast<float *>(rt.alloc_device(card, (size_t)rows * Q_HC_DIM * 4));
+    auto *x1 = static_cast<float *>(rt.alloc_host((size_t)rows * Q_EMBD * 4));
+    auto *x2 = static_cast<float *>(rt.alloc_host((size_t)rows * Q_EMBD * 4));
+    auto *b1 = static_cast<uint16_t *>(rt.alloc_host((size_t)rows * Q_EMBD * 2));
+    auto *b2 = static_cast<uint16_t *>(rt.alloc_host((size_t)rows * Q_EMBD * 2));
+    auto *a1 = static_cast<uint8_t *>(rt.alloc_host((size_t)rows * a8));
+    auto *a2 = static_cast<uint8_t *>(rt.alloc_host((size_t)rows * a8));
+    std::mt19937 rng(23);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<uint16_t> W(wsize), LR(rows * Q_HC_LR);
+    std::vector<float> NR(rows * Q_HC_DIM);
+    for (auto &v : W) v = to_bf16(normal(rng) * 0.05f);
+    for (auto &v : LR) v = to_bf16(normal(rng));
+    for (auto &v : NR) v = normal(rng);
+    L.copy(dW, W.data(), W.size() * 2);
+    L.copy(dL, LR.data(), LR.size() * 2);
+    L.copy(dN, NR.data(), NR.size() * 4);
+    L.synchronize();
+    for (uint32_t nrows : {1u, 2u, 8u, 16u}) {
+      std::memset(plan, 0, sizeof(StepPlan));
+      plan->nrows = nrows;
+      std::fill(x1, x1 + (size_t)nrows * Q_EMBD, NAN);
+      std::fill(x2, x2 + (size_t)nrows * Q_EMBD, NAN);
+      std::memset(b1, 0, (size_t)nrows * Q_EMBD * 2);
+      std::memset(b2, 0, (size_t)nrows * Q_EMBD * 2);
+      std::memset(a1, 0, (size_t)nrows * a8);
+      std::memset(a2, 0, (size_t)nrows * a8);
+      L.launch(lib.get(card, "qwen4exp", "hc_up_mix_xmx"), {dW, dL, dN, plan, x1, a1, b1}, Q_HC_DIM / 128, 1, 1, 256);
+      L.launch(lib.get(card, "qwen4exp", "hc_up_mix_xmx16"), {dW, dL, dN, plan, x2, b2}, Q_EMBD / 16, 1, 1, 128);
+      const uint32_t units = Q_EMBD / 32 * nrows;
+      L.launch(lib.get(card, "common", "quantize_a8"), {x2, Q_EMBD, Q_EMBD, nrows, a2}, (units + 3) / 4, 1, 1, 64);
+      L.synchronize();
+      const bool ok = std::memcmp(x1, x2, (size_t)nrows * Q_EMBD * 4) == 0 &&
+                      std::memcmp(b1, b2, (size_t)nrows * Q_EMBD * 2) == 0 &&
+                      std::memcmp(a1, a2, (size_t)nrows * a8) == 0;
+      if (!ok) {
+        std::printf("FAIL hc_up split, %u rows\n", nrows);
+        failures++;
+      }
+    }
+  }
+
   // mv_xmx_bf16 at 8 rows from the build for 8 (common_r8), and at 8, 12 and 16 from the build for 16.
   {
     const uint32_t N = 96, K = 256, ks = 4;

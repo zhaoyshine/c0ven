@@ -182,7 +182,7 @@ int main() {
     std::fill(hm, hm + nout, NAN);
     std::fill(hg, hg + nout, NAN);
     L.launch(lib.get(card, "matvec_iq4_xs_l16" + sfx, "moe_gate_up_g"),
-             {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, hm, grids}, (rows + 3) / 4, ng, 1, 64);
+             {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, hm, grids}, (rows + 1) / 2, ng, 1, 32);
     L.launch(lib.get(card, "moe_iq4_xs_g2" + sfx, "moe_gate_up_g"),
              {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, hg, grids, no_a8},
              (rows + MOE_WG_ROWS - 1) / MOE_WG_ROWS, ng, 1, 16 * MOE_WG_ROWS / MOE_GU_ROWS(2));

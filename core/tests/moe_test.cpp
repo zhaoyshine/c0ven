@@ -172,20 +172,23 @@ int main() {
             uint32_t lx = 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(type, A);
             uint64_t off = 0;
             up.launch(lib.get(card, mv, "moe_down_g"),
-                      {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, ref, grids}, (rows + 15) / 16, nasg,
-                      1, 64);
+                      {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, ref, grids}, (rows + 7) / 8, nasg,
+                      1, 32);
             up.launch(lib.get(card, mm, "moe_down_g"),
                       {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, got, grids},
                       (rows + MOE_WG_ROWS - 1) / MOE_WG_ROWS, nasg, 1, lx);
           } else {
             uint32_t lx = 16 * MOE_WG_ROWS / MOE_GU_ROWS(A);
             up.launch(lib.get(card, mv, "moe_gate_up_g"),
-                      {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, ref, grids}, (rows + 3) / 4,
-                      nasg, 1, 64);
+                      {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, ref, grids}, (rows + 1) / 2,
+                      nasg, 1, 32);
+            uint8_t *no_a8 = nullptr;
             up.launch(lib.get(card, mm, "moe_gate_up_g"),
-                      {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, got, grids, got_a8},
+                      {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, got, grids, no_a8},
                       (rows + MOE_WG_ROWS - 1) / MOE_WG_ROWS, nasg, 1, lx);
             up.launch(lib.get(card, "common", "quantize_a8"), {ref, rows, rows, nasg, ref_a8}, (rows / 32 * nasg + 3) / 4,
+                      1, 1, 64);
+            up.launch(lib.get(card, "common", "quantize_a8"), {got, rows, rows, nasg, got_a8}, (rows / 32 * nasg + 3) / 4,
                       1, 1, 64);
           }
           up.synchronize();

@@ -1289,9 +1289,9 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
     return;
   }
   auto k = kernel(card.c, mv_module(m.type, lanes, W), "matvec");
-  uint32_t rows_per_wg = 4 * (16 / lanes);
+  uint32_t rows_per_wg = 2 * (16 / lanes);
   list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
-              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 32, 1, 1, signal);
 }
 
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
@@ -1373,8 +1373,13 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
                                        quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
     }
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, hpg ? 256u : 128u);
+    if (hpg) {
+      L.launch(q4("hc_up_mix_xmx16"), {up, card.lrb16, card.n, plan, card.x, card.xbf16}, shape_.embd / 16, 1, 1, 128);
+      quant(card.x, shape_.embd, W, card.xa8);
+    } else {
+      L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+               shape_.hc_dim() / 128, 1, 1, 128u);
+    }
   };
   // next_norm: the norm of the block that follows, done after the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
@@ -1520,11 +1525,11 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       // (docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels).
       const uint32_t A = moe_group_rows(W);
       std::string gm = moe_module(Ly.gu_type, A, false), dm = moe_module(Ly.down_type, A, true);
-      uint32_t rpw = gm.empty() ? 4 : MOE_WG_ROWS, lx = gm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
+      uint32_t rpw = gm.empty() ? 2 : MOE_WG_ROWS, lx = gm.empty() ? 32 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
       uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type);
       uint32_t K = shape_.embd, xs = (uint32_t)a8_bytes(shape_.embd), per = shape_.used;
       L.together(true);
-      // moe.cl's also writes h as a8.
+      // The a8 form of h is a separate launch: moe.cl's rows a work-group leave the 32-value blocks to it.
       if (gm.empty())
         L.launch(kernel(c, mv_module(Ly.gu_type, 16), "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
@@ -1533,13 +1538,13 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       else
         L.launch(kernel(c, gm, "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
-                  card.h, card.grids, card.ha8},
+                  card.h, card.grids, nullptr},
                  (card.ff + rpw - 1) / rpw, W * shape_.used, 1, lx);
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
       L.together(false);
-      if (gm.empty()) quant(card.h, card.ff, W * shape_.used, card.ha8);
-      uint32_t drpw = dm.empty() ? 16 : MOE_WG_ROWS;
-      uint32_t dlx = dm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_DOWN_ROWS(Ly.down_type, A);
+      quant(card.h, card.ff, W * shape_.used, card.ha8);
+      uint32_t drpw = dm.empty() ? 8 : MOE_WG_ROWS;
+      uint32_t dlx = dm.empty() ? 32 : kSgSize * MOE_WG_ROWS / MOE_DOWN_ROWS(Ly.down_type, A);
       uint32_t dbpr = card.ff / quant_block_values(Ly.down_type);
       uint32_t stride = (uint32_t)a8_bytes(card.ff);
       L.launch(kernel(c, dm.empty() ? mv_module(Ly.down_type, 4) : dm, "moe_down_g"),

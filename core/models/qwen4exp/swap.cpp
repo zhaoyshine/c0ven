@@ -122,12 +122,15 @@ uint32_t Model::apply_round() {
       for (auto &card : cards_) map_cache(*card, l, b);
     }
     if (!vm_ops_.empty()) run_vm(false);
+    // The round's copies on one list a card: an immediate list pays the driver's per-copy latency for each.
+    std::vector<std::unique_ptr<ze::List>> copies;
+    for (auto &card : cards_) copies.push_back(std::make_unique<ze::List>(*rt_, card->c, ze::List::regular));
     for (size_t i = 0; i < applied * ncards_; i++) {
       const SwapPlan &w = swap_next_[i / ncards_];
       Card &card = *cards_[i % ncards_];
       Layer &L = card.layers[w.l];
       const int32_t s = w.out == kNoExpert ? w.slot : host_layers_[w.l]->slot_of[w.out];
-      card.up->copy(L.cache + (uint64_t)s * L.slot_bytes, swap_buf_ + i * slot_max, L.slot_bytes);
+      copies[card.c]->copy(L.cache + (uint64_t)s * L.slot_bytes, swap_buf_ + i * slot_max, L.slot_bytes);
     }
     std::vector<bool> changed(shape_.layers, false);
     std::vector<const SwapPlan *> refills;
@@ -160,12 +163,16 @@ uint32_t Model::apply_round() {
       if (!changed[l]) continue;
       HostLayer &hl = *host_layers_[l];
       for (auto &card : cards_) {
-        card->up->copy(card->layers[l].slot_map, hl.slot_of.data(), shape_.experts * 4);
+        copies[card->c]->copy(card->layers[l].slot_map, hl.slot_of.data(), shape_.experts * 4);
         if (card->pc && !card->pc->stage_map.empty())
-          card->up->copy(card->pc->stage_map[l], hl.stage_of.data(), shape_.experts * 4);
+          copies[card->c]->copy(card->pc->stage_map[l], hl.stage_of.data(), shape_.experts * 4);
       }
     }
-    for (auto &card : cards_) card->up->synchronize();
+    for (auto &list : copies) {
+      list->close();
+      list->execute();
+    }
+    for (auto &list : copies) list->synchronize();
     // Each outgoing expert into the piece its incoming one left, so every staging slot keeps its arena address and
     // the prompt path's copy lists stay as recorded: from the anonymous arena a list costs a bind per copy to record
     // and an unbind to drop (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
