@@ -49,6 +49,11 @@ using engine::TraceRow;
 // claim row_claims pages each at most (kvs_row_claims), and none past its last row's page and the kKvsAhead after it.
 bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_claims, uint32_t ring);
 
+// The big tile against gemm_f16/gemm_bf16, bit for bit, on this card's driver: a driver that gets the shape, partial
+// ntok, fp32/fp16 output, banded order or packed layout wrong is caught at load, and the plain path stays for the
+// card. False for a card that is not Alchemist (kernels/gemm_big.cl, kernels/pack.cl).
+bool big_self_check(ze::Runtime &rt, ze::Library &lib, uint32_t card);
+
 // The image and video tokens, the file's `<|image_pad|>` and `<|video_pad|>` (kNoToken for one it lacks), and the
 // patches the encoder is built for: 16 pixels a side, 768 bytes, merged 2 x 2 (docs/spec/MODEL_VISION.md, sections 2,
 // 4.1 and 6; vision_sizes.h). meta: the model file's metadata.
@@ -276,7 +281,6 @@ class Model final : public engine::Model {
   void matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act, float *y, uint32_t W, const uint32_t *ntok,
               ze_event_handle_t signal = nullptr);
   ze_kernel_handle_t kernel(uint32_t card, const std::string &module, const std::string &name);
-  bool big_self_check(uint32_t card);  // the big tile against gemm_f16, bit for bit, on this card's driver
   uint32_t ev(uint32_t layer, uint32_t which) const;
   void note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight);
   struct SwapPlan {

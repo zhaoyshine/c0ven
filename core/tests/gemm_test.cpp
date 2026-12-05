@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ggml.h"
+#include "models/qwen4exp/model.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -247,7 +248,14 @@ int main() {
         rt.free(p);
     }
   }
-  EXPECT(failures == 0, "%d case(s) over tolerance", failures);
+  for (uint32_t c = 0; c < rt.ncards(); c++) {
+    const bool hpg = rt.cards()[c].is_hpg();
+    const bool ok = qwen4exp::big_self_check(rt, lib, c);
+    failures += ok != hpg;
+    std::printf("big_self_check card %u (%s): %s\n", c, hpg ? "Alchemist" : "not Alchemist",
+                ok == hpg ? (hpg ? "passed" : "off") : "FAIL");
+  }
+  EXPECT(failures == 0, "%d case(s) failed", failures);
   std::printf("PASS\n");
   return 0;
 }

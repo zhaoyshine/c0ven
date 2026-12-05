@@ -297,7 +297,7 @@ void Model::load_cards(bool first) {
   if (tmax_)
     for (auto &card : cards_)
       if (card->pc && card->pc->wp) {
-        card->pc->big_ok = big_self_check(card->c);
+        card->pc->big_ok = big_self_check(*rt_, *lib_, card->c);
         std::fprintf(stderr, "engine: card %u: big tile %s (check against gemm_f16)\n", card->c,
                      card->pc->big_ok ? "on" : "off");
         std::fflush(stderr);
@@ -1198,9 +1198,8 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   return hl;
 }
 
-// The big tile against gemm_f16/gemm_bf16, bit for bit, on this card's driver: a driver that gets the shape, partial
-// ntok, fp32/fp16 output, banded order or packed layout wrong is caught at load, and the plain path stays for the card.
-bool Model::big_self_check(uint32_t c) {
+bool big_self_check(ze::Runtime &rt, ze::Library &lib, uint32_t c) {
+  if (!rt.cards()[c].is_hpg()) return false;
   struct Form {
     uint32_t mrows, ntok, N, K;
     bool bf, yhalf;
@@ -1212,38 +1211,38 @@ bool Model::big_self_check(uint32_t c) {
                        Form{256, 193, 513, 320, true, false, 4}, Form{256, 256, 320, 256, false, true, 4}}) {
     const uint32_t ks = f.K / 16, nbw = (f.N + 7) / 8, nbx = (f.mrows + 7) / 8;
     const uint64_t wg = (uint64_t)((f.N + 127) / 128) * 16, xg = (uint64_t)((f.mrows + 127) / 128) * 16;
-    ze::List L(*rt_, c, ze::List::immediate);
+    ze::List L(rt, c, ze::List::immediate);
     std::vector<uint16_t> W((size_t)f.N * f.K), X((size_t)f.mrows * f.K);
     const uint16_t base = f.bf ? 0x3f80 : 0x3c00;
     for (size_t i = 0; i < W.size(); i++) W[i] = (uint16_t)(base + (i % 13));
     for (size_t i = 0; i < X.size(); i++) X[i] = (uint16_t)(base + (i % 7));
-    auto *dW = static_cast<uint16_t *>(rt_->alloc_device(c, W.size() * 2));
-    auto *dX = static_cast<uint16_t *>(rt_->alloc_device(c, X.size() * 2));
-    auto *dT = static_cast<uint32_t *>(rt_->alloc_host(4));
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(c, W.size() * 2));
+    auto *dX = static_cast<uint16_t *>(rt.alloc_device(c, X.size() * 2));
+    auto *dT = static_cast<uint32_t *>(rt.alloc_host(4));
     const size_t n = (size_t)f.ntok * f.N, elem = f.yhalf ? 2 : 4, out_bytes = (size_t)f.mrows * f.N * elem;
-    auto *dRef = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
-    auto *dR2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
-    auto *dY = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
-    auto *dY2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
-    auto *dWp = static_cast<uint32_t *>(rt_->alloc_device(c, wg * ks * 64 * 4 + (64u << 10)));
-    auto *dXp = static_cast<uint32_t *>(rt_->alloc_device(c, xg * ks * 64 * 4 + (64u << 10)));
+    auto *dRef = static_cast<uint8_t *>(rt.alloc_device(c, out_bytes));
+    auto *dR2 = static_cast<uint16_t *>(rt.alloc_device(c, f.yhalf ? out_bytes : 4));
+    auto *dY = static_cast<uint8_t *>(rt.alloc_device(c, out_bytes));
+    auto *dY2 = static_cast<uint16_t *>(rt.alloc_device(c, f.yhalf ? out_bytes : 4));
+    auto *dWp = static_cast<uint32_t *>(rt.alloc_device(c, wg * ks * 64 * 4 + (64u << 10)));
+    auto *dXp = static_cast<uint32_t *>(rt.alloc_device(c, xg * ks * 64 * 4 + (64u << 10)));
     *dT = f.ntok;
     const uint32_t yh = f.yhalf ? 1u : 0u;
     uint16_t *r2 = f.yhalf ? dR2 : nullptr, *y2 = f.yhalf ? dY2 : nullptr;
     L.copy(dW, W.data(), W.size() * 2);
     L.copy(dX, X.data(), X.size() * 2);
-    L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
+    L.launch(lib.get(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
              {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, yh, zero, 1.0f, r2, zero}, (f.N + 127) / 128,
              (f.mrows + 63) / 64, 1, 64);
-    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, (ks + 7) / 8, nbw, 1, 64, 1, 1);
-    L.launch(kernel(c, "pack", "pack_a"), {dX, f.mrows, f.K, f.K, ks, dT, dXp}, (ks + 7) / 8, nbx, 1, 64, 1, 1);
-    L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
+    L.launch(lib.get(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, (ks + 7) / 8, nbw, 1, 64, 1, 1);
+    L.launch(lib.get(c, "pack", "pack_a"), {dX, f.mrows, f.K, f.K, ks, dT, dXp}, (ks + 7) / 8, nbx, 1, 64, 1, 1);
+    L.launch(lib.get(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
              {dWp, dXp, f.N, f.K, dT, (void *)dY, f.N, yh, zero, 1.0f, (f.N + 127) / 128, y2, f.mrows, f.band},
              ((f.N + 127) / 128) * ((f.mrows + 127) / 128), 1, 1, 32, 4, 1);
     L.synchronize();
-    auto *h0 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
-    auto *h1 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
-    auto *h3 = static_cast<uint16_t *>(rt_->alloc_host(f.yhalf ? n * 2 : 4));
+    auto *h0 = static_cast<uint8_t *>(rt.alloc_host(n * elem));
+    auto *h1 = static_cast<uint8_t *>(rt.alloc_host(n * elem));
+    auto *h3 = static_cast<uint16_t *>(rt.alloc_host(f.yhalf ? n * 2 : 4));
     L.copy(h0, dRef, n * elem);
     L.copy(h1, dY, n * elem);
     if (f.yhalf) L.copy(h3, dY2, n * 2);
@@ -1254,21 +1253,23 @@ bool Model::big_self_check(uint32_t c) {
       const auto *h1u = reinterpret_cast<const uint16_t *>(h1);
       for (size_t i = 0; i < n; i++) bad2 += h1u[i] != h3[i];
     }
-    if (bad || bad2)
+    if (bad || bad2) {
       std::fprintf(stderr, "engine: big tile self-check T %u/%u N %u K %u %s %s band %u: %zu B differ, %zu in Y2\n",
                    f.ntok, f.mrows, f.N, f.K, f.bf ? "bf16" : "f16", f.yhalf ? "f16" : "f32", f.band, bad, bad2);
-    rt_->free(h0);
-    rt_->free(h1);
-    rt_->free(h3);
-    rt_->free(dW);
-    rt_->free(dX);
-    rt_->free(dT);
-    rt_->free(dRef);
-    rt_->free(dR2);
-    rt_->free(dY);
-    rt_->free(dY2);
-    rt_->free(dWp);
-    rt_->free(dXp);
+      ok = false;
+    }
+    rt.free(h0);
+    rt.free(h1);
+    rt.free(h3);
+    rt.free(dW);
+    rt.free(dX);
+    rt.free(dT);
+    rt.free(dRef);
+    rt.free(dR2);
+    rt.free(dY);
+    rt.free(dY2);
+    rt.free(dWp);
+    rt.free(dXp);
   }
   return ok;
 }
