@@ -1,9 +1,10 @@
 // Level 2 and 3 (docs/TESTING.md): the XMX products of kernels/gemm.cl, fp16 and bf16, against the same 16-bit
 // inputs multiplied in double precision. This also checks the register layout of the DPAS builtins that
 // kernels/include/builtins.h states. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances"). The bf16
-// modules with other tiles (gemm_bf16_t4n<TN>) and the banded order must give the plain launch's bits, and the second
-// output Y2 of an fp16 product the first's. On Alchemist, kernels/pack.cl's pack_b and pack_a must fill every packed
-// group and no word past the buffer, and kernels/gemm_big.cl's gemm_big_p must give gemm_f16's bits.
+// modules with other tiles (gemm_bf16_t4n<TN>) and sub-group counts (gemm_bf16_t4n2s11), and the banded order must
+// give the plain launch's bits, and the second output Y2 of an fp16 product the first's. On Alchemist, kernels/pack.cl's
+// pack_b and pack_a must fill every packed group and no word past the buffer, and kernels/gemm_big.cl's gemm_big_p
+// must give gemm_f16's bits.
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -245,6 +246,69 @@ int main() {
                       static_cast<void *>(dY2a), static_cast<void *>(dYb), static_cast<void *>(dY2b),
                       static_cast<void *>(h1), static_cast<void *>(h2)})
         rt.free(p);
+    }
+  }
+  {
+    const ze::Card &cd = rt.cards()[card];
+    if (cd.is_hpg()) {
+      // The prompt path's hc_down: gemm_bf16_t4n2s11 at N=324, K=10240 against the same sum through pack_a +
+      // gemm_big_bf16 in the row bands the prompt path chooses from P.xcap. One chunk fills the bucket (4,352 = its
+      // n), the other is the benchmark's tail (a 4,096-row bucket holding 2,855 prompt rows).
+      struct HcCase {
+        uint32_t mrows, ntok;
+      };
+      for (HcCase s : {HcCase{4352, 4352}, HcCase{4096, 2855}}) {
+        const uint32_t N = 324, K = 10240, ks = K / 16, nblk = (N + 127) / 128;
+        // P.xcap is the largest packed activation among the chunk's dense products: the K = 6,144 ones.
+        const uint64_t xcap = (uint64_t)((s.mrows + 127) / 128 * 16) * 384 * 64;
+        const uint32_t band = (uint32_t)(xcap / ((uint64_t)ks * 64 * 16)) * 128;
+        const uint32_t n_act = s.ntok < s.mrows ? s.ntok : s.mrows;
+        std::vector<uint16_t> W((size_t)N * K), X((size_t)s.mrows * K);
+        for (size_t i = 0; i < W.size(); i++) W[i] = to_bf16(normal(rng) * 0.05f);
+        for (size_t i = 0; i < X.size(); i++) X[i] = to_bf16(normal(rng));
+        auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
+        auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, X.size() * 2));
+        auto *dWp = static_cast<uint32_t *>(rt.alloc_device(card, (uint64_t)((N + 127) / 128) * 16 * ks * 64 * 4 + 4096));
+        auto *dXp = static_cast<uint32_t *>(rt.alloc_device(card, (uint64_t)((s.mrows + 127) / 128) * 16 * ks * 64 * 4 + 4096));
+        auto *dT = static_cast<uint32_t *>(rt.alloc_host(4));
+        *dT = s.ntok;
+        auto *dY1 = static_cast<float *>(rt.alloc_device(card, (size_t)s.mrows * N * 4));
+        auto *dYb = static_cast<float *>(rt.alloc_device(card, (size_t)s.mrows * N * 4));
+        auto *h1 = static_cast<float *>(rt.alloc_host((size_t)n_act * N * 4));
+        auto *h2 = static_cast<float *>(rt.alloc_host((size_t)n_act * N * 4));
+        L.copy(dW, W.data(), W.size() * 2);
+        L.copy(dX, X.data(), X.size() * 2);
+        L.launch(lib.get(card, "gemm_bf16_t4n2s11", "gemm"),
+                 {dW, N, K, K, dX, K, dT, dY1, N, 0u, 0u, 1.0f, static_cast<float *>(nullptr), 0u},
+                 (N + 16 * 2 * 11 - 1) / (16 * 2 * 11), (s.mrows + 31) / 32, 1, 16 * 11);
+        L.launch(lib.get(card, "pack", "pack_b"), {dW, N, K, ks, dWp}, (ks + 7) / 8, (N + 7) / 8, 1, 64);
+        for (uint32_t off = 0; off < n_act; off += band) {
+          const uint32_t n = n_act - off < band ? n_act - off : band;
+          L.launch(lib.get(card, "pack", "pack_a"), {dX + (size_t)off * K, n, K, K, ks, dT, dXp}, (ks + 7) / 8,
+                   (n + 7) / 8, 1, 64);
+          L.launch(lib.get(card, "gemm_big_bf16", "gemm_big_p"),
+                   {dWp, dXp, N, K, dT, dYb + (size_t)off * N, N, 0u, 0u, 1.0f, nblk,
+                    static_cast<uint16_t *>(nullptr), n, 0u},
+                   nblk * ((n + 127) / 128), 1, 1, 32, 4, 1);
+        }
+        L.synchronize();
+        L.copy(h1, dY1, (size_t)n_act * N * 4);
+        L.copy(h2, dYb, (size_t)n_act * N * 4);
+        L.synchronize();
+        const bool same = std::memcmp(h1, h2, (size_t)n_act * N * 4) == 0;
+        failures += !same;
+        std::printf("gemm_big_p bf16 banded hc_down T %u/%u N %u K %u band %u: %s\n", s.ntok, s.mrows, N, K, band,
+                    same ? "same bits as gemm_bf16_t4n2s11" : "FAIL, not its bits");
+        rt.free(dW);
+        rt.free(dX);
+        rt.free(dWp);
+        rt.free(dXp);
+        rt.free(dT);
+        rt.free(dY1);
+        rt.free(dYb);
+        rt.free(h1);
+        rt.free(h2);
+      }
     }
   }
   EXPECT(failures == 0, "%d case(s) over tolerance", failures);

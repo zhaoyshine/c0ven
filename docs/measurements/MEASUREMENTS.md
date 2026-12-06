@@ -289,6 +289,7 @@ experts were not read.
 
 | Operation | Value | Measured |
 | --- | --- | --- |
+| Two B60s, 255,017 input tokens, `p_idx_cand` and `p_idx_merge` at SIMD16 → SIMD32 | First token 121.358 s (120.227–127.108) → 118.299 s (117.208–122.520), six servers per arm. Each read 82 chunks and two windows. The mean within-round saving was 3.370 s (95% interval 3.233–3.507). Both widths returned the same candidate scores, block IDs and selected cells as a CPU sort at four context lengths. | <a id="2026-12-03-xe2-prompt-indexer-width"></a>[2026-12-03](#2026-12-03-xe2-prompt-indexer-width) |
 | Chunk of 64-1,024 tokens | 650-765 ms, of which 166-484 ms is the cards waiting for the 14.45 GB of uncached experts each card stages at 19-22 GB/s | <a id="2026-10-17-prefill-timings"></a>[2026-10-17](#2026-10-17-prefill-timings) |
 | Chunk of 4,352 tokens | 1,645-1,680 ms (2,590-2,646 tokens/s) at position 0; 2,748 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
 | One attention layer in a 4,352-token chunk | 41 ms at position 0; 132 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
@@ -297,6 +298,7 @@ experts were not read.
 | Prompts of up to 64 tokens read as decode windows | first token: 1 token 465.9 → 19.7 ms; 16 tokens 466.4 → 77.8 ms; 64 tokens 483.5 → 330.5 ms; 65 tokens and more unchanged | <a id="2026-10-17-prompt-windows"></a>[2026-10-17](#2026-10-17-prompt-windows) |
 | One token after a checkpoint restore, as a decode window | 463.8-504.2 → 17.0-17.6 ms at 4K positions; 21.9-23.2 ms at 32K and 128K | [2026-10-17](#2026-10-17-prompt-windows) |
 | A prompt window's head on its last row only | windows of 2, 4, 8 and 16 rows 3.25%, 1.34%, 1.65% and 2.66% faster; the head's product 0.60-2.06 → 0.59 ms a window; same last-row candidates | <a id="2026-11-25-prompt-window-head"></a>[2026-11-25](#2026-11-25-prompt-window-head) |
+| Skip the final mixer and head before a prompt piece's last window; two cards, IQ3_S, DFlash, 376 experts cached per layer | First token over 16 pairs: 15-token prompt 73.35 → 71.36 ms; 21-token prompt 107.26 → 105.99 ms. Both used windows and returned the same token. In a 64-token piece replayed as eight windows, skipping seven heads saved 5.54 ± 1.39 ms (paired mean and standard error); final logits bit-identical across the vocabulary. | <a id="2026-11-27-prompt-prefix-head"></a>[2026-11-27](#2026-11-27-prompt-prefix-head) |
 | Each card staging only its half of every uncached down product | staged bytes 14.45 → 10.07 GB a chunk; copy list busy time 656 → 481 ms at 64 rows; first token 25-32% sooner for 64-1,024 tokens, 3-5% at 4,018-31,338, 0.7% (inside the spread) at 112,981 | [2026-10-17](#2026-10-17-staging-half-downs) |
 | Copy list recorded once, swaps copying into the outgoing expert's slot | s512 first token 815 → 488 ms; s4352 2,418 → 1,549 ms; long-4k 2,565 → 1,472 ms | [2026-10-17](#2026-10-17-swaps-keep-the-copies) |
 | Arena in anonymous memory with region copies (`copy_rows`), against the driver's arena | 64-token prompt 294.2 → 282.8 ms; 1,024 and 4,352 tokens, decode and load unchanged | [2026-10-17](#2026-10-17-anon-arena-default) |

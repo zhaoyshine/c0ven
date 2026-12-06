@@ -17,11 +17,13 @@ import protocol
 from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
-from frontend.openai_api import EFFORTS
+from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts
 
 type JSONObject = dict[str, Any]
+
+_OUTPUT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 _STOP_REASON = {
     Finish.STOP: "end_turn",
@@ -60,8 +62,103 @@ def _media(block: JSONObject, what: str, kind: str = "image") -> bytes:
         raise BadRequest(f"{what}: {exc}") from None
 
 
-def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
+def _tool_id(block: JSONObject, key: str, what: str) -> str:
+    value = block.get(key)
+    if not isinstance(value, str) or not value:
+        raise BadRequest(f"{what}.{key} must be a non-empty string")
+    return value
+
+
+def _ordered_user_blocks(blocks: list[JSONObject], calls: dict[str, JSONObject], what: str) -> list[JSONObject]:
+    results: dict[str, JSONObject] = {}
+    for i, block in enumerate(blocks):
+        if block.get("type") != "tool_result":
+            continue
+        if i != len(results):
+            raise BadRequest(f"{what}: tool_result blocks must come before other content")
+        call_id = _tool_id(block, "tool_use_id", f"{what}.tool_result")
+        if call_id not in calls:
+            raise BadRequest(f"{what}: no tool_use for tool_result {call_id!r}")
+        if call_id in results:
+            raise BadRequest(f"{what}: duplicate tool_result for {call_id!r}")
+        results[call_id] = block
+    for call_id in calls:
+        if call_id not in results:
+            raise BadRequest(f"{what}: missing tool_result for {call_id!r}")
+    # Some templates omit IDs from the prompt and pair results by position.
+    return [*(results[call_id] for call_id in calls), *blocks[len(results) :]]
+
+
+class _ClientTools:
+    """The prompt starts with the eager tools. A search result adds its tool's schema at the point of discovery."""
+
+    def __init__(self, raw: object) -> None:
+        self.eager: list[JSONObject] = []
+        self.schemas: dict[str, Any] = {}
+        self.definitions: dict[str, JSONObject] = {}
+        for entry in array(raw or [], "tools"):
+            tool = obj(entry, "tools[]")
+            kind = tool.get("type")
+            if isinstance(kind, str) and kind.startswith("tool_search_tool_"):
+                raise BadRequest("server-side tool search is not supported; use a client tool")
+            name = _tool_id(tool, "name", "tools[]")
+            deferred = tool.get("defer_loading", False)
+            if not isinstance(deferred, bool):
+                raise BadRequest("tools[].defer_loading must be a boolean")
+            if deferred and tool.get("cache_control") is not None:
+                raise BadRequest("a deferred tool cannot have cache_control")
+            schema = obj(tool.get("input_schema") or {}, "input_schema")
+            function = {"name": name, "description": tool.get("description", ""), "parameters": schema}
+            definition = {"type": "function", "function": function}
+            self.definitions[name] = definition
+            if not deferred:
+                self.eager.append(definition)
+                self.schemas[name] = schema
+        if self.definitions and not self.eager:
+            raise BadRequest("at least one tool must have defer_loading false or omitted")
+
+    def expand(self, content: object, what: str) -> object:
+        if not isinstance(content, list):
+            return content
+        parts: list[JSONObject] = []
+        for part in cast(list[Any], content):
+            block = obj(part, what)
+            if block.get("type") == "tool_reference":
+                name = _tool_id(block, "tool_name", f"{what}.tool_reference")
+                if name not in self.definitions:
+                    raise BadRequest(f"{what}: tool_reference names an unknown tool: {name!r}")
+                definition = self.definitions[name]
+                self.schemas[name] = definition["function"]["parameters"]
+                block = {"type": "text", "text": "\n" + json.dumps(definition, ensure_ascii=False) + "\n"}
+            parts.append(block)
+        return parts
+
+
+def _tool_result(block: JSONObject, what: str, images: list[bytes], tools: _ClientTools) -> str | list[JSONObject]:
+    content = tools.expand(block.get("content") or "", what)
+    prefix = "Error: " if block.get("is_error") else ""
+    if isinstance(content, str):
+        return prefix + content
+    items: list[JSONObject] = [{"type": "text", "text": prefix}] if prefix else []
+    has_image = False
+    for part in _blocks(content, what):
+        match part.get("type"):
+            case "text":
+                items.append({"type": "text", "text": str(part.get("text", ""))})
+            case "image":
+                images.append(_media(part, what))
+                items.append({"type": "image"})
+                has_image = True
+            case kind:
+                raise BadRequest(f"{what}: unsupported tool result block {kind!r}")
+    return items if has_image else "".join(item["text"] for item in items)
+
+
+def _messages(
+    system: object, raw: list[Any], images: list[bytes], videos: list[bytes], tools: _ClientTools
+) -> list[JSONObject]:
     out: list[JSONObject] = []
+    pending: dict[str, JSONObject] = {}
     if system:
         out.append({"role": "system", "content": _block_text(system, "system")})
     for i, m in enumerate(raw):
@@ -72,7 +169,7 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
         if role == "user":
             text: list[str] = []
             items: list[JSONObject] = []
-            for b in blocks:
+            for b in _ordered_user_blocks(blocks, pending, what):
                 match b.get("type"):
                     case "text":
                         text.append(str(b.get("text", "")))
@@ -84,20 +181,19 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                         videos.append(_media(b, what, "video"))
                         items.append({"type": "video"})
                     case "tool_result":
-                        result = b.get("content", "")
-                        body = _block_text(result, f"{what}.tool_result") if result else ""
-                        if b.get("is_error"):
-                            body = f"Error: {body}"
-                        out.append({"role": "tool", "content": body})
+                        body = _tool_result(b, f"{what}.tool_result", images, tools)
+                        out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
+            pending.clear()
             if len(items) > len(text):
                 out.append({"role": "user", "content": items})
             elif text:
                 out.append({"role": "user", "content": "".join(text)})
         elif role == "assistant":
+            if pending:
+                raise BadRequest(f"{what}: expected a user message with tool results")
             msg: JSONObject = {"role": "assistant", "content": ""}
-            calls: list[JSONObject] = []
             for b in blocks:
                 match b.get("type"):
                     case "text":
@@ -107,16 +203,23 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                     case "redacted_thinking":
                         pass
                     case "tool_use":
-                        calls.append(
-                            {"function": {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}}
-                        )
+                        call_id = _tool_id(b, "id", f"{what}.tool_use")
+                        if call_id in pending:
+                            raise BadRequest(f"{what}: duplicate tool_use id {call_id!r}")
+                        function = {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}
+                        pending[call_id] = {"id": call_id, "function": function}
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
-            if calls:
-                msg["tool_calls"] = calls
+            if pending:
+                msg["tool_calls"] = list(pending.values())
             out.append(msg)
+        elif role == "system":
+            # Claude Code matches this error to retry with the reminder in user content.
+            raise BadRequest(f"messages.{i}.role: Input should be 'user' or 'assistant'")
         else:
             raise BadRequest(f"{what}: unknown role {role!r}")
+    if pending:
+        raise BadRequest("expected a user message with tool results after the last tool_use")
     return out
 
 
@@ -137,26 +240,17 @@ def conversation(
 ) -> tuple[Conversation, dict[str, Any] | None]:
     """The conversation and the tools' schemas; the images' bytes go to `images`, the videos' to `videos`. `efforts`:
     the reasoning efforts the model's template accepts."""
+    catalog = _ClientTools(body.get("tools"))
     messages = _messages(
         body.get("system"),
         array(body.get("messages"), "messages"),
         [] if images is None else images,
         [] if videos is None else videos,
+        catalog,
     )
     if not messages:
         raise BadRequest("messages is empty")
-    tools: list[JSONObject] = []
-    schemas: dict[str, Any] = {}
-    for t in array(body.get("tools") or [], "tools"):
-        t = obj(t, "tools[]")
-        schema = obj(t.get("input_schema") or {}, "input_schema")
-        tools.append(
-            {
-                "type": "function",
-                "function": {"name": t.get("name"), "description": t.get("description", ""), "parameters": schema},
-            }
-        )
-        schemas[str(t.get("name"))] = schema
+    tools, schemas = catalog.eager, catalog.schemas
     choice = body.get("tool_choice")
     if isinstance(choice, dict) and cast(JSONObject, choice).get("type") == "none":
         tools, schemas = [], {}
@@ -166,8 +260,13 @@ def conversation(
         kind = cast(JSONObject, thinking).get("type")
         enable = False if kind == "disabled" else True if kind in ("enabled", "adaptive") else None
     effort = body.get("reasoning_effort")
-    if effort is not None and str(effort) not in EFFORTS:
-        raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(EFFORTS)}")
+    if effort is not None and str(effort) not in OPENAI_EFFORTS:
+        raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(OPENAI_EFFORTS)}")
+    output_effort = obj(body.get("output_config", {}), "output_config").get("effort")
+    if output_effort is not None:
+        if output_effort not in _OUTPUT_EFFORTS:
+            raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
+        effort = output_effort
     if enable is None and effort == "none":
         enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")

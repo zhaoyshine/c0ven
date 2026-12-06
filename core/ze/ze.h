@@ -61,6 +61,10 @@ struct Card {
   bool copy_2d_arena = true;       // copy_rows supports host arena strides above 256 KiB
 };
 
+// Whether Runtime::peer_access may run the live probe: never when either card is Alchemist, and not when
+// ENGINE_NO_P2P holds a value other than "0".
+bool peer_probe_allowed(const Card &a, const Card &b);
+
 // Flushes CPU cache lines covering [p, p + bytes) and orders them before later stores or PCIe readbacks.
 void flush_cpu_writes(const void *p, size_t bytes);
 // Issues a memory fence (flushing the line first when writeback is true) and reads one mapped byte over PCIe.
@@ -102,7 +106,8 @@ class Runtime {
   uint64_t host_bytes() const { return host_bytes_; }
   // Whether cards a and b transfer device memory directly both ways: checks zeDeviceCanAccessPeer and
   // zeDeviceGetP2PProperties, verifies a kernel's 64-byte stores into the other card's memory each way before a
-  // small copy each way on a regular list (constructing a local Library when lib is null). Sets *why on false.
+  // small copy each way on a regular list (constructing a local Library when lib is null). Returns false without a
+  // Level Zero call when peer_probe_allowed is false. Sets *why on false.
   bool peer_access(uint32_t a, uint32_t b, Library *lib = nullptr, std::string *why = nullptr);
 
   // Virtual memory (docs/measurements/LEVEL_ZERO.md, row 32): a reserved range of addresses whose blocks are mapped to device

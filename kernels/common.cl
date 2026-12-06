@@ -1,6 +1,7 @@
 // Small kernels every model uses.
 #include "a8.h"
 #include "builtins.h"
+#include "math.h"
 #include "step.h"
 #include "swiglu.h"
 #include "xmx.h"
@@ -28,9 +29,6 @@ REQD_SG __kernel void quantize_a8_last(__global const float *x, uint K, uint x_s
 }
 
 #include "topk.h"
-
-static inline float silu(float x) { return x / (1.0f + exp(-x)); }
-static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // y[t * y_stride + r] = post(scale * W[r] . x_t) for a BF16 matrix of rows x K (K a multiple of 8 lpr) and f32
 // activations, t < ntok <= BF_MAXT. post is the identity (mode 0), SiLU (1) or the sigmoid (2). lpr lanes share a row

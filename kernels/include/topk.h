@@ -8,11 +8,13 @@
 
 #define TOPK_WG 1024
 
-// Float bits as an unsigned key with the same order.
+// Float bits as an unsigned key with the same order, and its inverse.
 static inline uint topk_key(float x) {
   uint u = as_uint(x);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+
+static inline float topk_value(uint key) { return as_float(key & 0x80000000u ? key & 0x7fffffffu : ~key); }
 
 // topk_select's local memory: hist, two histograms of TOPK_BINS; scan, 2 + 2 words per sub-group.
 #define TOPK_BINS 2048

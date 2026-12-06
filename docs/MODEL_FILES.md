@@ -62,6 +62,9 @@ A missing drafter or encoder is not an error: the engine runs without it. The co
 holds `dflash-manifest.json` without them (so does the server's choice of `dflash/` beside the model, which does not fall back to `mtp/`), the older layout of DFlash 2 split into one file a tensor
 ([ADR-0067](adr/0067-dflash-2-loads-from-its-published-files.md)).
 
+Use drafter weights trained for the target and its token IDs. The loaders check the tensor layout and card split;
+they do not identify the target checkpoint or compare tokenizers.
+
 At each load the engine quantises the draft layer's experts from BF16, which takes tens of seconds. Set
 `ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache is keyed by the bytes of
 `mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
@@ -196,6 +199,12 @@ fetch only those 5.2 GB:
    The engine needs the file to find the directory, and keys its quantised cache by the file's bytes. The memory
    plan sizes the draft layer from its shapes; [model/mtp-manifest.json](model/mtp-manifest.json) is a copy, which only
    the mock and the reference read.
+
+The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
+If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert
+rows independently of the target's router. The head borrows the target's residual streams, embedding, output head and
+decode scratch. Its attention dimensions, hyper-connection rank and expert width must fit that layout. Each card
+takes equal shares of the attention heads and expert width, with a multiple of 64 expert values per card.
 
 ### The DFlash 2 drafter
 

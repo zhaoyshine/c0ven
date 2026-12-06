@@ -6,38 +6,18 @@
 // and attention (prompt_attn.cl) are modules of their own.
 #include "builtins.h"
 #include "layout.h"
+#include "math.h"
+#include "moe_prompt.h"
 #include "moe_tile.h"
+#include "plan.h"
+#include "ring_commit.h"
 #include "step.h"
 #include "topk.h"
 
+#define RT_EXPERTS Q_EXPERTS
+#define RT_USED Q_USED
 #define RT_SG 32
 #include "route.h"
-
-static inline float silu(float x) { return x / (1.0f + exp(-x)); }
-static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
-
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
-
-static inline float wg_max(float v, __local float *red) {
-  v = sg_max(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = -INFINITY;
-  for (uint i = 0; i < nsg; i++) t = fmax(t, red[i]);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
 
 static inline float rope(__local const float *x, uint d, uint pos, float fs, uint yl, uint yh) {
   if (d >= Q_ROT) return x[d];
@@ -92,21 +72,6 @@ static inline float q8_0_load(__global const uchar *row, uint d) {
 
 #define ROW_OR_RETURN(t) \
   if ((t) >= pp->n) return;
-
-// The kernels that follow a sequence run once for all the chunk's runs (runs: PROMPT_MAX_RUNS plans in host memory,
-// the unused ones empty). RUN_OF_ROW: t, a row of the chunk, becomes a row of the run that holds it, pp that run's
-// plan and ri its index; a row past the last run returns. The runs fill the rows in order, so the search stops at the
-// first run that ends after t: a chunk of one run reads one plan. RUN_OF_GROUP: the run is group z.
-#define RUN_OF_ROW(t)                                                 \
-  uint ri = 0;                                                        \
-  while (ri + 1 < PROMPT_MAX_RUNS && (t) >= runs[ri].row0 + runs[ri].n) \
-    ri++;                                                             \
-  __global const PromptPlan *pp = runs + ri;                          \
-  if ((t) < pp->row0 || (t) - pp->row0 >= pp->n) return;             \
-  (t) -= pp->row0;
-#define RUN_OF_GROUP()                     \
-  const uint ri = get_group_id(2);         \
-  __global const PromptPlan *pp = runs + ri;
 
 // The hyper-connection kernels take rows r0 .. r1 - 1 of the chunk (all of them, or this card's own when the cards
 // split the rows, prompt.cpp): group y is row r0 + y.
@@ -281,11 +246,7 @@ __kernel void p_gdn_conv_save(__global const float *m, __global float *state, ul
   RUN_OF_GROUP()
   uint ch = get_global_id(0);
   if (ch >= nch) return;
-  uint n = pp->n;
-  __global float *st = state + pp->slot * slot_stride;
-  m += (ulong)pp->row0 * nch;
-  for (uint t = n > Q_GDN_HIST ? n - Q_GDN_HIST : 0; t < n; t++)
-    st[((pp->pos0 + t) % Q_GDN_HIST) * nch + ch] = m[(ulong)t * nch + ch];
+  ring_save_prompt_channel(m, nch, state, slot_stride, nch, 0u, ch, Q_GDN_HIST, pp);
 }
 
 // L2 norm of the q and k heads of each row, in place. Groups (2 nkh, T), 128.
@@ -493,9 +454,15 @@ __kernel void p_idx_qsplit(__global const float *iq, __global half *qh, __global
 // Row t's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks in block order as (block, score) pairs, after their
 // count; rows IDX_CAND words apart. Groups (T), TOPK_WG.
 #define IDX_CAND (2 * (Q_IDX_BLOCKS + 1) + 2)
-REQD_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __global const PromptPlan *runs,
-                                 __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all, uint c,
-                                 uint C) {
+// Xe-HPG needs a fixed width for these 1,024-item groups. On Xe2 the histogram uses the native subgroup width.
+#ifdef ENGINE_HPG
+#define IDX_SG REQD_SG
+#else
+#define IDX_SG
+#endif
+IDX_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __global const PromptPlan *runs,
+                                __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all, uint c,
+                                uint C) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
   uint t = get_group_id(0), lid = get_local_id(0);
@@ -523,9 +490,9 @@ REQD_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __gl
 // layer.cl's idx_merge does, into cells[t] (Q_IDX_CELLS apart) and ncells[t]. The whole blocks come first, in block
 // order, each at a multiple of 4 (p_attn_xmx reads them as runs of 4); then the partial block's cells, then the tail.
 // merged, blocks and bscores are per-row scratch. Groups (T), TOPK_WG.
-REQD_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c1, __global const PromptPlan *runs,
-                                  __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
-                                  __global uint *cells_all, __global uint *ncells) {
+IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c1, __global const PromptPlan *runs,
+                                 __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
+                                 __global uint *cells_all, __global uint *ncells) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
   __local uint mb[2 * (Q_IDX_BLOCKS + 1)];
@@ -680,77 +647,31 @@ __kernel void p_router(__global const float *rl, __global const PromptPlan *pp, 
 // Counts each expert's assignments. cnt (Q_EXPERTS) is zeroed by p_moe_scan of the chunk before, and at load.
 // Groups ceil(T * Q_USED / 64), 64.
 __kernel void p_moe_count(__global const int *ids, __global const PromptPlan *pp, __global uint *cnt) {
-  uint a = get_global_id(0);
-  if (a >= pp->n * Q_USED) return;
-  atomic_inc(&cnt[ids[a]]);
+  moe_prompt_count(ids, pp->n * Q_USED, cnt);
 }
 
-// One work-group of Q_EXPERTS: each expert's first row (base, an exclusive scan of the counts in expert order),
-// and its tiles of MOE_TILE rows, into the list of cached experts (slot_map[e] >= 0, the cache slot) or of staged
-// experts (stage_map[e] >= 0, the staging slot). Resets the counts and sets the fill cursors.
-// With prof (the routing profile being gathered), adds the counts to it. An uncached expert of cpu_rows rows or fewer
-// gets no tiles: the CPU computes it and writes its rows of yg.
+// One work-group of Q_EXPERTS: scans counts into expert bases and cached/staged tiles (kernels/shared/moe_prompt.h).
 __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                          __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
                          __global uint *prof, uint cpu_rows) {
   __local uint sc[Q_EXPERTS], tc[Q_EXPERTS], ts[Q_EXPERTS];
-  uint e = get_local_id(0);
-  uint n = cnt[e];
-  bool cached = slot_map[e] >= 0;
-  uint nt = !cached && n <= cpu_rows ? 0 : (n + MOE_TILE - 1) / MOE_TILE;
-  sc[e] = n;
-  tc[e] = cached ? nt : 0;
-  ts[e] = cached ? 0 : nt;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1; off < Q_EXPERTS; off <<= 1) {
-    uint a = e >= off ? sc[e - off] : 0, b = e >= off ? tc[e - off] : 0, c = e >= off ? ts[e - off] : 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    sc[e] += a;
-    tc[e] += b;
-    ts[e] += c;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  uint first = sc[e] - n;
-  if (prof) prof[e] += n;
-  base[e] = first;
-  cursor[e] = 0;
-  cnt[e] = 0;
-  uint tile0 = cached ? tc[e] - nt : ts[e] - nt;
-  __global MoeTile *list = cached ? tiles_c : tiles_s;
-  uint slot = (uint)(cached ? slot_map[e] : stage_map[e]);
-  for (uint i = 0; i < nt; i++)
-    list[tile0 + i] = (MoeTile){(uint)e, slot, first + i * MOE_TILE, min((uint)MOE_TILE, n - i * MOE_TILE)};
-  if (e == Q_EXPERTS - 1) {
-    *ntiles_c = tc[e];
-    *ntiles_s = ts[e];
-  }
+  moe_prompt_scan(cnt, slot_map, stage_map, base, cursor, tiles_c, ntiles_c, tiles_s, ntiles_s, prof, cpu_rows,
+                  Q_EXPERTS, sc, tc, ts);
 }
 
-// Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. The order within an expert's run
-// depends on scheduling, which changes no result: every row is computed alone. Groups ceil(T * Q_USED / 64), 64.
+// Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. Groups ceil(T * Q_USED / 64), 64.
 __kernel void p_moe_fill(__global const int *ids, __global const PromptPlan *pp, __global const uint *base,
                          __global uint *cursor, __global uint *inv) {
-  uint a = get_global_id(0);
-  if (a >= pp->n * Q_USED) return;
-  uint e = (uint)ids[a];
-  inv[a] = base[e] + atomic_inc(&cursor[e]);
+  moe_prompt_fill(ids, pp->n * Q_USED, base, cursor, inv);
 }
 
-// xg[inv[t * Q_USED + k]] = x16[t]: the activations in expert order; with sigma, each 4 values permuted as the expert
-// kernels' weight pairs are (shared/quant.h, quant_pairs_sigma). Scattering a token's row beats gathering rows of xg
-// (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-moe-scatter), and 256-byte block moves beat 16 bytes a work-item
-// (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-moe-scatter-blocks). Groups (1, T), Q_EMBD / 8: 128 values a sub-group.
+// xg[inv[t * Q_USED + k]] = x16[t]: activations in expert order (kernels/shared/moe_prompt.h). Groups (1, T), Q_EMBD / 8.
 REQD_SG __kernel void p_moe_scatter(__global const half *x16, __global const uint *inv, __global const PromptPlan *pp,
                                     uint sigma, __global half *xg) {
-  uint t = get_group_id(1), lane = sg_lane(), at = 128 * sg_id();
+  uint t = get_group_id(1);
   ROW_OR_RETURN(t)
-  ushort8 v = sg_read_us8((__global const ushort *)(x16 + (ulong)t * Q_EMBD) + at);
-  // Lane i holds values 16 j + i: sigma swaps the middle two of every 4 lanes.
-  if (sigma) v = sg_shuffle_us8(v, (lane & ~3u) | ((lane & 1u) << 1) | ((lane >> 1) & 1u));
-  uint rows[Q_USED];
-  for (uint k = 0; k < Q_USED; k++) rows[k] = inv[t * Q_USED + k];
-  for (uint k = 0; k < Q_USED; k++) sg_write_us8((__global ushort *)(xg + (ulong)rows[k] * Q_EMBD) + at, v);
+  moe_prompt_scatter_row(x16, inv, t, Q_EMBD, Q_USED, sigma, xg);
 }
 
 // h16[t] = silu(g[t]) * u[t] for the shared expert, ff values per row. Groups (ceil(ff / 64), T), 64.
@@ -762,27 +683,19 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
   h16[(ulong)t * ff + i] = convert_half(silu(g[(ulong)t * ff + i]) * u[(ulong)t * ff + i]);
 }
 
-// This card's partial sum of the block for row t: the routed experts' outputs y (fp16, in expert order, found through
-// inv) weighted in rank order, then the shared expert's s gated by sigma(rl[t][Q_EXPERTS]); as fp16 into out, and into out2
-// when set (the other card's buffer). Two values a work-item, so that a sub-group's store is 64 bytes, which the other
-// card takes at full rate (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores). Groups (Q_EMBD / 128, T), 64.
+// This card's partial sum of the block for row t: routed experts (kernels/shared/moe_prompt.h) plus the gated shared
+// expert, as fp16 into out and, when set, out2. Groups (Q_EMBD / 128, T), 64.
 __kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
                             __global const float *s, __global const float *rl, __global const PromptPlan *pp,
                             __global half *out, __global half *out2) {
   uint i = 2 * get_global_id(0), t = get_group_id(1);
   ROW_OR_RETURN(t)
-  float a0 = 0.0f, a1 = 0.0f;
-  for (uint k = 0; k < Q_USED; k++) {
-    const float wk = w[t * Q_USED + k];
-    const ulong at = (ulong)inv[t * Q_USED + k] * Q_EMBD + i;
-    a0 += wk * vload_half(at, y);
-    a1 += wk * vload_half(at + 1, y);
-  }
+  float2 a = moe_prompt_combine_pair(y, inv, w, t, i, Q_EMBD, Q_USED);
   const float g = sigmoid(rl[(ulong)t * (Q_EXPERTS + 1) + Q_EXPERTS]);
-  a0 += g * s[(ulong)t * Q_EMBD + i];
-  a1 += g * s[(ulong)t * Q_EMBD + i + 1];
-  vstore_half2((float2)(a0, a1), 0, out + (ulong)t * Q_EMBD + i);
-  if (out2) vstore_half2((float2)(a0, a1), 0, out2 + (ulong)t * Q_EMBD + i);
+  a.x += g * s[(ulong)t * Q_EMBD + i];
+  a.y += g * s[(ulong)t * Q_EMBD + i + 1];
+  vstore_half2(a, 0, out + (ulong)t * Q_EMBD + i);
+  if (out2) vstore_half2(a, 0, out2 + (ulong)t * Q_EMBD + i);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -51,7 +51,7 @@ typedef struct {
 // each the rows row0 .. row0 + n - 1 at positions pos0 .. pos0 + n - 1; a row attends to its slot's ring from
 // position lo through its block's last.
 typedef struct {
-  u32 slot;
+  u32 slot;  // DRAFT_NO_SLOT for an unconfirmed context row
   u32 pos;
   u32 row0;  // the block's first row in the pass (a block pass)
   u32 n;     // the block's rows (a block pass)
@@ -67,6 +67,7 @@ typedef struct {
   DraftRow rows[STEP_MAX_ROWS];
 } DraftPlan;
 
+#define DRAFT_NO_SLOT 0xffffffffu
 #define DRAFT_NO_HEAD 0xffffffffu
 
 SHARED_ASSERT(sizeof(DraftRow) == 32, "DraftRow layout");
@@ -117,5 +118,12 @@ SHARED_ASSERT(sizeof(StepPlan) == 32 + 16 * STEP_MAX_ROWS, "StepPlan layout");
 // The KV cache's page, for every model: a row of the page table maps a sequence's cells this many at a time
 // (include/engine_api.h, docs/DESIGN.md section 4).
 #define KV_PAGE_CELLS 4
+#define KV_NO_PAGE 0xffffffffu
+
+// A cell's index in a paged pool, from the page holding it and its position in the sequence.
+SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
+
+// A cell's index in a per-slot ring of capacity cap (sliding-window or drafter KV).
+SHARED_FN u64 kv_ring_cell(u32 slot, u32 cap, u32 pos) { return (u64)(slot * cap + pos % cap); }
 
 #endif

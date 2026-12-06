@@ -69,6 +69,30 @@ int main() {
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
 
+  // Every hidden row has one nonzero coordinate at its own index. The source map reverses all 16.
+  {
+    constexpr uint32_t H = Q_HC_DIM, W = STEP_MAX_ROWS;
+    auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+    auto *hidden = static_cast<float *>(rt.alloc_host((size_t)W * H * sizeof(float)));
+    auto *scale = static_cast<float *>(rt.alloc_host(H * sizeof(float)));
+    auto *out = static_cast<float *>(rt.alloc_host((size_t)W * H * sizeof(float)));
+    std::fill_n(hidden, (size_t)W * H, 0.0f);
+    std::fill_n(scale, H, 1.0f);
+    uint64_t map = 0;
+    for (uint32_t r = 0; r < W; r++) {
+      hidden[(size_t)r * H + r] = 1;
+      map |= q_mtp_pack_row(r, W - 1 - r);
+    }
+    *plan = {};
+    plan->nrows = W;
+    plan->pad = (uint32_t)map;
+    plan->pad2[0] = (uint32_t)(map >> 32);
+    L.launch(lib.get(card, "qwen4exp", "mtp_norm_h"), {hidden, scale, 1u, plan, out}, W, 1, 1, 256);
+    L.synchronize();
+    for (uint32_t r = 0; r < W; r++)
+      EXPECT(out[(size_t)r * H + W - 1 - r] > 0, "wrong hidden input for MTP row %u", r);
+  }
+
   // moe_group: expert slot 5 in every row, slot 7 in the first 12 rows, the rest distinct, every other row's last a
   // miss.
   {

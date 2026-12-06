@@ -23,7 +23,8 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 23
+#define ENGINE_API_VERSION 26
+#define ENGINE_MAX_CARDS 8
 
 typedef enum {
   ENGINE_OK = 0,
@@ -40,7 +41,7 @@ typedef struct {
   const char *model_path;      /* the first shard of the GGUF */
   uint32_t slots;              /* sequences resident at once; default 1, at most 8 decode together */
   uint32_t max_ctx;            /* positions per sequence, a multiple of 4; default 32768 */
-  uint32_t max_cards;          /* 1 or 2; default 2 */
+  uint32_t max_cards;          /* 1 to ENGINE_MAX_CARDS; 0: up to ENGINE_MAX_CARDS */
   int32_t experts_per_layer;   /* experts cached on the cards per layer; negative or 0 with the flag: as many as fit */
   uint32_t cpu_threads;        /* the CPU's expert workers, the engine thread among them; default 16 */
   uint32_t flags;              /* ENGINE_CONFIG_* */
@@ -49,12 +50,12 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* the draft (MTP) layer's tensors; null: no drafting */
-  uint32_t draft_max;          /* drafts per round at most, 1-7; default 3 */
-  float draft_min_p;           /* a draft is the request's sampler's pick from the draft layer's candidates; drafting
+  const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
+  uint32_t draft_max;          /* drafts per round at most, 1-7; default: 3 for MTP, 7 for DFlash 2 */
+  float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
-  uint32_t kv_pages;           /* the KV cache's pages of 4 cells, on each card, rounded up to a multiple of the cards;
+  uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
   uint32_t kv_resident_cells;  /* K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008 item 3);
                                   0: every cell */
@@ -86,7 +87,7 @@ typedef struct {
   uint32_t max_ctx;
   uint32_t experts_per_layer;
   uint32_t vocab;
-  uint64_t device_bytes[2];
+  uint64_t device_bytes[ENGINE_MAX_CARDS];
   uint64_t arena_bytes;        /* host memory holding the experts the cards do not cache */
   double load_seconds;
   uint32_t prompt_chunk;       /* 0: prompts go one token per step */
@@ -96,7 +97,7 @@ typedef struct {
   uint32_t drafting;           /* 1: a plan whose decode slots all write runs a round of drafts verified in a window */
   uint32_t image_tokens_max;   /* the most tokens an image may have; 0: no images */
   uint32_t kv_pages;           /* the KV cache's pages */
-  uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of the cards */
+  uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of page_classes */
   double host_read_bytes_per_s; /* the CPU workers' read of the arena at open, bytes a second; 0: not measured */
   uint32_t loader_threads;     /* threads reading the model file, the fastest of 4, 8 and 16 on its largest shard,
                                   or 8 when that shard is under 1 GiB (ENGINE_LOADER_THREADS sets it; a probed choice
@@ -105,9 +106,10 @@ typedef struct {
   double loader_bytes_per_s;   /* their read rate in the probe; 0: not measured (ENGINE_LOADER_THREADS is set, or
                                   the largest shard is too short to probe) */
   double ngram_read_us;        /* one 4 KiB row read from the file at open, microseconds; 0 with the table in RAM */
-  double copy_bytes_per_s[2];  /* each card's copy engine reading pinned host memory at open, bytes a second */
-  uint64_t expert_budget[2];   /* per card: the device memory left for the expert cache at load, once everything else
-                                  is allocated, the whole KV pool backed and reserve_bytes kept free */
+  double copy_bytes_per_s[ENGINE_MAX_CARDS];  /* each card's copy engine reading pinned host memory, bytes a second */
+  uint64_t expert_budget[ENGINE_MAX_CARDS];   /* per card: the device memory left for the expert cache at load, once
+                                                 everything else is allocated, the whole KV pool backed and
+                                                 reserve_bytes kept free */
   uint32_t fetch_rows;         /* the most rows a prompt chunk may have and still fetch only the uncached experts its
                                   router picks; a longer one copies every uncached expert; 0: every chunk is staged
                                   one way (all experts cached, or a model with one path) */
@@ -115,6 +117,8 @@ typedef struct {
                                   beside writers; 0: decode does not count */
   uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
+  uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
+  uint64_t checkpoint_layout;  /* opaque identifier of the card layout of saved KV pages and checkpoint state */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -139,10 +143,10 @@ typedef struct {
 
 /* The KV cache is paged, and the caller keeps the page table (docs/DESIGN.md, section 4). A page is 4 cells: logical
  * page i of a slot holds its positions 4i .. 4i + 3. Each card has kv_pages pages; a page id names the same page on
- * both cards. On two cards logical page i maps only to a page p with p % 2 == i % 2 (the indexer's keys are split
- * by position). A slot's pages are mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads
- * and writes only through its mapped pages: one that reaches a position past them waits (ENGINE_EVENT_STALLED) until
- * a plan maps more, and drafts stop short of them. A page may be mapped in several slots, for a shared prefix: a slot
+ * every card. Logical page i maps only to a page p with p % page_classes == i % page_classes. A slot's pages are
+ * mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads and writes only through its
+ * mapped pages: reaching a position past them stalls (ENGINE_EVENT_STALLED) until a plan maps more. Drafts stop
+ * short of them. A page may be mapped in several slots, for a shared prefix: a slot
  * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed. */
 #define ENGINE_NO_PAGE 0xffffffffu
 typedef struct {
@@ -151,7 +155,7 @@ typedef struct {
   uint32_t page;               /* the page it maps to; ENGINE_NO_PAGE: unmap logical and every page after it */
   uint32_t source;             /* with cells: the page to copy from first */
   uint32_t cells;              /* 0-3: copy the first cells cells of source into page, then map it (the partial last
-                                  page of a shared prefix); source and page alike modulo the cards */
+                                  page of a shared prefix); source and page alike modulo page_classes */
 } engine_page_change;
 
 /* One plan: page changes, applied in order before anything else; some slots' prompt pieces, each of up to window_rows
@@ -358,6 +362,30 @@ ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t i
 
 /* Empties checkpoint id. */
 ENGINE_API engine_status engine_drop(engine_ctx *e, uint32_t id);
+
+/* The disk tier (docs/CACHING.md): files of KV pages and of checkpoints, which the caller names, keeps and removes. A
+ * file records the ABI, cards, checkpoint_layout, max_ctx and the bytes a page or a checkpoint holds. Loading a file
+ * of another layout fails with ENGINE_BAD_ARGUMENT. Page calls wait for queued plans.
+ * Save and load checkpoint calls run without blocking queued plans and return ENGINE_BUSY if another call is already
+ * reading or writing that checkpoint. Calls fail with ENGINE_ERROR when a file cannot be written or read; a file a save
+ * could not finish is removed. */
+
+/* Writes the KV of pages[0..n) to the file at path, replacing it: every cell of each page, as the plans queued before
+ * it left them. */
+ENGINE_API engine_status engine_save_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
+
+/* Reads a file engine_save_pages wrote into pages[0..n), n the file's count: the file's i-th page into pages[i],
+ * which must be of the class of the page it was saved from (p % page_classes). The caller holds the pages, and no queued
+ * plan writes them. */
+ENGINE_API engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
+
+/* Writes checkpoint id, which must hold a state and no image, to the file at path: its fixed state and its tokens. */
+ENGINE_API engine_status engine_save_checkpoint(engine_ctx *e, uint32_t id, const char *path);
+
+/* Reads a file engine_save_checkpoint wrote, of ntokens tokens, into checkpoint id. It then holds that state and those
+ * tokens, as if engine_checkpoint had taken it; the caller keeps the KV pages of its positions (engine_load_pages). A
+ * file of another count fails as one of another layout. */
+ENGINE_API engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path, uint32_t ntokens);
 
 /* Moves up to cap timing records into buf, oldest first; *n receives how many. A full ring drops the oldest. */
 ENGINE_API engine_status engine_read_timing(engine_ctx *e, engine_timing *buf, uint32_t cap, uint32_t *n);
