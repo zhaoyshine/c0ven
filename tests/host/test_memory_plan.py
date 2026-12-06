@@ -119,6 +119,30 @@ def test_the_draft_layer_as_the_core_stores_it():
     assert MODEL.draft_per_card == 831_015_936
 
 
+@pytest.mark.parametrize("cards", [1, 2])
+def test_mtp_slots_follow_the_head_router(cards: int):
+    shapes = read_shapes(COMMITTED)
+    mlp = "mtp.layers.0.mlp."
+    full = draft_per_card(shapes, cards)
+    for name in ("gate.weight", "experts.gate_up_proj", "experts.down_proj"):
+        shapes[mlp + name] = (256, *shapes[mlp + name][1:])
+    # Each removed expert has one BF16 router row, three packed IQ4_NL matrices and an i32 slot.
+    assert full - draft_per_card(shapes, cards) == 256 * (5120 + 2_764_800 // cards + 4)
+    shapes[mlp + "experts.down_proj"] = (512, 2560, 640)
+    with pytest.raises(ValueError, match="disagree"):
+        draft_per_card(shapes, cards)
+
+
+def test_mtp_expert_split_needs_whole_bf16_groups():
+    shapes = read_shapes(COMMITTED)
+    mlp = "mtp.layers.0.mlp."
+    shapes[mlp + "shared_expert.gate_proj.weight"] = (704, 2560)
+    shapes[mlp + "experts.gate_up_proj"] = (512, 1408, 2560)
+    shapes[mlp + "experts.down_proj"] = (512, 2560, 704)
+    with pytest.raises(ValueError, match="do not split"):
+        draft_per_card(shapes, 2)
+
+
 def safetensors(path: Path, shapes: dict[str, list[int]]) -> None:
     """A BF16 safetensors file of zeros with these tensors."""
     header: dict[str, object] = {"__metadata__": {"format": "pt"}}

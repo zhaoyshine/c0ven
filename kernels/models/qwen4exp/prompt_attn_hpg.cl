@@ -81,11 +81,13 @@ REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const flo
       const ushort8 p0 = lane < 4 ? a0 : b0, p1 = lane < 4 ? a1 : b1;
       const int8 P = as_int8(convert_uint8(p0) | (convert_uint8(p1) << 16));
 
+      uint ck[16];
+      for (uint k = 0; k < 16; k++) ck[k] = i0 + k < n ? cells[i0 + k] : cells[i0];
+
       __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
         ushort r[16][8];
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) {
-          const uint ck = i0 + k < n ? cells[i0 + k] : cells[i0];
-          const ushort8 v = intel_sub_group_block_read_us8((__global const ushort *)(vh + ((ulong)ck * nkv + c) * Q_ATT_D) +
+          const ushort8 v = intel_sub_group_block_read_us8((__global const ushort *)(vh + ((ulong)ck[k] * nkv + c) * Q_ATT_D) +
                                                            64 * qd);
           r[k][0] = v.s0;
           r[k][1] = v.s1;

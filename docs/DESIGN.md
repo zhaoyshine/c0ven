@@ -191,6 +191,7 @@ against the built library.
 | `engine_submit` | Queues a step plan: page changes, prompt pieces, decode slots. Does not wait |
 | `engine_poll`, `engine_wait` | Takes out events: tokens, prompt progress, finished requests and plans, stalls, errors. `wait` blocks until one is ready, without holding Python's GIL |
 | `engine_checkpoint`, `engine_restore`, `engine_drop` | Copies a slot's fixed state to or from a checkpoint (section 4) |
+| `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint`, `engine_load_checkpoint` | Writes KV pages or a checkpoint to a file the caller names, or reads one back, for the disk tier ([CACHING.md](CACHING.md#the-disk-tier)) |
 | `engine_read_timing` | Takes out timing records (section 7) |
 | `engine_sleep`, `engine_wake` | Frees, then loads again, everything the engine holds on the cards |
 | `engine_last_error`, `engine_close`, `engine_abi_layout` | The last error's text; freeing everything; the layout table the ABI test reads |
@@ -640,8 +641,11 @@ than the draft layer's, by how often each source's drafts were accepted for the 
 core's own windows of each width (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).
 
-The drafter is DFlash 2 when its files are present ([MODEL_FILES.md](MODEL_FILES.md#the-dflash-2-drafter)), else the
-model's MTP layer. DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
+The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.
+The scheduler gives it confirmed target rows and a proposal budget through the
+[bound drafter interface](adr/0085-the-target-binds-its-drafter.md).
+
+DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
 layer (card to card with peer access, else through host memory). It reads the main model's hidden states after layers 5,
 15, 25, 35 and 45, which each decode step and prompt chunk keep for their rows. A pass first adds the last step's rows
 to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112

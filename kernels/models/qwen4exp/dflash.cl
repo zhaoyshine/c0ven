@@ -1,23 +1,11 @@
 // The DFlash 2 drafter's kernels (core/models/qwen4exp/dflash.cpp): the main model's features, the norms, the
 // block's convolutions, attention over a slot's ring and the MLP's gate. Rows follow a DraftPlan; grids are recorded
 // for a width and return past plan->nrows. Each card holds nq query heads and nkv KV heads (docs/DESIGN.md, section 5).
+#include "attn_merge.h"
 #include "builtins.h"
 #include "layout.h"
+#include "math.h"
 #include "step.h"
-
-static inline float silu(float x) { return x / (1.0f + exp(-x)); }
-
-// Sum over the work-group (at most 1024 work-items, sub-groups of 16). red has 64 floats.
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
 
 // Row r's features from the residual's streams after one of the five layers (k): their mean, as bf16, into
 // out[r][k * Q_EMBD ..]. The decode step's rows. Groups (Q_EMBD / 64, width), 64.
@@ -140,7 +128,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
                       __global float *rk, __global float *rv, __global const DraftPlan *plan) {
   __local float x[DF_D], red[64];
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  if (r >= plan->nrows) return;
+  if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
   const uint pos = plan->rows[r].pos;
   const bool is_q = g < nq;
   float v = is_q ? Q[(ulong)r * ld + g * DF_D + d] : K[(ulong)r * ld + (g - nq) * DF_D + d];
@@ -153,7 +141,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
     return;
   }
   const uint c = g - nq;
-  const ulong cell = ((ulong)plan->rows[r].slot * DF_RING + pos % DF_RING) * nkv + c;
+  const ulong cell = kv_ring_cell(plan->rows[r].slot, DF_RING, pos) * nkv + c;
   rk[cell * DF_D + d] = y;
   rv[cell * DF_D + d] = V[(ulong)r * ld + c * DF_D + d];
 }
@@ -255,16 +243,7 @@ __kernel void df_merge(uint nq, __global const DraftPlan *plan, __global const f
   const uint b0 = plan->rows[r].row0;
   const uint n = plan->rows[b0].pos + plan->rows[b0].n - plan->rows[b0].lo, ns = (n + DF_SPLIT - 1) / DF_SPLIT;
   __global const float *pt = part + ((ulong)r * nq + lh) * DF_SPLITS * DF_PART;
-  float mx = -INFINITY;
-  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * DF_PART + DF_D]);
-  float acc = 0.0f, sum = 0.0f;
-  for (uint s = 0; s < ns; s++) {
-    const float ms = pt[s * DF_PART + DF_D];
-    const float f = ms == -INFINITY ? 0.0f : exp(ms - mx);
-    acc += f * pt[s * DF_PART + d];
-    sum += f * pt[s * DF_PART + DF_D + 1];
-  }
-  const float y = acc / sum;
+  const float y = attn_merge_splits(pt, ns, DF_PART, DF_D, d, 0.0f, false, true);
   out[((ulong)r * nq + lh) * DF_D + d] = y;
   outb[((ulong)r * nq + lh) * DF_D + d] = f32_to_bf16(y);
 }

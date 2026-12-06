@@ -174,7 +174,8 @@ void Model::load_vision(bool first) {
   };
   auto vblk = [](uint32_t l, const char *name) { return "v.blk." + std::to_string(l) + "." + name; };
 
-  const uint32_t C = ncards_;
+  const uint32_t C = group_width(0);
+  const bool gp2p = groups_[0].p2p;
   if (first) {
     // The 16-bit weights, stage by stage, into pinned host memory.
     const LayerOffsets lo = layer_offsets();
@@ -203,11 +204,14 @@ void Model::load_vision(bool first) {
     std::memcpy(vw_ + vstage_off_[kVLayers + 1], tensor("mm.2.weight", QT_BF16, 1ull * kMerge * kVOut).data,
                 1ull * kMerge * kVOut * 2);
 
-    // The largest image the regions hold, on every card.
+    // The largest image the regions hold, on group 0's cards.
     uint32_t W = std::min(kTokensMax, tmax_ - 2);
     for (;; W -= 4) {
       bool fits = true;
-      for (auto &card : cards_) fits = fits && carve(act_bytes(W, C), card->pc->reg, card->pc->reg_bytes, nullptr);
+      for (uint32_t c = 0; c < C; c++) {
+        Card &card = group_card(0, c);
+        fits = fits && carve(act_bytes(W, C), card.pc->reg, card.pc->reg_bytes, nullptr);
+      }
       if (fits) break;
       if (W <= 64) throw std::runtime_error("the prompt regions hold no image");
     }
@@ -215,7 +219,7 @@ void Model::load_vision(bool first) {
     vpix_ = static_cast<uint8_t *>(rt_->alloc_host((size_t)4 * W * kVPatch * kFramesMax));
     venc_ = static_cast<float *>(rt_->alloc_host((size_t)W * kVOut * 4));
     vcount_ = static_cast<uint32_t *>(rt_->alloc_host(64 * C));
-    if (C > 1 && !p2p_) {
+    if (C > 1 && !gp2p) {
       const size_t kv_bytes = (size_t)4 * W * kVQkvW * 2;
       vk_host_ = static_cast<uint16_t *>(rt_->alloc_host(kv_bytes));
       vv_host_ = static_cast<uint16_t *>(rt_->alloc_host(kv_bytes));
@@ -241,15 +245,16 @@ void Model::load_vision(bool first) {
 
   const std::vector<uint16_t> gelu = gelu_table();
 
-  for (auto &card : cards_) {
-    card->vc = std::make_unique<VisionCard>();
-    VisionCard &V = *card->vc;
+  for (uint32_t c = 0; c < C; c++) {
+    Card &card = group_card(0, c);
+    card.vc = std::make_unique<VisionCard>();
+    VisionCard &V = *card.vc;
     auto f32 = [&](const std::string &name, uint64_t n) {
-      return upload<float>(*card, tensor(name, QT_F32, n).data, n * 4);
+      return upload<float>(card, tensor(name, QT_F32, n).data, n * 4);
     };
-    V.wt = upload<float>(*card, wt.data(), wt.size() * 4);
-    V.wt2 = upload<float>(*card, wt2.data(), wt2.size() * 4);
-    V.gelu = upload<uint16_t>(*card, gelu.data(), gelu.size() * 2);
+    V.wt = upload<float>(card, wt.data(), wt.size() * 4);
+    V.wt2 = upload<float>(card, wt2.data(), wt2.size() * 4);
+    V.gelu = upload<uint16_t>(card, gelu.data(), gelu.size() * 2);
     V.pbias = f32("v.patch_embd.bias", kVD);
     V.pos = f32("v.position_embd.weight", (uint64_t)V_GRID * V_GRID * kVD);
     for (uint32_t l = 0; l < kVLayers; l++)
@@ -263,10 +268,10 @@ void Model::load_vision(bool first) {
     V.b2 = f32("mm.2.bias", kVOut);
     std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
                                  (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
-    if (!carve(act_bytes(vmax_tokens_, C), card->pc->reg, card->pc->reg_bytes, &at))
+    if (!carve(act_bytes(vmax_tokens_, C), card.pc->reg, card.pc->reg_bytes, &at))
       throw std::runtime_error("the prompt regions no longer hold the largest image");
-    V.list = std::make_unique<ze::List>(*rt_, card->c, ze::List::immediate);
-    V.copy = std::make_unique<ze::List>(*rt_, card->c, ze::List::immediate, true);
+    V.list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::immediate);
+    V.copy = std::make_unique<ze::List>(*rt_, card.dev, ze::List::immediate, true);
   }
   for (const auto &[name, t] : g.tensors()) g.release(t);
 }
@@ -275,14 +280,15 @@ void Model::load_vision(bool first) {
 // encoder's own (ADR-0031, item 4). After record_prompt_copy, which sizes them.
 void Model::vision_slots() {
   if (!vmax_tokens_) return;
-  for (auto &card : cards_) {
-    VisionCard &V = *card->vc;
-    const PromptCard &P = *card->pc;
+  for (uint32_t c = 0; c < group_width(0); c++) {
+    Card &card = group_card(0, c);
+    VisionCard &V = *card.vc;
+    const PromptCard &P = *card.pc;
     if (P.stage && P.stage_slot >= vstage_bytes_) {
       V.slot[0] = P.stage;
       V.slot[1] = P.stage + P.stage_slot;
     } else {
-      for (auto &s : V.slot) s = static_cast<uint8_t *>(rt_->alloc_device(card->c, vstage_bytes_));
+      for (auto &s : V.slot) s = static_cast<uint8_t *>(rt_->alloc_device(card.dev, vstage_bytes_));
     }
   }
 }
@@ -295,8 +301,9 @@ void Model::encode_image(const Image &im, float *out) {
   if (!im.pixels || (F != 1 && F != kFramesMax) || !W || im.grid_h % 2 || im.grid_w % 2 || W > vmax_tokens_)
     throw std::runtime_error("an image the encoder cannot take");
   wait_commit();
-  // Two cards when each has windows to take.
-  const uint32_t C = W >= 2 ? ncards_ : 1, Call = ncards_;
+  // Group 0's cards when each has windows to take.
+  const uint32_t Call = group_width(0), C = W >= 2 ? Call : 1;
+  const bool gp2p = groups_[0].p2p;
   std::memcpy(vpix_, im.pixels, (size_t)N * kVPatch * F);
   for (uint32_t i = 0; i < vevents_->size(); i++) ZE_CHECK(zeEventHostReset((*vevents_)[i]));
   const LayerOffsets lo = layer_offsets();
@@ -306,13 +313,14 @@ void Model::encode_image(const Image &im, float *out) {
   // signalled by a command appended before the wait: an immediate list's append can block until the card has run
   // what came before, which would never happen if the card waited for a command still to be appended.
   auto ev = [&](uint32_t k, uint32_t i, uint32_t cc) { return (*vevents_)[vev(k, i, cc, Call)]; };
-  auto vk = [&](uint32_t c, const char *name) { return kernel(c, "qwen4exp_vision", name); };
+  auto vk = [&](uint32_t c, const char *name) { return kernel(group_card(0, c).dev, "qwen4exp_vision", name); };
   auto gemm = [&](uint32_t c, const uint8_t *w, uint32_t n, uint32_t k, uint32_t ldw, const uint16_t *x, uint32_t ldx,
                   const uint32_t *ntok, uint32_t rows, float *y) {
     const uint32_t band = (uint64_t)n * k * 2 > (18u << 20) ? 4 : 0;
-    cards_[c]->vc->list->launch(kernel(c, "gemm_bf16", "gemm"),
-                                {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, band},
-                                (n + 127) / 128, (rows + 63) / 64, 1, 64);
+    Card &card = group_card(0, c);
+    card.vc->list->launch(kernel(card.dev, "gemm_bf16", "gemm"),
+                          {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, band},
+                          (n + 127) / 128, (rows + 63) / 64, 1, 64);
   };
   // Card c takes windows [w0[c], w0[c + 1]): R[c] rows from row r0[c].
   std::vector<uint32_t> w0(C + 1), R(C), r0(C);
@@ -325,12 +333,12 @@ void Model::encode_image(const Image &im, float *out) {
   }
   // A stage's weights into its slot, once the stage two before has finished with it.
   auto stage = [&](uint32_t c, uint32_t s) {
-    VisionCard &V = *cards_[c]->vc;
+    VisionCard &V = *group_card(0, c).vc;
     if (s >= 2) V.copy->wait({ev(1, s - 2, c)});
     V.copy->copy(V.slot[s % 2], vw_ + vstage_off_[s], vstage_len_[s], ev(0, s, c));
   };
   for (uint32_t c = 0; c < C; c++) {
-    VisionCard &V = *cards_[c]->vc;
+    VisionCard &V = *group_card(0, c).vc;
     stage(c, 0);
     stage(c, 1);
     V.list->copy(V.pix, vpix_ + (size_t)r0[c] * kVPatch * F, (size_t)R[c] * kVPatch * F);
@@ -340,7 +348,7 @@ void Model::encode_image(const Image &im, float *out) {
   for (uint32_t l = 0; l < kVLayers; l++) {
     // To each card's K and V for the layer, and on to the other card's.
     for (uint32_t c = 0; c < C; c++) {
-      VisionCard &V = *cards_[c]->vc;
+      VisionCard &V = *group_card(0, c).vc;
       ze::List &L = *V.list;
       const VisionCard::Layer &Ly = V.layers[l];
       const uint8_t *st = V.slot[l % 2];
@@ -354,8 +362,8 @@ void Model::encode_image(const Image &im, float *out) {
         // Into the other card's K and V, or pinned host staging without peer access (ADR-0080), once the other card
         // has finished with the last layer's.
         if (l > 0) L.wait({ev(3, l - 1, 1 - c)});
-        if (p2p_) {
-          VisionCard &peer = *cards_[1 - c]->vc;
+        if (gp2p) {
+          VisionCard &peer = *group_card(0, 1 - c).vc;
           L.copy(peer.k + kv0, V.k + kv0, (size_t)R[c] * kVQkvW * 2);
           L.copy(peer.v + kv0, V.v + kv0, (size_t)R[c] * kVQkvW * 2, ev(2, l, c));
         } else {
@@ -366,21 +374,22 @@ void Model::encode_image(const Image &im, float *out) {
     }
     // The rest of the layer, and the stage two ahead into the slot it frees.
     for (uint32_t c = 0; c < C; c++) {
-      VisionCard &V = *cards_[c]->vc;
+      Card &card = group_card(0, c);
+      VisionCard &V = *card.vc;
       ze::List &L = *V.list;
       const VisionCard::Layer &Ly = V.layers[l];
       const uint8_t *st = V.slot[l % 2];
       const uint32_t *nrows = &vcount_[16 * c];
       if (C > 1) {
         L.wait({ev(2, l, 1 - c)});
-        if (!p2p_) {
+        if (!gp2p) {
           const size_t pkv0 = (size_t)r0[1 - c] * kVQkvW;
           const size_t pbytes = (size_t)R[1 - c] * kVQkvW * 2;
           L.copy(V.k + pkv0, vk_host_ + pkv0, pbytes);
           L.copy(V.v + pkv0, vv_host_ + pkv0, pbytes);
         }
       }
-      L.launch(kernel(c, "qwen4exp_vision_attn", "v_attn"), {V.q, R[c], V.k, V.v, N, scale, V.o}, kVHeads,
+      L.launch(kernel(card.dev, "qwen4exp_vision_attn", "v_attn"), {V.q, R[c], V.k, V.v, N, scale, V.o}, kVHeads,
                (R[c] + 15) / 16, 1, 16);
       if (C > 1) L.signal(ev(3, l, c));
       gemm(c, st + lo.out, kVD, kVD, kVD, V.o, kVD, nrows, R[c], V.y);
@@ -397,7 +406,7 @@ void Model::encode_image(const Image &im, float *out) {
   }
   // The merger: each window's four normed patches are one row of 4,608 (section 3.3).
   for (uint32_t c = 0; c < C; c++) {
-    VisionCard &V = *cards_[c]->vc;
+    VisionCard &V = *group_card(0, c).vc;
     ze::List &L = *V.list;
     const uint32_t T = R[c] / 4, *nwin = &vcount_[16 * c + 1];
     L.launch(vk(c, "v_norm"), {V.x, R[c], V.post_w, V.post_b, V.a}, R[c], 1, 1, 16);
@@ -412,8 +421,8 @@ void Model::encode_image(const Image &im, float *out) {
     L.copy(out + (size_t)w0[c] * kVOut, V.y, (size_t)T * kVOut * 4);
   }
   for (uint32_t c = 0; c < C; c++) {
-    cards_[c]->vc->list->synchronize();
-    cards_[c]->vc->copy->synchronize();
+    group_card(0, c).vc->list->synchronize();
+    group_card(0, c).vc->copy->synchronize();
   }
 }
 

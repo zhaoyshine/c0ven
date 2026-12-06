@@ -82,7 +82,9 @@ def card_rows(
             f"card{i}",
             f"card {i}",
             f"{c.name.replace(' ', '_')},{gib(c.memory)},IP_{c.ip},{c.xe_cores}_Xe_cores,{c.link.replace(' ', '_')}",
-            gib(plan.usable_vram) if i < plan.cards else "unused",
+            gib(plan.options.card_vram[i] if i < len(plan.options.card_vram) else plan.usable_vram)
+            if i < plan.cards
+            else "unused",
         )
         for i, c in enumerate(cards)
     ]

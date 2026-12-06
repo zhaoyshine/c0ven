@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "api/model.h"
+#include "api/drafter.h"
 #include "engine_api.h"
 
 namespace engine {
@@ -24,5 +24,21 @@ double uniform(uint64_t seed, uint32_t pos);
 // softmax of the penalised logits).
 std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const engine_settings &s, uint32_t pos,
                                     const std::vector<int32_t> &hist);
+
+struct DraftSampling {
+  engine_settings settings;
+  std::vector<int32_t> history;  // penalty window through the sampled anchor
+};
+
+class SampleProposals final : public ProposalSampler {
+ public:
+  SampleProposals(std::span<DraftSampling> requests, double min_probability)
+      : requests_(requests), min_probability_(min_probability) {}
+  int32_t pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) override;
+
+ private:
+  std::span<DraftSampling> requests_;
+  double min_probability_;
+};
 
 }  // namespace engine

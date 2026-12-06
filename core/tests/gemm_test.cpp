@@ -1,9 +1,10 @@
 // Level 2 and 3 (docs/TESTING.md): the XMX products of kernels/gemm.cl, fp16 and bf16, against the same 16-bit
 // inputs multiplied in double precision. This also checks the register layout of the DPAS builtins that
 // kernels/include/builtins.h states. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances"). The bf16
-// modules with other tiles (gemm_bf16_t4n<TN>) and the banded order must give the plain launch's bits, and the second
-// output Y2 of an fp16 product the first's. On Alchemist, kernels/pack.cl's pack_b and pack_a must fill every packed
-// group and no word past the buffer, and kernels/gemm_big.cl's gemm_big_p must give gemm_f16's bits.
+// modules with other tiles (gemm_bf16_t4n<TN>) and sub-group counts (gemm_bf16_t4n2s11), and the banded order must
+// give the plain launch's bits, and the second output Y2 of an fp16 product the first's. On Alchemist, kernels/pack.cl's
+// pack_b and pack_a must fill every packed group and no word past the buffer, and kernels/gemm_big.cl's gemm_big_p
+// must give gemm_f16's bits.
 #include <cmath>
 #include <cstring>
 #include <random>

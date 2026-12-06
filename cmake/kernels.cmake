@@ -88,7 +88,8 @@ endif()
 # engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...])
 # Writes <ip>/<name>.spv once per chip family, <ip>/<name>.bin for each device, and <name>.options: the -cl- options a
 # build from the SPIR-V needs. A variant is another module of the same source with other -D options. Every header under
-# kernels/, shared/ and the model size headers is a dependency, and kernels/include and shared are on the include path.
+# kernels/, shared/ and the model size headers is a dependency, and kernels/include,
+# kernels/shared and shared are on the include path.
 function(engine_add_kernel_module name)
   cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS" ${ARGN})
   set(native "-cl-fp32-correctly-rounded-divide-sqrt")
@@ -136,7 +137,7 @@ function(engine_add_kernel_module name)
     add_custom_command(
       OUTPUT ${spv_out}/${name}.spv
       COMMAND ${ENGINE_OCLOC} compile -q -spv_only -file ${src} -device ${_spv_dev_${family}}
-              -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${CMAKE_SOURCE_DIR}/kernels/include -I${CMAKE_SOURCE_DIR}/shared ${dev_opts}"
+              -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${CMAKE_SOURCE_DIR}/kernels/include -I${CMAKE_SOURCE_DIR}/kernels/shared -I${CMAKE_SOURCE_DIR}/shared ${dev_opts}"
               -out_dir ${spv_out} -output ${name} -output_no_suffix
       DEPENDS ${src} ${ENGINE_KERNEL_HEADERS}
       COMMENT "ocloc ${src_rel} -> ${_spv_ip_${family}}/${name}.spv"
