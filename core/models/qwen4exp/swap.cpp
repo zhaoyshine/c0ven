@@ -141,6 +141,9 @@ uint32_t Model::apply_round() {
       for (uint32_t c = 0; c < group_width(g); c++) map_cache(group_card(g, c), l, b);
     }
     if (!vm_ops_.empty()) run_vm(false);
+    // The round's copies on one list a card: an immediate list pays the driver's per-copy latency for each.
+    std::vector<std::unique_ptr<ze::List>> copies(cards_.size());
+    for (auto &card : cards_) copies[card->dev] = std::make_unique<ze::List>(*rt_, card->dev, ze::List::regular);
     for (size_t idx = 0; idx < applied; idx++) {
       const SwapPlan &w = swap_next_[idx];
       const uint32_t g = layer_group_[w.l], W = group_width(g);
@@ -148,7 +151,8 @@ uint32_t Model::apply_round() {
       for (uint32_t r = 0; r < W; r++) {
         Card &card = group_card(g, r);
         Layer &L = card.layers[w.l];
-        card.up->copy(L.cache + (uint64_t)s * L.slot_bytes, swap_buf_ + (idx * max_w + r) * slot_max, L.slot_bytes);
+        copies[card.dev]->copy(L.cache + (uint64_t)s * L.slot_bytes, swap_buf_ + (idx * max_w + r) * slot_max,
+                               L.slot_bytes);
       }
     }
     std::vector<bool> changed(shape_.layers, false);
@@ -184,12 +188,16 @@ uint32_t Model::apply_round() {
       const uint32_t g = layer_group_[l];
       for (uint32_t c = 0; c < group_width(g); c++) {
         Card &card = group_card(g, c);
-        card.up->copy(card.layers[l].slot_map, hl.slot_of.data(), shape_.experts * 4);
+        copies[card.dev]->copy(card.layers[l].slot_map, hl.slot_of.data(), shape_.experts * 4);
         if (card.pc && !card.pc->stage_map.empty() && card.pc->stage_map[l])
-          card.up->copy(card.pc->stage_map[l], hl.stage_of.data(), shape_.experts * 4);
+          copies[card.dev]->copy(card.pc->stage_map[l], hl.stage_of.data(), shape_.experts * 4);
       }
     }
-    for (auto &card : cards_) card->up->synchronize();
+    for (auto &list : copies) {
+      list->close();
+      list->execute();
+    }
+    for (auto &list : copies) list->synchronize();
     // Each outgoing expert into the piece its incoming one left, so every staging slot keeps its arena address and
     // the prompt path's copy lists stay as recorded: from the anonymous arena a list costs a bind per copy to record
     // and an unbind to drop (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).

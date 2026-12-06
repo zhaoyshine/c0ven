@@ -407,13 +407,13 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
       uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
       L.launch(kernel(card.dev, mv_module(s.expert_type, 16), "moe_gate_up_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
-                card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
+                card.grids}, (split.ff + 1) / 2, Wr * s.used, 1, 32);
       L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
                (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
       uint32_t dbpr = split.ff / qk, stride = (uint32_t)a8_bytes(split.ff);
       L.launch(kernel(card.dev, mv_module(s.expert_type, 4), "moe_down_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
-                card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
+                card.grids}, (E + 7) / 8, Wr * s.used, 1, 32);
     }
     bf16mv(M.sh_gate, split.ff, E, card.xbf16, nrest, card.shg);
     bf16mv(M.sh_up, split.ff, E, card.xbf16, nrest, card.shu);

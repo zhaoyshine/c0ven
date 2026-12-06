@@ -204,6 +204,98 @@ REQD_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ush
     if (t0 + 8 < ntok) barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
+
+// The same up projection and mix for 16 values a work-group: twice the work-groups, the a8 form of x by quantize_a8
+// afterwards (the same bytes as the fused store). Groups (Q_EMBD / 16), 128.
+REQD_SG __kernel void hc_up_mix_xmx16(__global const ushort *W, __global const ushort *lrb, __global const float *n,
+                                      __global const StepPlan *plan, __global float *x, __global ushort *xb) {
+  __local uint lru[8][Q_HC_LR / 2];
+  __local float ns[8][Q_HC][16];
+  __local float xs[8][16];
+  const uint g = get_group_id(0), sg = sg_id(), nsg = get_num_sub_groups(), lane = sg_lane();
+  const uint lid = get_local_id(0), lsz = get_local_size(0), ntok = plan->nrows, per_sg = 16u / nsg;
+  for (uint t0 = 0; t0 < ntok; t0 += 8) {
+    const uint tm = min(8u, ntok - t0);
+    const uint total = tm * (Q_HC_LR / 2);
+    __global const uint *src = (__global const uint *)(lrb + (ulong)t0 * Q_HC_LR);
+    for (uint idx = lid; idx < total; idx += lsz) lru[idx / (Q_HC_LR / 2)][idx % (Q_HC_LR / 2)] = src[idx];
+    const uint ntotal = tm * Q_HC * 16u;
+    for (uint idx = lid; idx < ntotal; idx += lsz) {
+      const uint ms = idx >> 4, j = idx & 15u, m = ms / Q_HC, s = ms % Q_HC;
+      ns[m][s][j] = n[(ulong)(t0 + m) * Q_HC_DIM + (ulong)s * Q_EMBD + g * 16u + j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint vi = 0; vi < per_sg; vi++) {
+      const uint local_i = sg * per_sg + vi;
+      const uint i = g * 16u + local_i;
+      for (uint s = 0; s < Q_HC; s++) {
+        __global const ushort *wrow = W + ((ulong)i * Q_HC + s) * Q_HC_LR;
+        float a[8];
+        {
+          const uint4 w0 = intel_sub_group_block_read4((__global const uint *)wrow);
+          const float f0 = as_float(w0.s0 << 16), f1 = as_float(w0.s0 & 0xffff0000u);
+          const float f2 = as_float(w0.s1 << 16), f3 = as_float(w0.s1 & 0xffff0000u);
+          const float f4 = as_float(w0.s2 << 16), f5 = as_float(w0.s2 & 0xffff0000u);
+          const float f6 = as_float(w0.s3 << 16), f7 = as_float(w0.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[lane], u1 = lm[16 + lane], u2 = lm[32 + lane], u3 = lm[48 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] = (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint4 w1 = intel_sub_group_block_read4((__global const uint *)(wrow + 128));
+          const float f0 = as_float(w1.s0 << 16), f1 = as_float(w1.s0 & 0xffff0000u);
+          const float f2 = as_float(w1.s1 << 16), f3 = as_float(w1.s1 & 0xffff0000u);
+          const float f4 = as_float(w1.s2 << 16), f5 = as_float(w1.s2 & 0xffff0000u);
+          const float f6 = as_float(w1.s3 << 16), f7 = as_float(w1.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[64 + lane], u1 = lm[80 + lane], u2 = lm[96 + lane], u3 = lm[112 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] += (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint2 w2 = intel_sub_group_block_read2((__global const uint *)(wrow + 256));
+          const float f0 = as_float(w2.s0 << 16), f1 = as_float(w2.s0 & 0xffff0000u);
+          const float f2 = as_float(w2.s1 << 16), f3 = as_float(w2.s1 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[128 + lane], u1 = lm[144 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float av = sg_sum(a[m] + (p0 + p1));
+            if (lane == 0) {
+              const float term = ns[m][s][local_i] * sigmoid(av);
+              xs[m][local_i] = s == 0 ? term : xs[m][local_i] + term;
+            }
+          }
+        }
+      }
+      if (lane == 0) {
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          if (m >= tm) break;
+          const float out_v = xs[m][local_i] * Q_HC_MEAN;
+          const uint row = t0 + m;
+          x[(ulong)row * Q_EMBD + i] = out_v;
+          xb[(ulong)row * Q_EMBD + i] = f32_to_bf16(out_v);
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
 #else
 #define UPM_SGS (128 / XMX_LANES)
 REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ushort *lrb, __global const float *n,
@@ -261,7 +353,8 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
 }
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
-// same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
+// same order as the two kernels, and step_rows_test's reference for their split. Up to two cards. Groups (Q_HC, width),
+// 256.
 REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
                                       uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
                                       __global float *R, __global float *out, __global ushort *outb) {
@@ -298,6 +391,62 @@ REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint
     if (ncards > 1) yy += vload4(lid + 512, p1);
     v2 = vload4(lid + 512, rb) + g * yy;
     vstore4(v2, lid + 512, rb);
+    ss += dot(v2, v2);
+  }
+  ss = wg_sum(ss, red);
+  const float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  if (lid < vecs) {
+    const float4 o = v0 * rs * vload4(lid, gb);
+    vstore4(o, lid, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid, obb);
+  }
+  if (lid + 256 < vecs) {
+    const float4 o = v1 * rs * vload4(lid + 256, gb);
+    vstore4(o, lid + 256, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 256, obb);
+  }
+  if (lid + 512 < vecs) {
+    const float4 o = v2 * rs * vload4(lid + 512, gb);
+    vstore4(o, lid + 512, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 512, obb);
+  }
+}
+
+// hc_combine_norm's two halves, split for more work-groups on the cards' partial sums: the combine's values and the
+// norm's sums in the same order. Groups (Q_EMBD / 64, width), 64 and (Q_HC, width), 256.
+__kernel void hc_combine_pair(__global const float *P, uint ncards, uint width, __global const float *inject,
+                              uint inj_stride, __global const StepPlan *plan, __global float *R) {
+  uint i = get_global_id(0), r = get_group_id(1);
+  ROW_OR_RETURN(r)
+  float y = P[(ulong)r * Q_EMBD + i];
+  if (ncards > 1) y = y + P[((ulong)width + r) * Q_EMBD + i];
+  for (uint s = 0; s < Q_HC; s++)
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN) * y;
+}
+
+REQD_SG __kernel void hc_norm_next(__global const float *R, __global const float *gamma, __global const StepPlan *plan,
+                                   __global float *out, __global ushort *outb) {
+  __local float red[64];
+  const uint s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+  ROW_OR_RETURN(r)
+  const ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
+  __global const float *rb = R + base;
+  __global float *ob = out + base;
+  __global ushort *obb = outb + base;
+  __global const float *gb = gamma + (ulong)s * Q_EMBD;
+  const uint vecs = Q_EMBD / 4;
+  float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f;
+  float ss = 0.0f;
+  if (lid < vecs) {
+    v0 = vload4(lid, rb);
+    ss += dot(v0, v0);
+  }
+  if (lid + 256 < vecs) {
+    v1 = vload4(lid + 256, rb);
+    ss += dot(v1, v1);
+  }
+  if (lid + 512 < vecs) {
+    v2 = vload4(lid + 512, rb);
     ss += dot(v2, v2);
   }
   ss = wg_sum(ss, red);

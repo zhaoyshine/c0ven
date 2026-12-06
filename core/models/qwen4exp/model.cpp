@@ -1365,9 +1365,9 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
     return;
   }
   auto k = kernel(card.dev, mv_module(m.type, lanes, W), "matvec");
-  uint32_t rows_per_wg = 4 * (16 / lanes);
+  uint32_t rows_per_wg = 2 * (16 / lanes);
   list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
-              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 32, 1, 1, signal);
 }
 
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
@@ -1419,8 +1419,8 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
         L.launch(common("mv_bf16_ks_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
                  16 * ks);
       } else {
-        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1,
-                 1, 64);
+        L.launch(common("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 3) / 4, 1,
+                 1, 32);
       }
       return;
     }
@@ -1436,7 +1436,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   // The hyper-connection mix of block i (0: mixer, 1: MoE) into card.x and its a8 card.xa8. down's 320 rows and
   // inject's 4 follow each other in memory: one product (matvec_bf16_ks, a work-group per row) writes lr then the
   // inject values into lri.
-  // normed: the exchange before it did the norm (hc_combine_norm).
+  // normed: the exchange before it did the norm (hc_norm_next).
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, bool normed) {
     const uint32_t post = shape_.hc_lr, lw = shape_.hc_lr + shape_.hc;
     if (!normed) L.launch(q4("rms_norm"), {card.R, norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
@@ -1451,19 +1451,25 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
                                        quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
     }
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, hpg ? 256u : 128u);
+    if (hpg) {
+      L.launch(q4("hc_up_mix_xmx16"), {up, card.lrb16, card.n, plan, card.x, card.xbf16}, shape_.embd / 16, 1, 1, 128);
+      quant(card.x, shape_.embd, W, card.xa8);
+    } else {
+      L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+               shape_.hc_dim() / 128, 1, 1, 128u);
+    }
   };
-  // next_norm: the norm of the block that follows, done with the combine, or null.
+  // next_norm: the norm of the block that follows, done after the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm)
-      L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    else
+    if (next_norm) {
+      L.launch(q4("hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+      L.launch(q4("hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
+    } else {
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+    }
   };
   const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
   const bool peer = C > 1 && card.p2p && W > 1;
@@ -1620,10 +1626,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
       std::string gm = moe_module(Ly.gu_type, A, false), dm = moe_module(Ly.down_type, A, true);
-      uint32_t rpw = gm.empty() ? 4 : MOE_WG_ROWS, lx = gm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
+      uint32_t rpw = gm.empty() ? 2 : MOE_WG_ROWS, lx = gm.empty() ? 32 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
       uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type);
       uint32_t K = shape_.embd, xs = (uint32_t)a8_bytes(shape_.embd), per = shape_.used;
       L.together(true);
+      // The a8 form of h is a separate launch: moe.cl's rows a work-group leave the 32-value blocks to it.
       if (gm.empty())
         L.launch(kernel(dev, mv_module(Ly.gu_type, 16), "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
@@ -1632,13 +1639,13 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       else
         L.launch(kernel(dev, gm, "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
-                  card.h, card.grids, card.ha8},
+                  card.h, card.grids, nullptr},
                  (card.ff + rpw - 1) / rpw, W * shape_.used, 1, lx);
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
       L.together(false);
-      if (gm.empty()) quant(card.h, card.ff, W * shape_.used, card.ha8);
-      uint32_t drpw = dm.empty() ? 16 : MOE_WG_ROWS;
-      uint32_t dlx = dm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_DOWN_ROWS(Ly.down_type, A);
+      quant(card.h, card.ff, W * shape_.used, card.ha8);
+      uint32_t drpw = dm.empty() ? 8 : MOE_WG_ROWS;
+      uint32_t dlx = dm.empty() ? 32 : kSgSize * MOE_WG_ROWS / MOE_DOWN_ROWS(Ly.down_type, A);
       uint32_t dbpr = card.ff / quant_block_values(Ly.down_type);
       uint32_t stride = (uint32_t)a8_bytes(card.ff);
       L.launch(kernel(dev, dm.empty() ? mv_module(Ly.down_type, 4) : dm, "moe_down_g"),

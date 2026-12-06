@@ -262,7 +262,7 @@ REQD_SG __kernel void mv_bf16_ks_hpg(__global const ushort *W, uint N, uint K, u
 REQD_SG __kernel void mv_bf16_hpg(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                   __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                   float scale, uint post_rows, __global ushort *yb) {
-  const uint r0 = (get_group_id(0) * 4 + sg_id()) * 2;
+  const uint r0 = (get_group_id(0) * 2 + sg_id()) * 2;
   if (r0 >= N) return;
   const uint r1 = r0 + 1;
   const bool has1 = r1 < N;

@@ -11,7 +11,7 @@
 #ifndef LANES
 #define LANES 16
 #endif
-#define WG_SG 4
+#define WG_SG 2
 #define RPS (SG_SIZE / LANES)          // rows per sub-group
 #ifndef MAXT
 #define MAXT 8

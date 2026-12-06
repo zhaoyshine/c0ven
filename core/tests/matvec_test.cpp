@@ -94,9 +94,9 @@ int main() {
         uint32_t rows32 = (uint32_t)rows, bpr32 = (uint32_t)bpr, K32 = (uint32_t)K, stride = (uint32_t)a8[0].size();
         uint32_t ystride = rows32;
         if (ks == 0) {
-          uint32_t groups = (rows32 + 4 * (16 / lanes) - 1) / (4 * (16 / lanes));
+          uint32_t groups = (rows32 + 2 * (16 / lanes) - 1) / (2 * (16 / lanes));
           up.launch(lib.get(card, mod, "matvec"), {dW, rows32, bpr32, dA, K32, stride, dN, dY, ystride, grids}, groups,
-                    1, 1, 64);
+                    1, 1, 32);
         } else {
           up.launch(lib.get(card, mod, "matvec_ks"), {dW, rows32, bpr32, dA, K32, stride, dN, dY, ystride, grids, ks},
                     (rows32 + 16 / lanes - 1) / (16 / lanes), 1, 1, 16 * ks);
