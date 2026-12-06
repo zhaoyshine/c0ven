@@ -629,6 +629,37 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     else
       L.launch(q4("p_hc_combine"), {p0, p1, inj, pp, P.R, r0, r1}, shape_.embd / 64, r1 - r0, 1, 64);
   };
+  // hc_down's packed big tile, in row bands that fit P.xcap: the same k16 sums as gemm_hpg (gemm_test checks
+  // gemm_big_p against gemm_f16/bf16). hc_down is the one dense product whose K-packed A outgrows P.xcap at 4,352
+  // rows, so it is banded here instead of falling back to gemm_hpg.
+  auto hc_down = [&](const uint16_t *W, const uint16_t *x, uint32_t ldx, float *y, uint32_t ldy, const uint32_t *nt,
+                     uint32_t rows) {
+    const uint32_t K = shape_.hc_dim(), N = shape_.hc_lr + shape_.hc, ks = K / 16;
+    auto packed_rows = [](uint64_t r) { return (r + 127) / 128 * 16; };
+    const uint64_t ww = packed_rows(N) * ks * 64;
+    const uint32_t fit = P.xcap ? (uint32_t)(P.xcap / ((uint64_t)ks * 64 * 16)) : 0;
+    const uint32_t band = fit * 128;
+    if (!(hpg && P.big_ok && P.wp && P.xp && ww <= P.wcap && K % 32 == 0 && N >= 128 && band >= 128 && rows >= 128)) {
+      gemm(true, W, N, K, x, ldx, y, ldy, false, 0, one, nullptr, 4, 2, nullptr, (N + 31) / 32, nt, rows);
+      return;
+    }
+    if (opt_.trace) L.label("pack_b " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(rows));
+    L.launch(kernel(dev, "pack", "pack_b"), {W, N, K, ks, P.wp}, (ks + 7) / 8, (N + 7) / 8, 1, 64);
+    const uint32_t nblk = (N + 127) / 128;
+    const uint32_t n_act = std::min(rows, *nt);  // rows are the bucket's; the gemm() path writes only *ntok of them
+    for (uint32_t off = 0; off < n_act; off += band) {
+      const uint32_t n = std::min(band, n_act - off);
+      if (opt_.trace) L.label("pack_a " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(n));
+      L.launch(kernel(dev, "pack", "pack_a"), {x + (size_t)off * ldx, n, K, ldx, ks, nt, P.xp}, (ks + 7) / 8,
+               (n + 7) / 8, 1, 64);
+      if (opt_.trace) L.label("gemm_big_p " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(n));
+      L.launch(kernel(dev, "gemm_big_bf16", "gemm_big_p"),
+               {P.wp, P.xp, N, K, nt, y + (size_t)off * ldy, ldy, 0u, 0u, one, nblk,
+                static_cast<uint16_t *>(nullptr), n, 0u},
+               nblk * ((n + 127) / 128), 1, 1, 32, 4, 1);
+    }
+  };
+
   auto hc_mix = [&](const Layer &Ly, uint32_t i, bool normed, uint32_t block) {
     const uint32_t rows = r1 - r0;
     if (!normed) L.launch(q4("p_hc_norm"), {P.R, Ly.hc_norm[i], pp, P.rr, P.nb, r0, r1}, shape_.hc, rows, 1, 256);
@@ -636,8 +667,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
     float *lr = P.lr + (size_t)r0 * lrw;
     if (rows >= 1024)
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
-           nullptr, (lr_cols + 31) / 32, nown, rows);
+      hc_down(Ly.hc_down[i], nb, shape_.hc_dim(), lr, lrw, nown, rows);
     else
       gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
            nullptr, 4, nown, rows);
