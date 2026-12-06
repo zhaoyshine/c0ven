@@ -38,12 +38,13 @@ int main() {
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t nq = Q_ATT_H / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * Q_ATT_SLOTS;
     // K and V for every position, the queries (scaled by 1/16 as the kernel takes them) and the gates.
-    std::vector<uint16_t> kh((size_t)ctx * nkv * Q_ATT_D), vh((size_t)(ctx + 1) * nkv * Q_ATT_D),
+    std::vector<uint16_t> kh((size_t)(ctx + 1) * nkv * Q_ATT_D), vh((size_t)(ctx + 1) * nkv * Q_ATT_D),
         q16((size_t)n * nq * Q_ATT_D), qt((size_t)n * Q_ATT_D * hp, 0);
     std::vector<float> Q((size_t)n * nq * 2 * Q_ATT_D);
-    for (size_t i = 0; i < kh.size(); i++)
+    for (size_t i = 0; i < (size_t)ctx * nkv * Q_ATT_D; i++)
       kh[i] = ggml_fp32_to_fp16(normal(rng) * (cs.rising ? 1.0f + 3.0f * (float)(i / (nkv * Q_ATT_D)) / ctx : 1.0f));
-    for (auto &x : vh) x = ggml_fp32_to_fp16(normal(rng));
+    for (size_t i = (size_t)ctx * nkv * Q_ATT_D; i < kh.size(); i++) kh[i] = 0x7e00;
+    for (size_t i = 0; i < (size_t)ctx * nkv * Q_ATT_D; i++) vh[i] = ggml_fp32_to_fp16(normal(rng));
     for (size_t i = (size_t)ctx * nkv * Q_ATT_D; i < vh.size(); i++) vh[i] = 0x7c00;
     for (auto &x : Q) x = normal(rng) * 2.0f;
     for (uint32_t t = 0; t < n; t++)

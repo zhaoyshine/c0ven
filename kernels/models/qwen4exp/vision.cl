@@ -5,17 +5,16 @@
 #include "builtins.h"
 #include "vision_sizes.h"
 
+#define VIT_D V_D
+#define VIT_H V_H
+#define VIT_HD V_HD
+#define VIT_HDP V_HDP
+#include "vit.h"
+
 #if V_MERGE != 2
-#error "patch_rc and the merge windows take 2 x 2 patches"
+#error "vit_patch_rc and the merge windows take 2 x 2 patches"
 #endif
 #define V_QKV_W (V_H * V_HDP)
-
-// A patch's row and column in the image, from its place in the encoder's order: each 2 x 2 window's four patches in
-// a row, windows row-major over the h/2 x w/2 grid (section 2.2). gw: the image's width in patches.
-static inline uint2 patch_rc(uint n, uint gw) {
-  const uint win = n / 4, R = win / (gw / 2), C = win % (gw / 2);
-  return (uint2)(2 * R + (n % 4) / 2, 2 * C + n % 2);
-}
 
 #define V_EMB_PATCHES 8  // patches per work-group, sharing the weights' reads
 #define V_EMB_WI 128     // work-items per work-group; each takes V_D / V_EMB_WI outputs
@@ -53,7 +52,7 @@ __kernel void v_embed(__global const uchar *pix, uint n, uint first, uint gh, ui
     }
   }
   for (uint j = 0; j < np; j++) {
-    const uint2 rc = patch_rc(first + p0 + j, gw);
+    const uint2 rc = vit_patch_rc(first + p0 + j, gw);
     // Bilinear with aligned corners; at 48 x 48 the table as it is.
     const float fy = gh > 1 ? (float)rc.x * (V_GRID - 1) / (float)(gh - 1) : 0.0f;
     const float fx = gw > 1 ? (float)rc.y * (V_GRID - 1) / (float)(gw - 1) : 0.0f;
@@ -74,19 +73,9 @@ __kernel void v_embed(__global const uchar *pix, uint n, uint first, uint gh, ui
 // out[t][i] = bf16(LayerNorm_1e-6(x[t]) * g + b), t < n. One sub-group per row: groups (n), 16 work-items.
 REQD_SG __kernel void v_norm(__global const float *x, uint n, __global const float *g, __global const float *b,
                              __global ushort *out) {
-  const uint t = get_group_id(0), lane = sg_lane();
+  const uint t = get_group_id(0);
   if (t >= n) return;
-  __global const float *xr = x + (ulong)t * V_D;
-  float s = 0.0f;
-  for (uint i = lane; i < V_D; i += 16) s += xr[i];
-  const float mean = sg_sum(s) / V_D;
-  float v = 0.0f;
-  for (uint i = lane; i < V_D; i += 16) {
-    const float d = xr[i] - mean;
-    v += d * d;
-  }
-  const float inv = 1.0f / sqrt(sg_sum(v) / V_D + V_EPS);
-  for (uint i = lane; i < V_D; i += 16) out[(ulong)t * V_D + i] = f32_to_bf16((xr[i] - mean) * inv * g[i] + b[i]);
+  vit_norm_row(x + (ulong)t * V_D, V_D, V_EPS, g, b, out + (ulong)t * V_D, (__global float *)0);
 }
 
 // y: n rows of the QKV product, 3,456 values (Q, K, V, 16 heads of 72 each), before bias. Rows are patches first ..
@@ -97,7 +86,7 @@ __kernel void v_qkv(__global const float *y, __global const float *bias, uint n,
   const uint i = get_global_id(0), t = get_global_id(1);
   if (i >= V_H * V_ROT || t >= n) return;
   const uint h = i / V_ROT, j = i % V_ROT;
-  const uint2 rc = patch_rc(first + t, gw);
+  const uint2 rc = vit_patch_rc(first + t, gw);
   const float p = (float)(j < V_SEC ? rc.x : rc.y);
   const float theta = p * pow(10000.0f, -2.0f * (float)(j % V_SEC) / (float)V_ROT);
   const float cs = cos(theta), sn = sin(theta);

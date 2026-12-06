@@ -19,7 +19,9 @@ arena to `engine_info`; version 13 the loader's threads, the n-gram table in RAM
 rates; version 19 the arena in reserved huge pages (`HUGETLB`); version 20 `engine_queue_stuck`; version 21 the
 counters of steps and rounds run while a slot reads its prompt and the timing record of the draft pass (ADR-0071);
 version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the cache's rows in `engine_info`
-(ADR-0070).
+(ADR-0070); version 24 widens per-card `engine_info` arrays to `MAX_CARDS` (8); version 25 the disk tier's files:
+`engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint` and `engine_load_checkpoint` (ADR-0083).
+Version 26 adds the page class count and disk layout key.
 """
 
 from __future__ import annotations
@@ -28,13 +30,23 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 23
+ABI_VERSION = 26
 
+MAX_CARDS = 8
 MAX_STOP = 8
 MAX_STEP_SLOTS = 8
 MAX_PROMPT_PIECES = 4
 NO_PAGE = 0xFFFFFFFF
 """In a page change: unmap the logical page and every page after it."""
+
+
+def too_many_cards_error(cards: int) -> str:
+    """Error message when more than MAX_CARDS GPUs are requested or exposed."""
+    return (
+        f"{cards} cards? The limit is {MAX_CARDS}. If you have a rig with more than {MAX_CARDS} GPUs, "
+        "you have outgrown C0ven: please go use a production-grade inference engine like vLLM or SGLang "
+        "(or narrow the cards with ZE_AFFINITY_MASK)."
+    )
 
 
 class Status(IntEnum):
@@ -115,7 +127,7 @@ class CInfo(ctypes.Structure):
         ("max_ctx", ctypes.c_uint32),
         ("experts_per_layer", ctypes.c_uint32),
         ("vocab", ctypes.c_uint32),
-        ("device_bytes", ctypes.c_uint64 * 2),
+        ("device_bytes", ctypes.c_uint64 * MAX_CARDS),
         ("arena_bytes", ctypes.c_uint64),
         ("load_seconds", ctypes.c_double),
         ("prompt_chunk", ctypes.c_uint32),
@@ -130,12 +142,14 @@ class CInfo(ctypes.Structure):
         ("ngram_in_ram", ctypes.c_uint32),
         ("loader_bytes_per_s", ctypes.c_double),
         ("ngram_read_us", ctypes.c_double),
-        ("copy_bytes_per_s", ctypes.c_double * 2),
-        ("expert_budget", ctypes.c_uint64 * 2),
+        ("copy_bytes_per_s", ctypes.c_double * MAX_CARDS),
+        ("expert_budget", ctypes.c_uint64 * MAX_CARDS),
         ("fetch_rows", ctypes.c_uint32),
         ("decode_weight", ctypes.c_uint32),
         ("ngram_cache_rows", ctypes.c_uint64),
         ("ngram_huge_bytes", ctypes.c_uint64),
+        ("page_classes", ctypes.c_uint32),
+        ("checkpoint_layout", ctypes.c_uint64),
     )
 
 

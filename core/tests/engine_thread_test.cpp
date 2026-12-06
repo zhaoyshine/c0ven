@@ -2,19 +2,22 @@
 // thread makes each call and whether two calls overlap, which the model's lists do not allow
 // (docs/adr/0077-one-thread-uses-the-cards.md). It skips on a CPU that lacks a feature of the tests' ggml build, as
 // open_engine refuses one (cpu_features_test).
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
-#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
-#include <mutex>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "api/model.h"
+#include "fake_model.h"
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "engine_api.h"
@@ -33,128 +36,18 @@ namespace {
 
 using namespace engine;
 
-struct Call {
-  std::string what;
-  uint32_t slot;
-  std::thread::id thread;
-};
-
-// Every call that does work notes itself and holds the model for a while, so a call from another thread overlaps it.
-class FakeModel : public Model {
- public:
-  explicit FakeModel(const Options &o) : opt_(o) {
-    info_.cards = 1;
-    info_.vocab = 16;
-  }
-
-  std::vector<Call> calls() {
-    std::lock_guard<std::mutex> lk(mu_);
-    return calls_;
-  }
-  void clear() {
-    std::lock_guard<std::mutex> lk(mu_);
-    calls_.clear();
-  }
-  std::atomic<bool> overlap{false};
-  std::atomic<bool> fail_reset{false};
-
-  void reset_slot(uint32_t slot) override {
-    In in(*this, "reset", slot, 200);
-    if (fail_reset) throw std::runtime_error("reset failed");
-  }
-  void set_images(uint32_t slot, const Image *, uint32_t) override { In in(*this, "images", slot); }
-  uint32_t image_tokens_max() const override { return 0; }
-  ImageShape image_shape() const override { return {}; }
-
-  std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool, bool) override {
-    In in(*this, "step", rows[0].slot, 300);
-    return std::vector<std::vector<Candidate>>(n, std::vector<Candidate>{Candidate{7, 1.0f}});
-  }
-  void commit(uint32_t, uint32_t, uint32_t) override { In in(*this, "commit", 0); }
-  void commit_runs(const CommitRun *, uint32_t) override { In in(*this, "commit", 0); }
-
-  bool drafting() const override { return false; }
-  bool dflash() const override { return false; }
-  uint32_t draft_max_default() const override { return 0; }
-  uint32_t draft_max_cap() const override { return 0; }
-  std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *, uint32_t, const std::vector<uint32_t> &,
-                                                  const uint32_t *) override {
-    return {};
-  }
-  std::vector<Candidate> mtp_draft(uint32_t, uint32_t, int32_t, uint32_t) override { return {}; }
-  std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *, uint32_t, const uint32_t *) override { return {}; }
-  std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *, uint32_t, uint32_t,
-                                                         const std::vector<uint32_t> &) override {
-    return {};
-  }
-  std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *, uint32_t, const DraftBlock *,
-                                                           uint32_t) override {
-    return {};
-  }
-  void df_context_prompt(const StepIn *, uint32_t, uint32_t) override {}
-  void draft_start(uint32_t, uint32_t) override {}
-
-  std::vector<std::vector<Candidate>> prompt_runs(const PromptRun *, uint32_t, const int32_t *, uint32_t) override {
-    throw std::logic_error("no prompt path");
-  }
-  uint32_t prompt_chunk() const override { return 0; }  // a prompt is read a token a step
-  uint32_t fetch_rows() const override { return 0; }
-  uint32_t decode_weight() const override { return 0; }
-
-  uint64_t slot_state_bytes() override { return 16; }
-  void save_slot(uint32_t slot, uint8_t *) override { In in(*this, "save", slot); }
-  void load_slot(uint32_t slot, const uint8_t *) override { In in(*this, "load", slot); }
-  void *alloc_pinned(size_t bytes) override { return new uint8_t[bytes]; }
-  void free_pinned(void *p) override { delete[] static_cast<uint8_t *>(p); }
-
-  void sleep() override { In in(*this, "sleep", 0); }
-  void wake() override { In in(*this, "wake", 0); }
-
-  uint32_t kv_pages() const override { return opt_.slots * pages_per_slot(); }
-  uint32_t pages_per_slot() const override { return opt_.max_ctx / KV_PAGE_CELLS; }
-  void set_pages(uint32_t slot, uint32_t, const uint32_t *, uint32_t) override { In in(*this, "pages", slot); }
-  void copy_cells(uint32_t, uint32_t, uint32_t) override { In in(*this, "cells", 0); }
-  void kv_need(uint32_t, uint32_t) override { In in(*this, "kv", 0); }
-  void kv_ahead() override { In in(*this, "kv", 0); }
-  void kvs_drop(uint32_t slot, uint32_t) override { In in(*this, "kv", slot); }
-
-  void note_prompt_routing(bool) override {}
-  uint32_t swap_round(uint32_t, bool) override { return 0; }
-  bool swaps_ready() const override { return true; }
-  bool swaps_settled() const override { return true; }
-
-  const LoadInfo &info() const override { return info_; }
-  const StepStats &last_stats() const override { return stats_; }
-  uint32_t experts_cached() const override { return 0; }
-  uint32_t experts_floor() const override { return 0; }
-  NgramStats ngram_stats() const override { return {}; }
-
- private:
-  struct In {
-    FakeModel &m;
-    In(FakeModel &model, const char *what, uint32_t slot, int hold_us = 50) : m(model) {
-      if (m.inside_.fetch_add(1) != 0) m.overlap = true;
-      {
-        std::lock_guard<std::mutex> lk(m.mu_);
-        m.calls_.push_back({what, slot, std::this_thread::get_id()});
-      }
-      std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
-    }
-    ~In() { m.inside_.fetch_sub(1); }
-  };
-
-  Options opt_;
-  LoadInfo info_;
-  StepStats stats_;
-  std::atomic<int> inside_{0};
-  std::mutex mu_;
-  std::vector<Call> calls_;
-};
+using test::Call;
+using test::FakeModel;
 
 FakeModel *fake = nullptr;
+uint64_t next_state_bytes = 16;
+uint32_t fake_cards = 1;
+uint64_t fake_layout = 0;
 
 std::unique_ptr<Model> open_fake(const std::string &, const Options &opt) {
-  auto m = std::make_unique<FakeModel>(opt);
+  auto m = std::make_unique<FakeModel>(opt, fake_cards);
+  m->state_bytes = next_state_bytes;
+  m->layout = fake_layout;
   fake = m.get();
   return m;
 }
@@ -316,6 +209,161 @@ void test_restore_sets_up_first() {
   engine_close(e);
 }
 
+// A page can change its physical number within its class; both file types need the same context and card layout.
+void test_disk_files_check_layout() {
+  fake_cards = 3;
+  char dir[] = "/tmp/engine-thread-test-XXXXXX";
+  EXPECT(mkdtemp(dir) != nullptr, "mkdtemp");
+  const std::string pages_file = std::string(dir) + "/pages";
+  const std::string ck_file = std::string(dir) + "/checkpoint";
+
+  {
+    engine_ctx *e = open_test_engine(1, 64, 1);
+    admit(e, 0, {1, 2, 3, 4, 5}, 1);
+    submit(e, 0, 2);
+    EXPECT(wait_plans(e, 1) == 0, "plan failed: %s", engine_last_error(e));
+    EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK, "checkpoint: %s", engine_last_error(e));
+    const uint32_t src[2] = {0, 1};
+    EXPECT(engine_save_pages(e, src, 2, pages_file.c_str()) == ENGINE_OK, "save pages: %s", engine_last_error(e));
+    EXPECT(engine_save_checkpoint(e, 0, ck_file.c_str()) == ENGINE_OK, "save ck: %s", engine_last_error(e));
+    engine_close(e);
+  }
+  // The checkpoint file's count, after magic, abi, cards, state bytes and max_ctx (CheckpointFileHead).
+  uint32_t ntokens = 0;
+  {
+    std::FILE *f = std::fopen(ck_file.c_str(), "rb");
+    EXPECT(f && std::fseek(f, 28, SEEK_SET) == 0 && std::fread(&ntokens, 4, 1, f) == 1 && ntokens > 0,
+           "checkpoint file head");
+    if (f) std::fclose(f);
+  }
+  {
+    engine_ctx *e = open_test_engine(1, 64, 1);
+    const uint32_t dst[2] = {2, 3};
+    EXPECT(engine_load_pages(e, dst, 2, pages_file.c_str()) == ENGINE_OK, "load pages: %s", engine_last_error(e));
+    EXPECT(fake->backed == 4, "kv_back saw top 4, got %u", fake->backed);
+    EXPECT(fake->page_data[2] == std::vector<uint8_t>(8, 1) && fake->page_data[3] == std::vector<uint8_t>(8, 2),
+           "loaded page bytes differ");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens + 1) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another count");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_OK, "load ck: %s", engine_last_error(e));
+    engine_close(e);
+  }
+  {
+    engine_ctx *e = open_test_engine(1, 128, 1);
+    const uint32_t dst[2] = {2, 3};
+    EXPECT(engine_load_pages(e, dst, 2, pages_file.c_str()) == ENGINE_BAD_ARGUMENT, "page file of another context");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another context");
+    engine_close(e);
+  }
+  {
+    fake_layout = 42;
+    engine_ctx *e = open_test_engine(1, 64, 1);
+    const uint32_t dst[2] = {2, 3};
+    EXPECT(engine_load_pages(e, dst, 2, pages_file.c_str()) == ENGINE_BAD_ARGUMENT, "page file of another layout");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another layout");
+    engine_close(e);
+  }
+  fake_layout = 0;
+  fake_cards = 1;
+  ::unlink(pages_file.c_str());
+  ::unlink(ck_file.c_str());
+  ::rmdir(dir);
+}
+
+// While engine_save_checkpoint writes unlocked, drop, checkpoint and sleep return ENGINE_BUSY without racing.
+void test_checkpoint_busy_blocks_drop_and_sleep() {
+  char dir[] = "/tmp/engine-thread-fifo-XXXXXX";
+  EXPECT(mkdtemp(dir) != nullptr, "mkdtemp");
+  const std::string fifo = std::string(dir) + "/ck.fifo";
+  EXPECT(::mkfifo(fifo.c_str(), 0600) == 0, "mkfifo");
+
+  next_state_bytes = 2ull << 20;
+  engine_ctx *e = open_test_engine(1, 64, 1);
+  next_state_bytes = 16;
+  admit(e, 0, {1, 2, 3, 4}, 1);
+  submit(e, 0, 1);
+  EXPECT(wait_plans(e, 1) == 0, "plan failed: %s", engine_last_error(e));
+  EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK, "checkpoint: %s", engine_last_error(e));
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+
+  const int rfd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+  EXPECT(rfd >= 0, "open fifo read");
+  engine_status save_status = ENGINE_ERROR;
+  std::thread writer([&] { save_status = engine_save_checkpoint(e, 0, fifo.c_str()); });
+
+  bool started = false;
+  for (int i = 0; i < 500; i++) {
+    struct pollfd pfd{rfd, POLLIN, 0};
+    if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLIN)) {
+      started = true;
+      break;
+    }
+  }
+  EXPECT(started, "writer did not open the fifo");
+  EXPECT(engine_drop(e, 0) == ENGINE_BUSY, "drop while saving");
+  EXPECT(engine_sleep(e) == ENGINE_BUSY, "sleep while saving");
+
+  std::vector<uint8_t> sink(65536);
+  for (;;) {
+    struct pollfd pfd{rfd, POLLIN, 0};
+    EXPECT(::poll(&pfd, 1, 5000) > 0, "fifo reader timed out");
+    const ssize_t k = ::read(rfd, sink.data(), sink.size());
+    if (k == 0) break;
+    EXPECT(k > 0 || errno == EAGAIN, "fifo read failed");
+  }
+  writer.join();
+  ::close(rfd);
+  EXPECT(save_status == ENGINE_OK, "save_checkpoint: %s", engine_last_error(e));
+  EXPECT(engine_drop(e, 0) == ENGINE_OK, "drop after save: %s", engine_last_error(e));
+  EXPECT(engine_sleep(e) == ENGINE_OK, "sleep after save: %s", engine_last_error(e));
+  engine_close(e);
+  ::unlink(fifo.c_str());
+  ::rmdir(dir);
+}
+
+// Exceeding ENGINE_MAX_CARDS fails loudly with the card-limit message, and up to ENGINE_MAX_CARDS cards carry all
+// per-card fields across open, sleep and wake.
+void test_multi_card_abi() {
+  engine_config c{};
+  c.model_path = "fake";
+  c.slots = 1;
+  c.max_ctx = 64;
+  c.max_cards = ENGINE_MAX_CARDS + 1;
+  engine_ctx *e = nullptr;
+  EXPECT(open_engine(&c, nullptr, &e, open_fake) == ENGINE_BAD_ARGUMENT, "over max_cards did not fail");
+  const std::string err = engine_last_error(nullptr);
+  EXPECT(err.find("vLLM") != std::string::npos && err.find("SGLang") != std::string::npos &&
+             err.find("ZE_AFFINITY_MASK") != std::string::npos,
+         "unexpected max_cards error: %s", err.c_str());
+
+  c.max_cards = ENGINE_MAX_CARDS;
+  fake_cards = ENGINE_MAX_CARDS + 1;
+  EXPECT(open_engine(&c, nullptr, &e, open_fake) == ENGINE_ERROR, "model over max_cards did not fail");
+  EXPECT(std::string(engine_last_error(nullptr)).find("vLLM") != std::string::npos, "unexpected model error: %s",
+         engine_last_error(nullptr));
+
+  fake_cards = ENGINE_MAX_CARDS;
+  engine_info info{};
+  EXPECT(open_engine(&c, &info, &e, open_fake) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
+  EXPECT(info.api_version == ENGINE_API_VERSION && info.cards == ENGINE_MAX_CARDS, "info cards=%u", info.cards);
+  for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
+    EXPECT(info.device_bytes[i] == (uint64_t)(i + 1) * 1024, "device_bytes[%u]", i);
+    EXPECT(info.expert_budget[i] == (uint64_t)(i + 1) * 2048, "expert_budget[%u]", i);
+    EXPECT(info.copy_bytes_per_s[i] == (double)(i + 1) * 1e9, "copy_bytes_per_s[%u]", i);
+  }
+  EXPECT(engine_sleep(e) == ENGINE_OK, "sleep: %s", engine_last_error(e));
+  engine_info woke{};
+  EXPECT(engine_wake(e, &woke) == ENGINE_OK, "wake: %s", engine_last_error(e));
+  for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
+    EXPECT(woke.device_bytes[i] == (uint64_t)(i + 1) * 1024, "wake device_bytes[%u]", i);
+    EXPECT(woke.expert_budget[i] == (uint64_t)(i + 1) * 2048, "wake expert_budget[%u]", i);
+  }
+  engine_close(e);
+  fake_cards = 1;
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +375,9 @@ int main() {
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();
+  test_disk_files_check_layout();
+  test_checkpoint_busy_blocks_drop_and_sleep();
+  test_multi_card_abi();
   std::printf("engine_thread_test: ok\n");
   return 0;
 }

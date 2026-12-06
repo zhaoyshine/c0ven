@@ -100,6 +100,22 @@ class ModelMemory:
     hit_curve: tuple[tuple[float, float], ...] = ()
     """A routing profile's hit curve: (share of a layer's experts, hottest first; share of routings they serve), both
     rising, from 0 to 1 between the points given; empty: no profile."""
+    groups: tuple[tuple[int, ...], ...] = ()
+    """For grouped multi-card layouts: each group's physical card indices; empty for one uniform group."""
+    group_layers: tuple[tuple[int, int], ...] = ()
+    """For grouped multi-card layouts: each group's [l0, l1) layer range."""
+    card_draft: tuple[int, ...] = ()
+    """Per-card draft weights when groups differ; empty: all hold `draft_per_card`."""
+    card_working: tuple[int, ...] = ()
+    """Per-card base working memory when groups differ; empty: all hold `working_per_card`."""
+    card_working_of: Callable[[PlanOptions, int], tuple[int, ...]] | None = None
+    """Per-card option-dependent working memory when groups differ; None: use `working_of`."""
+    card_reserve_of: Callable[[PlanOptions], tuple[int, ...]] | None = None
+    """Per-card reserve per sequence when groups differ; None: use `reserve_per_sequence`."""
+    card_staging_per_uncached: tuple[int, ...] = ()
+    """Per-card prompt staging per uncached expert when groups differ; empty: all hold `staging_per_uncached`."""
+    page_classes: int = 0
+    """KV page pool classes (1 or 2 for grouped layouts); 0: equal to `cards`."""
 
     def __post_init__(self) -> None:
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -108,6 +124,8 @@ class ModelMemory:
             raise ValueError(f"{len(self.layer_expert_bytes)} expert sizes for {self.layers} layers")
         if (self.layer_expert_bytes or self.ssd_tier) and not 0 < self.layers <= self.experts:
             raise ValueError(f"{self.experts} experts for {self.layers} layers: each layer needs at least one")
+        if self.groups and len(self.groups) != len(self.group_layers):
+            raise ValueError(f"{len(self.groups)} groups for {len(self.group_layers)} layer ranges")
 
     @property
     def weights(self) -> tuple[int, ...]:
@@ -126,6 +144,8 @@ class PlanOptions:
     usable_vram: int | None = None
     """The smallest card's memory, bytes, as Level Zero reports it, or the mock card's (api/mock.py) where no card is
     read. None: not known, which `plan` refuses."""
+    card_vram: tuple[int, ...] = ()
+    """Per-card usable memory, bytes, when cards differ in size; empty: every card has `usable_vram`."""
     draft: bool = True
     """The draft layer is loaded, and takes its share of each card."""
     working_per_card: int | None = None
@@ -427,8 +447,8 @@ def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
         (
             f"{model.resolve()} {st.st_size} {st.st_mtime_ns}",
             version,
-            f"cards={o.cards} vram={o.usable_vram} slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} "
-            f"prefix_pages={o.cached_prefix_pages}",
+            f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
+            f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",
             more,
         )
     )
@@ -612,17 +632,34 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     vram = o.usable_vram
     if vram is None:
         raise PlanError("no card was read and --card-memory is not set")
-    draft = m.draft_per_card if o.draft else 0
+    vrams = o.card_vram if len(o.card_vram) == m.cards else (vram,) * m.cards
+    vram = min(vrams)
+    drafts = m.card_draft if (o.draft and m.card_draft) else ((m.draft_per_card if o.draft else 0),) * m.cards
+    draft = max(drafts)
     pages_per_slot = -(-o.context // PAGE_CELLS)
     pages = -(-o.kv_tokens // PAGE_CELLS) if o.kv_tokens else o.slots * pages_per_slot + o.cached_prefix_pages
     if o.working_per_card is not None:
-        working = o.working_per_card
+        workings = (o.working_per_card,) * m.cards
+    elif m.card_working_of is not None:
+        base_working = m.card_working or (m.working_per_card,) * m.cards
+        workings = tuple(b + a for b, a in zip(base_working, m.card_working_of(o, pages * PAGE_CELLS), strict=True))
     else:
-        working = m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
+        w_one = m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
+        workings = (w_one,) * m.cards
+    working = max(workings)
     weights = m.weights
-    per_sequence = reserve_per_sequence(m, o.context)
-    reserve = o.slots * per_sequence
-    card_free = tuple(vram - w - draft - working - reserve - m.prompt_staging_per_card for w in weights)
+    if m.card_reserve_of is not None:
+        per_seqs = m.card_reserve_of(o)
+        per_sequence = max(per_seqs)
+        reserves = tuple(o.slots * r for r in per_seqs)
+    else:
+        per_sequence = reserve_per_sequence(m, o.context)
+        reserves = (o.slots * per_sequence,) * m.cards
+    reserve = max(reserves)
+    card_free = tuple(
+        v - w - d - wk - r - m.prompt_staging_per_card
+        for v, w, d, wk, r in zip(vrams, weights, drafts, workings, reserves, strict=True)
+    )
     free = min(card_free)
     if free < 0:
         staging = f", prompt staging {m.prompt_staging_per_card / GIB:.2f}" if m.prompt_staging_per_card else ""
@@ -643,6 +680,29 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         on_cards, tiers = _layer_experts(m, o, card_free, streamed + checkpoints)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)
+    elif m.groups:
+        in_layer = m.experts // m.layers
+        cached = 0
+        for devs, (l0, l1) in zip(m.groups, m.group_layers, strict=True):
+            nl = l1 - l0
+            w_g = len(devs)
+            g_free = min(card_free[d] for d in devs)
+            share = -(-m.expert_bytes // w_g)
+            stage = m.card_staging_per_uncached[devs[0]] if m.card_staging_per_uncached else m.staging_per_uncached
+            if g_free >= in_layer * share * nl:
+                per_l = in_layer
+            elif g_free < in_layer * stage:
+                raise PlanError(
+                    f"the cards are {in_layer * stage - g_free:,} B short of the prompt path's staging: "
+                    f"{in_layer * stage / GIB:.2f} GiB with no expert cached, and {g_free / GIB:.2f} GiB is free."
+                )
+            elif share * nl <= stage:
+                per_l = 0
+            else:
+                per_l = min(in_layer, (g_free - in_layer * stage) // (share * nl - stage))
+            cached += per_l * nl
+            staging_per_card = max(staging_per_card, (in_layer - per_l) * stage)
+        arena = (m.experts - cached) * m.expert_bytes
     else:
         share = -(-m.expert_bytes // m.cards)
         stage = m.staging_per_uncached

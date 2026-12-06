@@ -1,8 +1,5 @@
-// The draft (MTP) layer (docs/spec/MODEL_IO.md, section 3; docs/spec/STRATA_DECODE.md, section 2; its BF16 tensors:
-// docs/MODEL_FILES.md, "The MTP layer"). Cell i pairs the main model's final residual at i with the token at i + 1
-// and predicts the token at i + 2. Split as a main attention layer is (docs/DESIGN.md, section 5); all 512 experts
-// sit on the cards in IQ4_NL, so a draft never waits for the CPU. It attends to its last 2,051 cells (Strata: 32,768),
-// which changes only drafts. No reference runs it: acceptance checks it (docs/measurements/MEASUREMENTS.md#2026-10-16-draft-rounds).
+// The raw MTP layer: weights, per-slot KV and recorded lists for catch-up and chained proposals.
+// Cell i pairs the target's final residual at i with the token at i + 1 to predict the token at i + 2.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -114,40 +111,24 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
   return v;
 }
 
-uint32_t mtp_expert_count(const std::string &dir, uint32_t embd) {
-  const std::string path = dir + "/mtp.layers.0.mlp.gate.weight";  // the router: a BF16 row of embd for each expert
-  struct stat st {};
-  if (::stat(path.c_str(), &st) != 0) throw std::runtime_error("cannot open the MTP tensor " + path);
-  const uint64_t row = (uint64_t)embd * 2;
-  const uint64_t n = (uint64_t)st.st_size / row;
-  if ((uint64_t)st.st_size % row || !experts_built((uint32_t)n))
-    throw std::runtime_error("the MTP layer's router has " + std::to_string((uint64_t)st.st_size) +
-                             " bytes: not rows of " + std::to_string(embd) + " values for an expert count with kernels");
-  return (uint32_t)n;
-}
-
-uint64_t Model::mtp_bytes() const {
-  // Per card: each expert's half, IQ4_NL (18 bytes per 32 values), gate, up and down.
-  const uint64_t ff = shape_.ff / ncards_;
-  return (uint64_t)mtp_experts_ * (2 * align256(ff * (shape_.embd / 32) * 18) + align256(shape_.embd * (ff / 32) * 18));
-}
-
 void Model::load_mtp(Card &card) {
-  const std::string dir = opt_.mtp_dir;
-  mtp_type_ = QT_IQ4_NL;
+  const std::string dir = opt_.draft_dir;
+  const auto &s = *mtp_shape_;
+  const auto &split = mtp_split_;
   card.mtp = std::make_unique<MtpCard>();
   MtpCard &M = *card.mtp;
-  const uint32_t c = card.c, C = ncards_, E = shape_.embd, ff = card.ff, f0 = c * ff;
-  const uint32_t q0 = c * card.nq, kv0 = c * card.nkv;
+  const uint32_t c = card.c, C = card.C, E = s.target.embd, ff = split.ff, f0 = c * ff;
+  const uint32_t q0 = c * split.nq, kv0 = c * split.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
-  auto tensor = [&](const std::string &n, size_t el) { return mtp_tensor(dir, n, el); };
+  auto tensor = [&](const std::string &n) { return mtp_tensor(dir, n, s.elements.at(n)); };
   // Every norm weight here takes +1, as llama.cpp's converter does for the main layers but the DeltaNet's
   // (conversion/qwen.py, Qwen3NextModel.modify_tensors).
-  auto norm = [&](const std::string &n, size_t el, float add) {
-    auto h = tensor(n, el);
+  auto norm = [&](const std::string &n) {
+    auto h = tensor(n);
+    const size_t el = h.size();
     std::vector<float> f(el);
-    for (size_t i = 0; i < el; i++) f[i] = bf16f(h[i]) + add;
+    for (size_t i = 0; i < el; i++) f[i] = bf16f(h[i]) + 1.0f;
     return devf(f);
   };
   auto rows = [&](const std::vector<uint16_t> &w, size_t K, size_t r0, size_t n) {
@@ -160,69 +141,63 @@ void Model::load_mtp(Card &card) {
   };
   // The up projection's rows, value-major (row 4 i + s), as the main layers'.
   auto up_rows = [&](const std::vector<uint16_t> &w) {
-    const uint32_t hc = shape_.hc, lr = shape_.hc_lr;
+    const uint32_t hc = s.target.hc, lr = s.hc_lr;
     std::vector<uint16_t> v(w.size());
-    for (uint32_t s = 0; s < hc; s++)
+    for (uint32_t stream = 0; stream < hc; stream++)
       for (uint32_t i = 0; i < E; i++)
-        std::memcpy(&v[((size_t)i * hc + s) * lr], &w[((size_t)s * E + i) * lr], lr * 2);
+        std::memcpy(&v[((size_t)i * hc + stream) * lr], &w[((size_t)stream * E + i) * lr], lr * 2);
     return v;
   };
 
-  M.ge = norm("mtp.pre_fc_norm_embedding.weight", E, 1.0f);
-  M.gh = norm("mtp.pre_fc_norm_hidden.weight", shape_.hc_dim(), 1.0f);
-  M.fc_e = dev16(tensor("mtp.fc_embedding.weight", (size_t)E * E));
-  M.fc_h = dev16(tensor("mtp.fc_hidden.weight", (size_t)E * E));
+  M.ge = norm("mtp.pre_fc_norm_embedding.weight");
+  M.gh = norm("mtp.pre_fc_norm_hidden.weight");
+  M.fc_e = dev16(tensor("mtp.fc_embedding.weight"));
+  M.fc_h = dev16(tensor("mtp.fc_hidden.weight"));
   const char *hcn[2] = {"mtp.layers.0.attn_hyper_connection.", "mtp.layers.0.mlp_hyper_connection."};
   for (int i = 0; i < 2; i++) {
     std::string p = hcn[i];
-    M.hc_norm[i] = norm(p + "hc_norm.weight", shape_.hc_dim(), 1.0f);
-    auto down = tensor(p + "input_mix_weight_down.weight", (size_t)shape_.hc_lr * shape_.hc_dim());
-    auto inj = tensor(p + "block_inject_weight.weight", (size_t)shape_.hc * shape_.hc_dim());
+    M.hc_norm[i] = norm(p + "hc_norm.weight");
+    auto down = tensor(p + "input_mix_weight_down.weight");
+    auto inj = tensor(p + "block_inject_weight.weight");
     down.insert(down.end(), inj.begin(), inj.end());
     M.hc_down[i] = dev16(down);
-    M.hc_up[i] = dev16(up_rows(tensor(p + "input_mix_weight_up.weight", (size_t)shape_.hc_dim() * shape_.hc_lr)));
+    M.hc_up[i] = dev16(up_rows(tensor(p + "input_mix_weight_up.weight")));
   }
-  M.q = dev16(rows(tensor("mtp.layers.0.self_attn.q_proj.weight", (size_t)shape_.att_h * 2 * shape_.att_key * E), E,
-                   (size_t)2 * shape_.att_key * q0, (size_t)2 * shape_.att_key * card.nq));
-  M.k = dev16(rows(tensor("mtp.layers.0.self_attn.k_proj.weight", (size_t)shape_.att_kv * shape_.att_key * E), E,
-                   (size_t)shape_.att_key * kv0, (size_t)shape_.att_key * card.nkv));
-  M.v = dev16(rows(tensor("mtp.layers.0.self_attn.v_proj.weight", (size_t)shape_.att_kv * shape_.att_key * E), E,
-                   (size_t)shape_.att_key * kv0, (size_t)shape_.att_key * card.nkv));
-  M.o = dev16(cols(tensor("mtp.layers.0.self_attn.o_proj.weight", (size_t)E * shape_.att_h * shape_.att_key), E,
-                   shape_.att_h * shape_.att_key,
-                   (size_t)shape_.att_key * q0, (size_t)shape_.att_key * card.nq));
-  M.qn = norm("mtp.layers.0.self_attn.q_norm.weight", shape_.att_key, 1.0f);
-  M.kn = norm("mtp.layers.0.self_attn.k_norm.weight", shape_.att_key, 1.0f);
+  M.q = dev16(rows(tensor("mtp.layers.0.self_attn.q_proj.weight"), E,
+                   (size_t)2 * s.head_dim * q0, (size_t)2 * s.head_dim * split.nq));
+  M.k = dev16(rows(tensor("mtp.layers.0.self_attn.k_proj.weight"), E,
+                   (size_t)s.head_dim * kv0, (size_t)s.head_dim * split.nkv));
+  M.v = dev16(rows(tensor("mtp.layers.0.self_attn.v_proj.weight"), E,
+                   (size_t)s.head_dim * kv0, (size_t)s.head_dim * split.nkv));
+  M.o = dev16(cols(tensor("mtp.layers.0.self_attn.o_proj.weight"), E,
+                   s.heads * s.head_dim,
+                   (size_t)s.head_dim * q0, (size_t)s.head_dim * split.nq));
+  M.qn = norm("mtp.layers.0.self_attn.q_norm.weight");
+  M.kn = norm("mtp.layers.0.self_attn.k_norm.weight");
   {
-    auto r = tensor("mtp.layers.0.mlp.gate.weight", (size_t)mtp_experts_ * E);
-    auto g = tensor("mtp.layers.0.mlp.shared_expert_gate.weight", E);
+    auto r = tensor("mtp.layers.0.mlp.gate.weight");
+    auto g = tensor("mtp.layers.0.mlp.shared_expert_gate.weight");
     r.insert(r.end(), g.begin(), g.end());
     M.router = dev16(r);
   }
-  M.sh_gate = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.gate_proj.weight", (size_t)shape_.ff * E), E, f0, ff));
-  M.sh_up = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.up_proj.weight", (size_t)shape_.ff * E), E, f0, ff));
-  M.sh_down = dev16(cols(tensor("mtp.layers.0.mlp.shared_expert.down_proj.weight", (size_t)E * shape_.ff), E, shape_.ff, f0, ff));
-  M.mx_norm = norm("mtp.hyper_connection_mixer.hc_norm.weight", shape_.hc_dim(), 1.0f);
-  M.mx_down = dev16(tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight",
-                           (size_t)shape_.hc_lr * shape_.hc_dim()));
-  M.mx_up = dev16(up_rows(tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight",
-                                 (size_t)shape_.hc_dim() * shape_.hc_lr)));
+  M.sh_gate = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.gate_proj.weight"), E, f0, ff));
+  M.sh_up = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.up_proj.weight"), E, f0, ff));
+  M.sh_down = dev16(cols(tensor("mtp.layers.0.mlp.shared_expert.down_proj.weight"), E, s.ff, f0, ff));
+  M.mx_norm = norm("mtp.hyper_connection_mixer.hc_norm.weight");
+  M.mx_down = dev16(tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight"));
+  M.mx_up = dev16(up_rows(tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight")));
 
-  // The experts: this card's half of each, quantised to mtp_type_, in the runs layout of the main cache's slots.
+  // Each routed expert shares the main cache's runs layout.
   {
-    const uint32_t qt = mtp_type_;
+    const uint32_t qt = s.expert_type;
     const uint32_t qk = quant_block_values(qt);
-    const uint64_t gb = runs_bytes(qt, (uint64_t)ff * (E / qk)), db = runs_bytes(qt, (uint64_t)E * (ff / qk));
-    M.up_off = align256(gb);
-    M.down_off = 2 * M.up_off;
-    M.slot_bytes = M.down_off + align256(db);
-    M.cache = upload<uint8_t>(card, nullptr, (uint64_t)mtp_experts_ * M.slot_bytes);
-    std::vector<int32_t> map(mtp_experts_);
-    for (uint32_t e = 0; e < mtp_experts_; e++) map[e] = (int32_t)e;
-    M.slot_map = upload<int32_t>(card, map.data(), mtp_experts_ * 4);
+    M.cache = upload<uint8_t>(card, nullptr, (uint64_t)s.experts * split.slot_bytes);
+    std::vector<int32_t> map(s.experts);
+    for (uint32_t e = 0; e < s.experts; e++) map[e] = (int32_t)e;
+    M.slot_map = upload<int32_t>(card, map.data(), s.experts * 4);
     const uint32_t batch = 32;
-    const uint64_t payload = (uint64_t)mtp_experts_ * M.slot_bytes;
-    std::vector<uint8_t> buf((size_t)batch * M.slot_bytes);
+    const uint64_t payload = (uint64_t)s.experts * split.slot_bytes;
+    std::vector<uint8_t> buf((size_t)batch * split.slot_bytes);
 
     // Quantising is slow (docs/measurements/MEASUREMENTS.md#2026-10-16-load-phases), so the result can be kept in
     // ENGINE_CACHE_DIR, one file per card. A file that does not match is ignored and written again.
@@ -233,8 +208,8 @@ void Model::load_mtp(Card &card) {
     if (cache_env && *cache_env) {
       const std::string what = "mtp-experts qt=" + std::to_string(qt) + " cards=" + std::to_string(C) +
                                " card=" + std::to_string(c) + " ff=" + std::to_string(ff) + " slot=" +
-                               std::to_string(M.slot_bytes) + " up=" + std::to_string(M.up_off) +
-                               " down=" + std::to_string(M.down_off) + " experts=" + std::to_string(mtp_experts_);
+                               std::to_string(split.slot_bytes) + " up=" + std::to_string(split.up_off) +
+                               " down=" + std::to_string(split.down_off) + " experts=" + std::to_string(s.experts);
       key = cache_key(dir, what);
       char name[64];
       std::snprintf(name, sizeof name, "/mtp-experts-%016llx-card%u.bin", (unsigned long long)key, c);
@@ -248,11 +223,11 @@ void Model::load_mtp(Card &card) {
         bool ok = read_all(fd, &h, sizeof h) && std::memcmp(h.magic, CACHE_MAGIC, 8) == 0 && h.key == key &&
                   h.payload_bytes == payload;
         uint64_t hash = fnv(nullptr, 0);
-        for (uint32_t e0 = 0; ok && e0 < mtp_experts_; e0 += batch) {
+        for (uint32_t e0 = 0; ok && e0 < s.experts; e0 += batch) {
           ok = read_all(fd, buf.data(), buf.size());
           if (!ok) break;
           hash = fnv(buf.data(), buf.size(), hash);
-          card.up->copy(M.cache + (uint64_t)e0 * M.slot_bytes, buf.data(), (uint64_t)batch * M.slot_bytes);
+          card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
           card.up->synchronize();
         }
         ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -264,8 +239,8 @@ void Model::load_mtp(Card &card) {
       }
     }
     if (!cached) {
-      auto gu = tensor("mtp.layers.0.mlp.experts.gate_up_proj", (size_t)mtp_experts_ * 2 * shape_.ff * E);
-      auto dn = tensor("mtp.layers.0.mlp.experts.down_proj", (size_t)mtp_experts_ * E * shape_.ff);
+      auto gu = tensor("mtp.layers.0.mlp.experts.gate_up_proj");
+      auto dn = tensor("mtp.layers.0.mlp.experts.down_proj");
       const size_t grow = ggml_row_size((ggml_type)qt, E), drow = ggml_row_size((ggml_type)qt, ff);
       // Written to a temporary file and renamed into place once complete, so a reader never sees half a file.
       std::string tmp = cache_path.empty() ? "" : cache_path + ".tmp." + std::to_string(::getpid());
@@ -276,27 +251,27 @@ void Model::load_mtp(Card &card) {
       head.payload_bytes = payload;
       head.payload_hash = fnv(nullptr, 0);
       bool writing = out >= 0 && write_all(out, &head, sizeof head);
-      for (uint32_t e0 = 0; e0 < mtp_experts_; e0 += batch) {
+      for (uint32_t e0 = 0; e0 < s.experts; e0 += batch) {
         pool_->run(batch, [&](uint64_t i) {
           const uint32_t e = e0 + (uint32_t)i;
           std::vector<float> f((size_t)std::max(ff, E) * E);
           std::vector<uint8_t> q((size_t)std::max<size_t>(ff * grow, E * drow));
-          uint8_t *slot = buf.data() + i * M.slot_bytes;
-          // gate: rows f0.. of the first 640, up: rows f0.. of the second 640 (gate_up_proj is [gate; up]).
+          uint8_t *slot = buf.data() + i * split.slot_bytes;
+          // gate_up_proj holds [gate; up], each split by rows.
           for (int which = 0; which < 2; which++) {
-            const uint16_t *src = &gu[((size_t)e * 2 * shape_.ff + (size_t)which * shape_.ff + f0) * E];
+            const uint16_t *src = &gu[((size_t)e * 2 * s.ff + (size_t)which * s.ff + f0) * E];
             for (size_t j = 0; j < (size_t)ff * E; j++) f[j] = bf16f(src[j]);
             ggml_quantize_chunk((ggml_type)qt, f.data(), q.data(), 0, ff, E, nullptr);
-            to_runs(qt, {{q.data(), grow, 0, ff, 0, E / qk}}, slot + (which ? M.up_off : 0));
+            to_runs(qt, {{q.data(), grow, 0, ff, 0, E / qk}}, slot + (which ? split.up_off : 0));
           }
-          // down: this card's ff inputs of each of the 2,560 rows.
-          const uint16_t *src = &dn[(size_t)e * E * shape_.ff];
+          // Down splits by columns.
+          const uint16_t *src = &dn[(size_t)e * E * s.ff];
           for (size_t r = 0; r < E; r++)
-            for (size_t j = 0; j < ff; j++) f[r * ff + j] = bf16f(src[r * shape_.ff + f0 + j]);
+            for (size_t j = 0; j < ff; j++) f[r * ff + j] = bf16f(src[r * s.ff + f0 + j]);
           ggml_quantize_chunk((ggml_type)qt, f.data(), q.data(), 0, E, ff, nullptr);
-          to_runs(qt, {{q.data(), drow, 0, E, 0, ff / qk}}, slot + M.down_off);
+          to_runs(qt, {{q.data(), drow, 0, E, 0, ff / qk}}, slot + split.down_off);
         });
-        card.up->copy(M.cache + (uint64_t)e0 * M.slot_bytes, buf.data(), (uint64_t)batch * M.slot_bytes);
+        card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
         card.up->synchronize();
         if (writing) {
           head.payload_hash = fnv(buf.data(), buf.size(), head.payload_hash);
@@ -316,42 +291,45 @@ void Model::load_mtp(Card &card) {
       }
     }
   }
-  M.kv_stride = (uint64_t)opt_.max_ctx * card.nkv * shape_.kv_head_bytes();
+  M.kv_stride = (uint64_t)opt_.max_ctx * split.kv_cell_bytes;
   M.kc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
   M.vc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  M.R = fbuf(shape_.hc_dim());
+  M.R = fbuf(s.hc_dim());
   M.e = fbuf(E);
   M.en = fbuf(E);
-  M.hn = fbuf(shape_.hc_dim());
-  M.hs = fbuf(shape_.hc_dim());
+  M.hn = fbuf(s.hc_dim());
+  M.hs = fbuf(s.hc_dim());
   M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
+  M.first_host.assign(opt_.slots, 0);
+  card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
   M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   {
-    std::vector<uint32_t> n(shape_.hc * W + 1);
+    std::vector<uint32_t> n(s.target.hc * W + 1);
     for (uint32_t i = 0; i < n.size(); i++) n[i] = i;
     M.counts = upload<uint32_t>(card, n.data(), n.size() * 4);
   }
-  (void)C;
 }
 
 // One MTP pass of W rows: catch-up (hidden from the main model's final residuals of the last decode step, card.R row
-// pad's 4-bit field r for row r) or, with chain, one draft step (hidden from that row of the MTP's own residual R before
+// from the source map) or, with chain, one draft step (hidden from that row of the MTP's own residual R before
 // it). Every row writes its cell; the plan's first Wr rows (mrest_) then run the rest of the layer and the head. Wr 0
 // writes cells only. Each row's cell is written before any row attends, so the rows may come in any order.
 void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   MtpCard &M = *card.mtp;
-  auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  const auto &s = *mtp_shape_;
+  const auto &split = mtp_split_;
+  auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_, E = shape_.embd;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(mtp_module_, W), name); };  // built for mtp_experts_
+  const uint32_t c = card.c, C = card.C, E = s.target.embd;
+  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(card.dev, rows_module(s.module, W), name); };
   // The kernels read the plans from the card's copies, as the decode step's do.
   const StepPlan *pl = M.plan, *pr = Wr < W ? M.rest : M.plan;
   const uint32_t *nrows = &M.plan->nrows, *nrest = &pr->nrows;
-  const float one = 1.0f, quarter = 1.0f / (float)shape_.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
+  const float one = 1.0f, quarter = 1.0f / (float)s.target.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
   const uint32_t zero = 0, mode_silu = 1, from_pad = 1;
   L.copy(M.plan, mplan_, sizeof(StepPlan));
   if (pr != pl) L.copy(M.rest, mrest_, sizeof(StepPlan));
@@ -366,14 +344,14 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto to_bf16 = [&](const float *x, uint32_t K, const uint32_t *ntok, uint16_t *xb, uint32_t width) {
     L.launch(common("to_bf16_rows"), {x, K, K, ntok, xb}, K / 64, width, 1, 64);
   };
-  const uint32_t lw = shape_.hc_lr + shape_.hc, post = shape_.hc_lr;
+  const uint32_t lw = s.hc_lr + s.target.hc, post = s.hc_lr;
   // The hyper-connection mix into card.x, its a8 card.xa8 and its bf16 card.xbf16, as the decode step's hc_mix.
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, uint32_t down_rows,
                     const StepPlan *p, uint32_t w) {
-    L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, shape_.hc, w, 1, 256);
-    L.launch(common("mv_xmx_bf16"), {down, down_rows, shape_.hc_dim(), shape_.hc_dim(), card.xb16, &p->nrows, lri,
+    L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, s.target.hc, w, 1, 256);
+    L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
                                      lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, shape_.hc_dim() / 128, 1, 1,
+    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, s.hc_dim() / 128, 1, 1,
              128);
   };
   const uint32_t rows_apart = STEP_MAX_ROWS;
@@ -388,67 +366,67 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   bf16mv(M.fc_e, E, E, card.xbf16, nrows, M.e);
   L.launch(q4("mtp_norm_h"), {chain ? M.R : card.R, M.gh, from_pad, pl, M.hn}, W, 1, 1, 256);
   // fc_hidden takes each of the 4 streams: the streams as rows of E, 8 to a read of the weights.
-  const uint32_t stream_rows = shape_.hc * W;
+  const uint32_t stream_rows = s.target.hc * W;
   to_bf16(M.hn, E, M.counts + stream_rows, card.xb16, stream_rows);
   for (uint32_t r0 = 0; r0 < stream_rows; r0 += 8)
     bf16mv(M.fc_h, E, E, card.xb16 + (size_t)r0 * E, M.counts + std::min(8u, stream_rows - r0), M.hs + (size_t)r0 * E);
-  L.launch(q4("mtp_sum"), {M.hs, M.e, pl, M.R}, shape_.hc_dim() / 64, W, 1, 64);
+  L.launch(q4("mtp_sum"), {M.hs, M.e, pl, M.R}, s.hc_dim() / 64, W, 1, 64);
   // Attention, densely over its own cells: every row's K and V into its cell, then the rest's rows attend.
   hc_mix(M.hc_norm[0], M.hc_down[0], M.hc_up[0], card.inj[0], lw, pl, W);
-  bf16mv(M.q, card.nq * 2 * shape_.att_key, E, card.xbf16, nrows, card.Q);
-  bf16mv(M.k, card.nkv * shape_.att_key, E, card.xbf16, nrows, card.Kt);
-  bf16mv(M.v, card.nkv * shape_.att_key, E, card.xbf16, nrows, card.Vt);
+  bf16mv(M.q, split.nq * 2 * s.head_dim, E, card.xbf16, nrows, card.Q);
+  bf16mv(M.k, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Kt);
+  bf16mv(M.v, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Vt);
   // The draft layer's KV is not paged: no table, and each slot's own run of pages (layout.h).
   const uint32_t *no_table = nullptr, mnpp = opt_.max_ctx / KV_PAGE_CELLS;
   const uint8_t *no_kv = nullptr;  // the draft layer's KV is not streamed
   // No YaRN: the layer attends only over the window's own cells, far inside the trained distances (ADR-0073).
-  L.launch(q4("attn_prep"), {card.Q, card.Kt, card.Vt, M.qn, M.kn, card.nq, card.nkv, M.kc, M.vc, no_table, mnpp, pl,
+  L.launch(q4("attn_prep"), {card.Q, card.Kt, card.Vt, M.qn, M.kn, split.nq, split.nkv, M.kc, M.vc, no_table, mnpp, pl,
                              rope_, no_kv, no_kv, no_table, 1.0f, yarn_low_, yarn_high_},
-             card.nq + card.nkv, W, 1, shape_.att_key);
+             split.nq + split.nkv, W, 1, s.head_dim);
   if (Wr > 0) {
     L.launch(q4("mtp_cells"), {M.first, pr, card.cells, card.ncells}, Wr, 1, 1, 256);
-    L.launch(q4("attn_split"), {card.Q, M.kc, M.vc, no_table, mnpp, card.nq, card.nkv, card.cells, card.ncells, pr,
-                                card.att, no_table}, card.nkv, Wr, shape_.att_splits(), shape_.att_key);
+    L.launch(q4("attn_split"), {card.Q, M.kc, M.vc, no_table, mnpp, split.nq, split.nkv, card.cells, card.ncells, pr,
+                                card.att, no_table}, split.nkv, Wr, s.att_splits, s.head_dim);
     uint8_t *no_a8 = nullptr;
-    L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, pr, card.att, card.o, no_a8}, card.nq, Wr, 1,
-             shape_.att_key);
+    L.launch(q4("attn_merge"), {card.Q, split.nq, card.ncells, pr, card.att, card.o, no_a8}, split.nq, Wr, 1,
+             s.head_dim);
     float *p1 = mex1_ + (size_t)c * STEP_MAX_ROWS * E;
-    to_bf16(card.o, card.nq * shape_.att_key, nrest, card.xb16, Wr);
-    bf16mv(M.o, E, card.nq * shape_.att_key, card.xb16, nrest, p1, (*mevents_)[0 * C + c]);
-    exchange(0, mex1_, card.inj[0] + shape_.hc_lr);
+    to_bf16(card.o, split.nq * s.head_dim, nrest, card.xb16, Wr);
+    bf16mv(M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1, (*mevents_)[0 * C + c]);
+    exchange(0, mex1_, card.inj[0] + s.hc_lr);
     // The MoE block: every expert on the cards.
     hc_mix(M.hc_norm[1], M.hc_down[1], M.hc_up[1], card.inj[1], lw, pr, Wr);
-    bf16mv(M.router, mtp_experts_ + 1, E, card.xbf16, nrest, card.rl);
+    bf16mv(M.router, s.experts + 1, E, card.xbf16, nrest, card.rl);
     uint32_t *nmiss = card.nmiss;  // scratch: the MTP has no misses
     MissJob *nojobs = nullptr;
     L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr}, Wr, 1, 1,
              kSgSize);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
-      const uint32_t qk = quant_block_values(mtp_type_);
-      uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = shape_.used, K = E;
-      L.launch(kernel(c, mv_module(mtp_type_, 16), "moe_gate_up_g"),
-               {M.cache, M.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, M.up_off, card.xa8, K, xs, per, card.h,
-                card.grids}, (card.ff + 3) / 4, Wr * shape_.used, 1, 64);
-      L.launch(common("quantize_a8"), {card.h, card.ff, card.ff, Wr * shape_.used, card.ha8},
-               (card.ff / 32 * Wr * shape_.used + 3) / 4, 1, 1, 64);
-      uint32_t dbpr = card.ff / qk, stride = (uint32_t)a8_bytes(card.ff);
-      L.launch(kernel(c, mv_module(mtp_type_, 4), "moe_down_g"),
-               {M.cache, M.slot_bytes, card.groups, card.ngroups, E, dbpr, M.down_off, card.ha8, card.ff, stride, card.y,
-                card.grids}, (E + 15) / 16, Wr * shape_.used, 1, 64);
+      const uint32_t qk = quant_block_values(s.expert_type);
+      uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
+      L.launch(kernel(card.dev, mv_module(s.expert_type, 16), "moe_gate_up_g"),
+               {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
+                card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
+      L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
+               (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
+      uint32_t dbpr = split.ff / qk, stride = (uint32_t)a8_bytes(split.ff);
+      L.launch(kernel(card.dev, mv_module(s.expert_type, 4), "moe_down_g"),
+               {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
+                card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
     }
-    bf16mv(M.sh_gate, card.ff, E, card.xbf16, nrest, card.shg);
-    bf16mv(M.sh_up, card.ff, E, card.xbf16, nrest, card.shu);
-    L.launch(q4("swiglu_rows"), {card.shg, card.shu, card.ff, pr, card.shh}, (card.ff + 63) / 64, Wr, 1, 64);
-    to_bf16(card.shh, card.ff, nrest, card.xb16, Wr);
-    bf16mv(M.sh_down, E, card.ff, card.xb16, nrest, card.s);
+    bf16mv(M.sh_gate, split.ff, E, card.xbf16, nrest, card.shg);
+    bf16mv(M.sh_up, split.ff, E, card.xbf16, nrest, card.shu);
+    L.launch(q4("swiglu_rows"), {card.shg, card.shu, split.ff, pr, card.shh}, (split.ff + 63) / 64, Wr, 1, 64);
+    to_bf16(card.shh, split.ff, nrest, card.xb16, Wr);
+    bf16mv(M.sh_down, E, split.ff, card.xb16, nrest, card.s);
     float *p2 = mex2_ + (size_t)c * STEP_MAX_ROWS * E;
     const float *nocpu = nullptr;
     L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2}, E / 64, Wr, 1, 64, 1,
              1, (*mevents_)[1 * C + c]);
-    exchange(1, mex2_, card.inj[1] + shape_.hc_lr);
+    exchange(1, mex2_, card.inj[1] + s.hc_lr);
     // The MTP's own final mixer, then the main head (step 5), from its residual R (kept for the next draft step).
-    hc_mix(M.mx_norm, M.mx_down, M.mx_up, card.lr, shape_.hc_lr, pr, Wr);
+    hc_mix(M.mx_norm, M.mx_down, M.mx_up, card.lr, s.hc_lr, pr, Wr);
     matvec(L, card, card.head, card.xa8, card.logits, Wr, nrest);
     uint32_t *ti = mtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
     float *tv = mtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
@@ -464,8 +442,8 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
 
 // rows[0, nkeep) run the whole layer; src_rows: row r's hidden input, the 4-bit field r.
 std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
-                                                   uint32_t src_rows) {
-  if (!mtp_on_) throw std::runtime_error("the draft layer is not loaded");
+                                                   uint64_t src_rows) {
+  if (!mtp_shape_) throw std::runtime_error("the draft layer is not loaded");
   uint32_t W = 1, Wr = nkeep ? 1 : 0;
   while (W < n) W *= 2;
   while (Wr < nkeep) Wr *= 2;
@@ -473,10 +451,11 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
   mplan_->nrows = n;
   mplan_->step++;
   mplan_->window = 0;
-  mplan_->pad = src_rows;
+  mplan_->pad = (uint32_t)src_rows;
+  mplan_->pad2[0] = (uint32_t)(src_rows >> 32);
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
-  const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
+  const uint32_t E = mtp_shape_->target.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {
     mplan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, STEP_ROW_LOGITS};
     to_float(te.data + (uint64_t)rows[r].token * te.row_bytes(), membed_ + (size_t)r * E, E);
@@ -491,15 +470,19 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
     *mrest_ = *mplan_;
     mrest_->nrows = nkeep;
   }
+  const uint32_t lg = ngroups() - 1, C = last_width();
   for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
   std::vector<ze::List *> lists;
-  for (auto &card : cards_) lists.push_back(chain ? card->mtp->chains.at(W).get() : card->mtp->lists.at(W * 16 + Wr).get());
-  for (uint32_t c = ncards_; c-- > 0;) lists[c]->execute();
-  for (uint32_t c = 0; c < ncards_; c++) lists[c]->synchronize();
+  for (uint32_t c = 0; c < C; c++) {
+    Card &card = group_card(lg, c);
+    lists.push_back(chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get());
+  }
+  for (uint32_t c = C; c-- > 0;) lists[c]->execute();
+  for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
   std::vector<std::vector<Candidate>> out(Wr ? nkeep : 0);
   for (uint32_t r = 0; r < out.size(); r++) {
     auto &o = out[r];
-    for (uint32_t c = 0; c < ncards_; c++) {
+    for (uint32_t c = 0; c < C; c++) {
       size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
       for (uint32_t i = 0; i < mtop_n_[c * STEP_MAX_ROWS + r]; i++) o.push_back({(int32_t)mtop_idx_[base + i], mtop_val_[base + i]});
     }
@@ -523,12 +506,12 @@ std::vector<std::vector<Candidate>> Model::catchup(const StepIn *rows, uint32_t 
   for (uint32_t r = 0; r < n; r++)
     if (!kept[r]) order.push_back(r);
   std::vector<StepIn> ro(n);
-  uint32_t src = 0;
+  uint64_t src = 0;
   for (uint32_t r = 0; r < n; r++) {
     ro[r] = rows[order[r]];
     const uint32_t f = from ? from[order[r]] : order[r];
     if (f >= STEP_MAX_ROWS) throw std::runtime_error("a catch-up row reads a row past the last step");
-    src |= f << (4 * r);
+    src |= q_mtp_pack_row(r, f);
   }
   auto out = run_mtp(ro.data(), n, (uint32_t)keep.size(), false, src);
   out.resize(keep.size());
@@ -542,13 +525,38 @@ std::vector<std::vector<Candidate>> Model::mtp_catchup(const StepIn *rows, uint3
   return catchup(rows, n, keep, from);
 }
 
-std::vector<std::vector<Candidate>> Model::mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                              const std::vector<uint32_t> &keep) {
-  // The hidden inputs are the prompt path's final residuals of the last chunk's n rows before row end.
-  if (n == 0 || n > STEP_MAX_RUN || n > end) throw std::runtime_error("a prompt catch-up takes 1 to STEP_MAX_RUN rows");
+std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
+                                                          const std::vector<uint32_t> &keep, const uint32_t *from) {
+  if (!n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid MTP catch-up width");
+  if (source == RowSource::decode) {
+    for (uint32_t r = 0; r < n; r++) {
+      if (from[r] >= plan_->nrows || plan_->rows[from[r]].slot != rows[r].slot ||
+          plan_->rows[from[r]].pos != rows[r].pos)
+        throw std::invalid_argument("MTP row does not match the last decode pass");
+    }
+    return mtp_catchup(rows, n, keep, from);
+  }
+  if (!pplan_) throw std::invalid_argument("no MTP prompt residuals");
+  for (uint32_t r = 0; r < n; r++) {
+    bool found = false;
+    for (uint32_t i = 1; i <= PROMPT_MAX_RUNS; i++) {
+      const auto &p = pplan_[i];
+      if (p.slot == rows[r].slot && from[r] >= p.row0 && from[r] - p.row0 < p.n &&
+          p.n - (from[r] - p.row0) <= STEP_MAX_RUN &&
+          rows[r].pos == p.pos0 + (from[r] - p.row0)) found = true;
+    }
+    if (!found) throw std::invalid_argument("MTP row does not match the last prompt pass");
+  }
+  const size_t H = shape_.hc_dim();
+  for (uint32_t r = 0; r < n;) {
+    uint32_t end = r + 1;
+    while (end < n && from[end] == from[end - 1] + 1) end++;
+    for (auto &card : cards_)
+      if (card->mtp) card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
+    r = end;
+  }
   for (auto &card : cards_)
-    card->up->copy(card->R, card->pc->R + (size_t)(end - n) * shape_.hc_dim(), (size_t)n * shape_.hc_dim() * 4);
-  for (auto &card : cards_) card->up->synchronize();
+    if (card->mtp) card->up->synchronize();
   return catchup(rows, n, keep, nullptr);
 }
 
@@ -559,21 +567,25 @@ std::vector<Candidate> Model::mtp_draft(uint32_t slot, uint32_t pos, int32_t tok
 
 std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) {
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a draft pass takes 1 to STEP_MAX_ROWS rows");
-  uint32_t src = 0;
+  uint64_t src = 0;
   for (uint32_t r = 0; r < n; r++) {
     if (src_rows[r] >= STEP_MAX_ROWS) throw std::runtime_error("a draft's source row is past the last pass");
     for (uint32_t q = 0; q < r; q++)
       if (rows[q].slot == rows[r].slot) throw std::runtime_error("a draft pass takes one row a sequence");
-    src |= src_rows[r] << (4 * r);
+    src |= q_mtp_pack_row(r, src_rows[r]);
   }
   return run_mtp(rows, n, n, true, src);
 }
 
 void Model::mtp_start(uint32_t slot, uint32_t first) {
-  if (!mtp_on_) return;
+  if (!mtp_shape_) return;
   for (auto &card : cards_) {
-    card->up->copy(card->mtp->first + slot, &first, 4);
+    if (!card->mtp) continue;
+    auto &m = *card->mtp;
+    if (m.first_host.at(slot) == first) continue;
+    card->up->copy(m.first + slot, &first, 4);
     card->up->synchronize();
+    m.first_host[slot] = first;
   }
 }
 

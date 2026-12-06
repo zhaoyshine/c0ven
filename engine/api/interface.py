@@ -15,8 +15,10 @@ A plan carries only changes.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -146,6 +148,7 @@ class OpenConfig:
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
+    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
@@ -157,7 +160,8 @@ class OpenConfig:
     """Bytes of the host's reserved huge pages for the n-gram table, a multiple of their size: with ngram_in_ram its
     first part, otherwise its row cache, as many rows as they hold. If the core cannot map them, the table is read from
     the file with the default cache. 0: none."""
-    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
+    max_cards: int = 0
+    """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +203,10 @@ class EngineFacts:
     decode_weight: int = 0
     """What a decode token is worth in prompt rows when the scheduler sizes a prompt piece beside writers. 0: decode
     does not count."""
+    page_classes: int = 0
+    """KV page pool classes (p % page_classes == logical % page_classes); 0 falls back to max(1, cards)."""
+    checkpoint_layout: int = 0
+    """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
 
 
 IMAGE_PATCH_BYTES = 768
@@ -481,6 +489,26 @@ class Engine(Protocol):
     def checkpoint(self, slot: int, checkpoint_id: int) -> None: ...
     def restore(self, slot: int, checkpoint_id: int) -> None: ...
     def drop(self, checkpoint_id: int) -> None: ...
+    def save_pages(self, pages: Sequence[int], path: Path) -> None:
+        """Writes the KV of `pages`, in order, to the file `path`, as the plans submitted before it leave them. Waits
+        for them. Raises EngineError when the file cannot be written; a file it could not finish is removed."""
+        ...
+
+    def load_pages(self, pages: Sequence[int], path: Path) -> None:
+        """Reads a file `save_pages` wrote into `pages`, as many as it holds. Each page must have the same class (page %
+        page_classes) as its saved page. The caller holds them and no submitted plan writes them. Raises EngineError
+        for a file of another layout or count, or one that cannot be read."""
+        ...
+
+    def save_checkpoint(self, checkpoint_id: int, path: Path) -> None:
+        """Writes a checkpoint the core has answered, of no image, to the file `path`: its state and tokens."""
+        ...
+
+    def load_checkpoint(self, checkpoint_id: int, path: Path, tokens: int) -> None:
+        """Reads a file `save_checkpoint` wrote, of `tokens` tokens, into the checkpoint, which may then be restored
+        as one the core has answered. Raises EngineError as `load_pages`."""
+        ...
+
     def read_timing(self, max_records: int = 4096) -> TimingRecords: ...
     def stats(self) -> EngineStats:
         """The counters since open, awake or asleep."""
