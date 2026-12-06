@@ -40,6 +40,9 @@ int main() {
   EXPECT(ze::select_spirv_dir(acm, "/k/20.1.0", "/k/12.55.8") == "/k/12.55.8", "ACM selects HPG SPIR-V");
   EXPECT(ze::select_spirv_dir(bmg, "/k/20.1.0", "/k/12.55.8") == "/k/20.1.0", "BMG selects Xe2 SPIR-V");
 
+  EXPECT(!ze::peer_probe_allowed(acm, bmg), "Alchemist skips the peer probe");
+  EXPECT(ze::peer_probe_allowed(bmg, bmg), "Battlemage probes peer access");
+
   for (bool hpg_card : {false, true}) {
     bool threw = false;
     try {
