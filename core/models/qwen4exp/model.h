@@ -278,6 +278,17 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act, float *y, uint32_t W, const uint32_t *ntok,
               ze_event_handle_t signal = nullptr);
   ze_kernel_handle_t kernel(uint32_t card, const std::string &module, const std::string &name);
+  // The Alchemist big-tile prompt products (core/models/qwen4exp/alchemist/big_tile.cpp).
+  bool big_self_check(uint32_t card);  // the big tile against gemm_f16, bit for bit, on this card's driver
+  void big_check_cards();
+  void big_prompt_buffers(Card &card);
+  bool big_gemm(ze::List &list, uint32_t dev, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x,
+                uint32_t ldx, void *y, uint32_t ldy, bool bf16, bool yhalf, uint32_t mode, float scale,
+                uint16_t *y2, ze_event_handle_t sig, const uint32_t *n, uint32_t rows);
+  bool big_dense(ze::List &list, uint32_t dev, const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy,
+                 bool yhalf, uint16_t *y2, ze_event_handle_t sig, uint32_t T);
+  bool big_hc_down(ze::List &list, uint32_t dev, const uint16_t *W, const uint16_t *x, uint32_t ldx, float *y,
+                   uint32_t ldy, const uint32_t *nt, uint32_t rows);
   uint32_t ev(uint32_t layer, uint32_t which) const;
   void note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight);
   struct SwapPlan {
