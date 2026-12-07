@@ -281,7 +281,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // The Alchemist big-tile prompt products (core/models/qwen4exp/alchemist/big_tile.cpp).
   bool big_self_check(uint32_t card);  // the big tile against gemm_f16, bit for bit, on this card's driver
   void big_check_cards();
-  void big_prompt_buffers(Card &card, uint64_t T);
+  void big_prompt_buffers(Card &card);
   bool big_gemm(ze::List &list, uint32_t dev, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x,
                 uint32_t ldx, void *y, uint32_t ldy, bool bf16, bool yhalf, uint32_t mode, float scale,
                 uint16_t *y2, ze_event_handle_t sig, const uint32_t *n, uint32_t rows);

@@ -168,7 +168,7 @@ void Model::load_prompt(Card &card) {
   P.pv = f32(T * shape_.embd);
   P.gates = f32(T * shape_.hc);
   if (alchemist_pref_on()) {
-    big_prompt_buffers(card, T);
+    big_prompt_buffers(card);
   } else {
     uint64_t w16 = 0;
     for (uint32_t l = card.l0; l < card.l1; l++) {

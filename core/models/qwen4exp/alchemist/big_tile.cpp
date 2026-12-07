@@ -118,60 +118,65 @@ bool Model::big_self_check(uint32_t c) {
   return ok;
 }
 
-void Model::big_prompt_buffers(Card &card, uint64_t T) {
+void Model::big_prompt_buffers(Card &card) {
   PromptCard &P = *card.pc;
-  uint64_t w16 = 0, pk_w = 0, pk_x = 0;
+  uint64_t w16 = 0;
+  for (uint32_t l = card.l0; l < card.l1; l++) {
+    auto &L = card.layers[l];
+    for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down})
+      w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
+  }
+  P.w16 = static_cast<uint16_t *>(rt_->alloc_device(card.dev, std::max<uint64_t>(w16 * 2, 256)));
+}
+
+// The packed operands take device memory the expert cache was sized without: allocate them from the reserve, after
+// load_experts, so the switch does not change the cache. A card with no room keeps the plain path.
+void Model::big_check_cards() {
+  if (!tmax_) return;
   // The big tile reads whole 128-row tiles of the packed operands: a matrix's rows are rounded up to that tile, so a
   // shape whose N or rows are not a multiple of 128 still reads within its allocation (kernels/gemm_big.cl's stage).
   auto packed_rows = [](uint64_t rows) { return (rows + 127) / 128 * 16; };
-  for (uint32_t l = card.l0; l < card.l1; l++) {
-    auto &L = card.layers[l];
-    for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down}) {
-      w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
-      const uint64_t ks = (m->K + 15) / 16;
-      pk_w = std::max<uint64_t>(pk_w, packed_rows(m->rows) * ks * 64);
-      pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
-    }
-  }
-  // gemm's other big-tile products (hc_up, PLE, indexer, router); hc_down is banded by big_hc_down, and Ly.ab (N<128)
-  // stays on gemm_hpg, so P.xp does not grow 4x for K=hc_dim.
-  for (const auto &[rows, K] : {std::pair<uint64_t, uint64_t>{shape_.hc_dim(), shape_.hc_lr},
-                                {shape_.hc_dim(), shape_.embd},
-                                {shape_.embd, shape_.embd},
-                                {(uint64_t)(shape_.idx_h + 1) * shape_.idx_d, shape_.embd},
-                                {(uint64_t)shape_.experts + 1, shape_.embd}}) {
-    const uint64_t ks = (K + 15) / 16;
-    pk_w = std::max<uint64_t>(pk_w, packed_rows(rows) * ks * 64);
-    pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
-  }
-  if (rt_->cards()[card.dev].is_hpg()) {
-    // One weight scratch for the fallback's dequantised copy and the big tile's packed weights.
-    const uint64_t wbytes = std::max<uint64_t>(w16 * 2, pk_w * 4 + (64u << 10));
-    auto *wbuf = alchemist::big_alloc(*rt_, card.dev, wbytes, *card.up);
-    P.w16 = reinterpret_cast<uint16_t *>(wbuf);
-    P.wp = reinterpret_cast<uint32_t *>(wbuf);
-    P.wcap = pk_w;
-    P.xp = reinterpret_cast<uint32_t *>(alchemist::big_alloc(*rt_, card.dev, pk_x * 4 + (64u << 10), *card.up));
-    P.xcap = pk_x;
-  } else {
-    P.w16 = static_cast<uint16_t *>(rt_->alloc_device(card.dev, std::max<uint64_t>(w16 * 2, 256)));
-  }
-}
-
-void Model::big_check_cards() {
-  if (!tmax_) return;
-  for (auto &card : cards_)
-    if (card->pc && card->pc->wp) {
-      card->pc->big_ok = big_self_check(card->dev);
-      std::fprintf(stderr, "engine: card %u: big tile %s (check against gemm_f16)\n", card->dev,
-                   card->pc->big_ok ? "on" : "off");
-      std::fflush(stderr);
-      if (!card->pc->big_ok && card->pc->xp) {
-        rt_->free(card->pc->xp);
-        card->pc->xp = nullptr;
-        card->pc->xcap = 0;
+  for (auto &card : cards_) {
+    if (!card->pc) continue;
+    PromptCard &P = *card->pc;
+    if (!rt_->cards()[card->dev].is_hpg()) continue;
+    uint64_t pk_w = 0, pk_x = 0;
+    const uint64_t T = tmax_;
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      auto &L = card->layers[l];
+      for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down}) {
+        const uint64_t ks = (m->K + 15) / 16;
+        pk_w = std::max<uint64_t>(pk_w, packed_rows(m->rows) * ks * 64);
+        pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
       }
     }
+    // gemm's other big-tile products (hc_up, PLE, indexer, router); hc_down is banded by big_hc_down, and Ly.ab
+    // (N<128) stays on gemm_hpg, so P.xp does not grow 4x for K=hc_dim.
+    for (const auto &[rows, K] : {std::pair<uint64_t, uint64_t>{shape_.hc_dim(), shape_.hc_lr},
+                                  {shape_.hc_dim(), shape_.embd},
+                                  {shape_.embd, shape_.embd},
+                                  {(uint64_t)(shape_.idx_h + 1) * shape_.idx_d, shape_.embd},
+                                  {(uint64_t)shape_.experts + 1, shape_.embd}}) {
+      const uint64_t ks = (K + 15) / 16;
+      pk_w = std::max<uint64_t>(pk_w, packed_rows(rows) * ks * 64);
+      pk_x = std::max<uint64_t>(pk_x, packed_rows(T) * ks * 64);
+    }
+    const uint64_t want = pk_w * 4 + (64u << 10) + pk_x * 4 + (64u << 10);
+    if (rt_->device_bytes(card->dev) + want > rt_->cards()[card->dev].memory) continue;
+    P.wp = reinterpret_cast<uint32_t *>(alchemist::big_alloc(*rt_, card->dev, pk_w * 4 + (64u << 10), *card->up));
+    P.wcap = pk_w;
+    P.xp = reinterpret_cast<uint32_t *>(alchemist::big_alloc(*rt_, card->dev, pk_x * 4 + (64u << 10), *card->up));
+    P.xcap = pk_x;
+    P.big_ok = big_self_check(card->dev);
+    std::fprintf(stderr, "engine: card %u: big tile %s (check against gemm_f16)\n", card->dev, P.big_ok ? "on" : "off");
+    std::fflush(stderr);
+    if (!P.big_ok) {
+      rt_->free(P.wp);
+      rt_->free(P.xp);
+      P.wp = P.xp = nullptr;
+      P.wcap = P.xcap = 0;
+    }
+  }
 }
 
 bool Model::big_gemm(ze::List &list, uint32_t dev, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x,
