@@ -36,6 +36,9 @@ foreach(type ${ENGINE_QUANT_TYPES})
   endforeach()
 endforeach()
 
+# ALCHEMIST_PREF_ON's prompt products at a 128 x 128 work-group tile, and their operands' layout.
+include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/big_tile.cmake)
+
 # The prompt path's quantised products, one module per type in the runs layout (qgemm_<type>), and also in the file's
 # layout (qgemm_<type>_file), for the experts streamed to the cards: any type may be an expert type.
 foreach(type ${ENGINE_QUANT_TYPES})

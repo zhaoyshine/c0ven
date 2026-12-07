@@ -1,6 +1,7 @@
 # qwen4exp's part of the core (ADR-0024 item 3).
 
 target_sources(engine_core PRIVATE
+  alchemist/big_tile.cpp
   dflash.cpp
   dflash_drafter.cpp
   groups.cpp

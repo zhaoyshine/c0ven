@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
 
 namespace engine::qwen4exp {
@@ -166,13 +167,17 @@ void Model::load_prompt(Card &card) {
   P.ub = u16(T * shape_.embd);
   P.pv = f32(T * shape_.embd);
   P.gates = f32(T * shape_.hc);
-  uint64_t w16 = 0;
-  for (uint32_t l = card.l0; l < card.l1; l++) {
-    auto &L = card.layers[l];
-    for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down})
-      w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
+  if (alchemist_pref_on()) {
+    big_prompt_buffers(card, T);
+  } else {
+    uint64_t w16 = 0;
+    for (uint32_t l = card.l0; l < card.l1; l++) {
+      auto &L = card.layers[l];
+      for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down})
+        w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
+    }
+    P.w16 = u16(w16);
   }
-  P.w16 = u16(w16);
   if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
     const uint32_t z = 0;
     P.prof = u32(shape_.layers * shape_.experts);
@@ -462,20 +467,35 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
-    if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
-    const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
-    L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
-             (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
-             1, sig);
+    auto plain = [&] {
+      if (opt_.trace)
+        L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
+      const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
+      L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
+               (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
+               1, sig);
+    };
+    if (alchemist_pref_on()) {
+      if (!big_gemm(L, dev, W, N, K, x, ldx, y, ldy, bf16, yhalf, mode, scale, y2, sig, n, rows)) plain();
+    } else {
+      plain();
+    }
   };
   auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr) {
     std::string mod = std::string("qgemm_") + ggml_type_label(m.type);
     for (auto &ch : mod) ch = (char)std::tolower(ch);
     const uint32_t units = m.K / 32;
-    L.launch(kernel(dev, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
-             (m.rows * units + 63) / 64, 1, 1, 64);
-    gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2);
+    auto plain = [&] {
+      L.launch(kernel(dev, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
+               (m.rows * units + 63) / 64, 1, 1, 64);
+      gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2);
+    };
+    if (alchemist_pref_on()) {
+      if (!big_dense(L, dev, m, x, ldx, y, ldy, yhalf, y2, sig, T)) plain();
+    } else {
+      plain();
+    }
   };
   PromptCard *peer = C > 1 && gp2p ? group_card(card.g, 1 - c).pc.get() : nullptr;
   const bool split = C > 1 && gp2p && T >= kHcSplitRows;
@@ -530,12 +550,19 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint16_t *nb = P.nb + (size_t)r0 * shape_.hc_dim();
     const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
     float *lr = P.lr + (size_t)r0 * lrw;
-    if (rows >= 1024)
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
-           nullptr, (lr_cols + 31) / 32, nown, rows);
-    else
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
-           nullptr, 4, nown, rows);
+    auto plain = [&] {
+      if (rows >= 1024)  // every column in one work-group: a tile of 32 columns for each 32 of them (11 for 324)
+        gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
+             nullptr, (lr_cols + 31) / 32, nown, rows);
+      else
+        gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
+             nullptr, 4, nown, rows);
+    };
+    if (alchemist_pref_on()) {
+      if (!(rows >= 1024 && big_hc_down(L, dev, Ly.hc_down[i], nb, shape_.hc_dim(), lr, lrw, nown, rows))) plain();
+    } else {
+      plain();
+    }
     L.launch(q4("p_hc_lr"), {P.lr, lrw, pp, P.lrb, P.inj[i], r0, r1}, (lr_cols + 63) / 64, rows, 1,
              64);
     gemm(true, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
