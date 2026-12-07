@@ -251,13 +251,10 @@ int main() {
   {
     const ze::Card &cd = rt.cards()[card];
     if (cd.is_hpg()) {
-      // The prompt path's hc_down: gemm_bf16_t4n2s11 at N=324, K=10240 against the same sum through pack_a +
-      // gemm_big_bf16 in the row bands the prompt path chooses from P.xcap. One chunk fills the bucket (4,352 = its
-      // n), the other is the benchmark's tail (a 4,096-row bucket holding 2,855 prompt rows).
       struct HcCase {
         uint32_t mrows, ntok;
       };
-      for (HcCase s : {HcCase{4352, 4352}, HcCase{4096, 2855}}) {
+      for (HcCase s : {HcCase{4352, 4352}, HcCase{4096, 2855}, HcCase{4352, 3000}, HcCase{4352, 2000}}) {
         const uint32_t N = 324, K = 10240, ks = K / 16, nblk = (N + 127) / 128;
         // P.xcap is the largest packed activation among the chunk's dense products: the K = 6,144 ones.
         const uint64_t xcap = (uint64_t)((s.mrows + 127) / 128 * 16) * 384 * 64;
@@ -282,8 +279,8 @@ int main() {
                  {dW, N, K, K, dX, K, dT, dY1, N, 0u, 0u, 1.0f, static_cast<float *>(nullptr), 0u},
                  (N + 16 * 2 * 11 - 1) / (16 * 2 * 11), (s.mrows + 31) / 32, 1, 16 * 11);
         L.launch(lib.get(card, "pack", "pack_b"), {dW, N, K, ks, dWp}, (ks + 7) / 8, (N + 7) / 8, 1, 64);
-        for (uint32_t off = 0; off < n_act; off += band) {
-          const uint32_t n = n_act - off < band ? n_act - off : band;
+        for (uint32_t off = 0; off < s.mrows; off += band) {
+          const uint32_t n = s.mrows - off < band ? s.mrows - off : band;
           L.launch(lib.get(card, "pack", "pack_a"), {dX + (size_t)off * K, n, K, K, ks, dT, dXp}, (ks + 7) / 8,
                    (n + 7) / 8, 1, 64);
           L.launch(lib.get(card, "gemm_big_bf16", "gemm_big_p"),

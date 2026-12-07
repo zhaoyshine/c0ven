@@ -646,9 +646,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (opt_.trace) L.label("pack_b " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(rows));
     L.launch(kernel(dev, "pack", "pack_b"), {W, N, K, ks, P.wp}, (ks + 7) / 8, (N + 7) / 8, 1, 64);
     const uint32_t nblk = (N + 127) / 128;
-    const uint32_t n_act = std::min(rows, *nt);  // rows are the bucket's; the gemm() path writes only *ntok of them
-    for (uint32_t off = 0; off < n_act; off += band) {
-      const uint32_t n = std::min(band, n_act - off);
+    // The list is cached per bucket: launch every band now, and the kernels mask by *ntok at execution.
+    for (uint32_t off = 0; off < rows; off += band) {
+      const uint32_t n = std::min(band, rows - off);
       if (opt_.trace) L.label("pack_a " + std::to_string(N) + "x" + std::to_string(K) + " T" + std::to_string(n));
       L.launch(kernel(dev, "pack", "pack_a"), {x + (size_t)off * ldx, n, K, ldx, ks, nt, P.xp}, (ks + 7) / 8,
                (n + 7) / 8, 1, 64);
