@@ -21,6 +21,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/split_decode.h"
 #include "quant.h"
@@ -1352,7 +1353,12 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm)
+    if (next_norm && alchemist_pref_on()) {
+      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R},
+               shape_.embd / 64, W, 1, 64);
+      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16},
+               shape_.hc, W, 1, 256);
+    } else if (next_norm)
       L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
                shape_.hc, W, 1, 256);
     else

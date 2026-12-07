@@ -16,6 +16,9 @@ foreach(experts 512 256)
   engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
                            OPTIONS -DQ_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 endforeach()
+# ALCHEMIST_PREF_ON's split of hc_combine_norm; neither kernel depends on Q_EXPERTS or STEP_ROWS.
+engine_add_kernel_module(qwen4exp_hc_split SOURCE kernels/models/qwen4exp/alchemist/hc_split.cl
+                         OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_attn.cl
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
