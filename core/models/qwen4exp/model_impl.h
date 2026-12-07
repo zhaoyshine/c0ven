@@ -6,6 +6,7 @@
 #include <string>
 
 #include "ggml.h"
+#include "models/qwen4exp/alchemist/moe_grf.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 #include "moe_tile.h"
@@ -104,6 +105,9 @@ inline std::string moe_module(uint32_t type, uint32_t W, bool down) {
                         type == QT_Q2_K;
   if (!has) return "";
   std::string s = std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(W);
+  if (alchemist_pref_on()) {
+    s = alchemist::moe_module_name(s);
+  }
   for (auto &c : s) c = (char)std::tolower(c);
   return s;
 }

@@ -54,6 +54,8 @@ foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1
                              OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant)
   endforeach()
 endforeach()
+# ALCHEMIST_PREF_ON's 256 GRF variant of those modules.
+include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/moe_grf.cmake)
 
 # The SwiGLU limit (kernels/include/swiglu.h) at 10, for core/tests/swiglu_limit_test.cpp: one variant of each module
 # that computes it, for IQ4_XS gate and up.
