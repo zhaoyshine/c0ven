@@ -87,14 +87,24 @@ def _align(n: int) -> int:
     return -(-n // 256) * 256
 
 
-def _experts(shape: tuple[int, ...], cards: int, gate_up: bool) -> int:
-    """One card's share of the routed experts, as `load_mtp` lays out each expert's slot: each matrix 256-byte
-    aligned. gate_up: [experts, 2 x ff, embd], else down: [experts, embd, ff]."""
+_MTP_MLP = "mtp.layers.0.mlp."
+
+
+def _mtp_slots(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
+    """Packed IQ4_NL slots and their i32 map on a card (MtpShape::split)."""
+    experts, embd = shapes[_MTP_MLP + "gate.weight"]
+    ff, width = shapes[_MTP_MLP + "shared_expert.gate_proj.weight"]
+    if (
+        width != embd
+        or shapes[_MTP_MLP + "experts.gate_up_proj"] != (experts, 2 * ff, embd)
+        or shapes[_MTP_MLP + "experts.down_proj"] != (experts, embd, ff)
+    ):
+        raise ValueError("the MTP expert matrices disagree with the router or shared expert")
     values, nbytes = IQ4_NL_BLOCK
-    experts, rows, cols = shape
-    if gate_up:
-        return experts * 2 * _align(rows // 2 // cards * cols // values * nbytes)
-    return experts * _align(rows * (cols // cards) // values * nbytes)
+    if cards not in (1, 2) or ff % (64 * cards) or embd % values:
+        raise ValueError(f"the MTP expert matrices do not split over {cards} cards")
+    matrix = _align(embd * (ff // cards) // values * nbytes)
+    return experts * (3 * matrix + 4)
 
 
 def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int) -> int:
@@ -109,16 +119,12 @@ def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int) ->
 
 def draft_per_card(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
     """The drafter's weights on each card."""
-    total = 0
+    total = _mtp_slots(shapes, cards) if any(n.startswith("mtp.") for n in shapes) else 0
     for name, shape in shapes.items():
-        if _UNUSED in name:
+        if _UNUSED in name or name.startswith(_MTP_MLP + "experts."):
             continue
         values = math.prod(shape)
-        if name.endswith("experts.gate_up_proj"):
-            total += _experts(shape, cards, gate_up=True) + shape[0] * 4  # and the slot map
-        elif name.endswith("experts.down_proj"):
-            total += _experts(shape, cards, gate_up=False)
-        elif "norm" in name or name.endswith("base_kernel"):  # widened from BF16 to F32 at the load
+        if "norm" in name or name.endswith("base_kernel"):  # widened from BF16 to F32 at the load
             total += values * 4
         elif name.endswith(_SPLIT):
             total += values * 2 // cards

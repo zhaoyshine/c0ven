@@ -15,6 +15,14 @@
 namespace engine {
 
 constexpr int32_t kNoToken = -1;
+constexpr uint32_t kMaxCards = 8;
+
+inline std::string too_many_cards_error(uint32_t cards) {
+  return std::to_string(cards) + " cards? The limit is " + std::to_string(kMaxCards) +
+         ". If you have a rig with more than " + std::to_string(kMaxCards) +
+         " GPUs, you have outgrown C0ven: please go use a production-grade inference engine like vLLM or SGLang "
+         "(or narrow the cards with ZE_AFFINITY_MASK).";
+}
 
 struct Options {
   uint32_t slots = 1;                       // sequences resident at once
@@ -23,7 +31,7 @@ struct Options {
                                             // whole context
   uint32_t kv_resident = 0;                 // K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008
                                             // item 3); 0: every cell
-  uint32_t max_cards = 2;                   // 1 runs the whole model on card 0
+  uint32_t max_cards = kMaxCards;           // 1 runs the whole model on card 0; up to kMaxCards
   uint64_t reserve_bytes = 1ull << 30;      // device memory the engine does not count on: the driver's own, and some free
   int32_t experts_per_layer = -1;           // experts cached per layer; -1: as many as fit
   unsigned cpu_threads = 16;                // the CPU's expert workers, with the host thread
@@ -54,7 +62,7 @@ struct Options {
   // none: the model's own.
   std::optional<std::string> routing_profile;
   // The drafter's files (docs/MODEL_FILES.md); empty: no drafting.
-  std::string mtp_dir;
+  std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
 };
@@ -75,10 +83,10 @@ struct LoadInfo {
   uint32_t cards = 0;
   uint32_t experts_per_layer = 0;
   uint32_t vocab = 0;
-  uint64_t device_bytes[2] = {0, 0};
+  uint64_t device_bytes[kMaxCards]{};
   uint64_t arena_bytes = 0;  // host memory holding the experts not on the cards
-  uint64_t expert_budget[2] = {0, 0};  // device memory each card had left for the expert cache with the whole KV pool
-                                       // backed
+  uint64_t expert_budget[kMaxCards]{};  // device memory each card had left for the expert cache with the whole KV pool
+                                        // backed
   bool arena_anon = false;   // the arena is the process's own memory (Options::anon_arena)
   double seconds = 0;
   double host_read_bytes_per_s = 0;  // the CPU workers' read of the arena at the first load; 0: not measured
@@ -88,7 +96,7 @@ struct LoadInfo {
   double ngram_read_us = 0;          // one 4 KiB row read from the file, when the table is not in RAM
   uint64_t ngram_cache_rows = 0;     // rows the n-gram cache holds
   uint64_t ngram_huge_bytes = 0;     // the n-gram table's or its cache's bytes in reserved huge pages
-  double copy_bytes_per_s[2] = {0, 0};  // each card's copy engine reading pinned host memory
+  double copy_bytes_per_s[kMaxCards]{};  // each card's copy engine reading pinned host memory
 };
 
 // One row of a decode step: a token of a sequence at its position; p1, p2 and p3 are the three tokens before it, p1
@@ -97,6 +105,8 @@ struct StepIn {
   uint32_t slot = 0, pos = 0;
   int32_t token = 0, p1 = -1, p2 = -1, p3 = -1;
 };
+
+enum class StepInput { decode, prompt_prefix, prompt_last };
 
 // The row of token at position pos of a sequence whose tokens before it are tokens[0 .. pos).
 inline StepIn row_at(uint32_t slot, uint32_t pos, int32_t token, const std::vector<int32_t> &tokens) {
@@ -155,6 +165,8 @@ struct NgramStats {
   uint64_t reads = 0;   // read from the SSD
 };
 
+class Drafter;
+
 // The calls the C ABI's code makes on an open model. They run on one thread at a time: the engine thread, or a C ABI
 // call's while the engine thread waits idle (docs/adr/0077-one-thread-uses-the-cards.md). "Between steps" means no
 // step, prompt chunk or draft pass is running.
@@ -175,10 +187,10 @@ class Model {
   // One step of n rows (1 to STEP_MAX_ROWS) of several sequences, or consecutive positions of one, in order. Returns
   // each row's largest logits, highest first. window: one run of positions a sequence, whose state waits for commit to
   // keep the run's first rows (the accepted drafts and the row before them); the rest's KV is overwritten later.
-  // prompt: the rows are prompt tokens, counted for adaptive swaps as the prompt path counts them, and only the last
-  // row's logits are wanted: the others come back empty.
+  // Prompt rows count as prompt routing. A full prompt_prefix window needs no scores; prompt_last scores its last
+  // row only. Unscored rows come back empty.
   virtual std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
-                                                   bool prompt = false) = 0;
+                                                   StepInput input = StepInput::decode) = 0;
   // Whether step takes these rows now. A step of up to STEP_MAX_RUN rows always fits; a wider one may need more of the
   // cards' memory than the model holds for it.
   virtual bool step_fits(const StepIn *rows, uint32_t n) const {
@@ -190,46 +202,8 @@ class Model {
   virtual void commit(uint32_t slot, uint32_t pos0, uint32_t n) = 0;
   virtual void commit_runs(const CommitRun *runs, uint32_t n) = 0;
 
-  // Drafting: drafting() says whether the model drafts at all, dflash() whether by blocks (df_pass) rather than one
-  // draft a pass (the mtp_ calls). draft_max_default is the drafts a round makes at most when engine_config.draft_max
-  // does not say; draft_max_cap the most it may say.
-  virtual bool drafting() const = 0;
-  virtual bool dflash() const = 0;
-  virtual uint32_t draft_max_default() const = 0;
-  virtual uint32_t draft_max_cap() const = 0;
-
-  // The draft layer: rows r = (slot, position i, the token at i + 1), the hidden input the main model's final residual
-  // of the last step's row r (row from[r] with from). Every row writes its cell; only the rows in keep run the rest of
-  // the layer, and it returns their drafts (for i + 2) in keep's order.
-  virtual std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n,
-                                                          const std::vector<uint32_t> &keep,
-                                                          const uint32_t *from = nullptr) = 0;
-  // One more draft for such a row, the hidden input the draft layer's own residual of row src_row of its last pass
-  // (whose cell was i - 1). A draft from keep[j] reads src_row j.
-  virtual std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row) = 0;
-  // mtp_draft for rows of distinct sequences in one pass, row r's input row src_rows[r] of the last pass.
-  virtual std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) = 0;
-  // mtp_catchup over the n rows before row end of the last prompt chunk (a run's last rows), from the prompt path's
-  // residuals.
-  virtual std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                                 const std::vector<uint32_t> &keep) = 0;
-
-  // The block drafter's block: n rows from position pos of a slot (its token there, then the drafter's own) that read
-  // the slot's drafter state from the position draft_start set.
-  struct DraftBlock {
-    uint32_t slot, pos;
-    int32_t token;
-    uint32_t n;
-  };
-  // Context rows first, row r = (slot, position) from the last decode step's row r into the slot's drafter state; then
-  // the blocks, of distinct slots, at most STEP_MAX_ROWS rows in all. Returns each block's candidates for positions
-  // pos + 1 .. pos + n - 1. A pass may have no context rows or no blocks.
-  virtual std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *ctx, uint32_t nctx,
-                                                                   const DraftBlock *blocks, uint32_t nblocks) = 0;
-  // df_pass's context rows only, from the n rows before row end of the last prompt chunk (a run's last rows).
-  virtual void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) = 0;
-  // The slot's first position the drafter reads; earlier ones were never computed.
-  virtual void draft_start(uint32_t slot, uint32_t first) = 0;
+  // The drafter bound to this target, borrowed for its lifetime; null without one.
+  virtual Drafter *drafter() { return nullptr; }
 
   // One sequence's run of a prompt chunk: n tokens from position pos0; p1, p2 and p3 are the three tokens before
   // pos0, p1 the nearest (kNoToken when absent).
@@ -271,6 +245,9 @@ class Model {
   // copy_cells copies the first cells cells (fewer than a page) of page from into page to. Between steps.
   virtual uint32_t kv_pages() const = 0;
   virtual uint32_t pages_per_slot() const = 0;
+  // Stable identifier of the card layout of saved pages and slot state. Zero for a fixed layout.
+  virtual uint64_t checkpoint_layout() const { return 0; }
+  virtual uint32_t page_classes() const { return info().cards ? info().cards : 1; }
   virtual void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) = 0;
   virtual void copy_cells(uint32_t from, uint32_t to, uint32_t cells) = 0;
   // The pool's pages from in_use up hold nothing to read again: kv_need backs every page below in_use, and the
@@ -279,6 +256,14 @@ class Model {
   virtual void kv_need(uint32_t in_use, uint32_t resident = UINT32_MAX) = 0;
   virtual void kv_ahead() = 0;
   virtual void kvs_drop(uint32_t slot, uint32_t pages) = 0;
+  // The disk tier (engine_save_pages): kv_page_bytes is what one page holds on all the cards together. kv_back backs
+  // pages [0, pages) in the pool without changing the streamed resident ring. read_pages copies whole pages into dst,
+  // n * kv_page_bytes() bytes of host memory every card reaches (alloc_pinned), in an order write_pages reads back from
+  // src for pages of the same classes (p % page_classes()), once the caller has backed them (kv_back). Between steps.
+  virtual void kv_back(uint32_t pages) { (void)pages; }
+  virtual uint64_t kv_page_bytes() const = 0;
+  virtual void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) = 0;
+  virtual void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) = 0;
 
   // Adaptive swaps of the cached experts: note_prompt_routing adds the last prompt chunk's routing to the counts, or
   // with add false drops it;

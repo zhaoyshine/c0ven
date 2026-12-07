@@ -175,6 +175,24 @@ def test_checkpoints_are_evicted_least_recently_used_kept_last():
     assert cps.victim() is third
 
 
+def test_an_eviction_for_a_checkpoint_not_yet_filled_is_passed_on_although_it_extends_the_victim():
+    pool = PagePool(8)
+    cps = CheckpointPool(1, pool)
+    short, _ = cps.add((1, 2), (), kept=False)
+    short.ready = True
+    passed: list[tuple[int, ...]] = []
+    _, evicted = cps.add((1, 2, 3), (), kept=False, before_evict=lambda ck: passed.append(ck.tokens))
+    assert evicted == [short.id]
+    assert passed == [], "a filled longer checkpoint supersedes the shorter one"
+    (longer,) = cps
+    longer.ready = True
+    _, evicted = cps.add(
+        (1, 2, 3, 4), (), kept=False, before_evict=lambda ck: passed.append(ck.tokens), incoming_extends=False
+    )
+    assert evicted == [longer.id]
+    assert passed == [(1, 2, 3)]
+
+
 def _conversation(s: SeqState, system: int, turns: int, turn: int, first: int) -> tuple[int, ...]:
     """A conversation of `turns` requests, each `turn` tokens longer, checkpointed where its last turn starts and at
     the end of its system prompt (kept), as qwen4exp's rule does. Returns its last prompt."""

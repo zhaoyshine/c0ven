@@ -62,9 +62,16 @@ def by_id(name: str) -> str:
 
 def test_template_efforts_map_openai_levels_onto_the_models(model: Model):
     efforts = model.template.efforts
-    assert efforts == Efforts(("low", "medium", "xhigh"), integers=False)
+    assert efforts == Efforts(("low", "medium", "high", "xhigh"), integers=False)
     levels = {level: efforts.nearest(level) for level in EFFORTS if level != "none"}
-    assert levels == {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+    assert levels == {
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "xhigh",
+    }
 
 
 def test_template_renders_a_system_prompt(model: Model):

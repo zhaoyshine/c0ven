@@ -35,7 +35,7 @@ SHARED_ASSERT(sizeof(MoeGroup) == 40, "MoeGroup layout");
 // The shape of kernels/quant/moe.cl's products, for groups of up to a assignments: every work-group computes
 // MOE_WG_ROWS rows of a group's expert, each sub-group MOE_GU_ROWS(a) rows of gate and up or MOE_DOWN_ROWS(type, a)
 // rows of down.
-#define MOE_WG_ROWS 32
+#define MOE_WG_ROWS 16
 #define MOE_GU_ROWS(a) ((a) <= 2 ? 4 : 2)
 #define MOE_DOWN_ROWS(type, a) ((type) == QT_Q2_0 && (a) <= 2 ? 8 : 4)
 

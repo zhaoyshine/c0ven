@@ -84,7 +84,7 @@ build/core/libengine.so` resolves them offline.
 
 ## The file
 
-    {"event":"meta","schema":"c0ven.profile/1","created_ns":...,"pid":...,"version":"0.27.0","abi":24,
+    {"event":"meta","schema":"c0ven.profile/1","created_ns":...,"pid":...,"version":"0.29.0","abi":27,
      "clock":"CLOCK_MONOTONIC","level":3,"gpu":2,"stacks":true,"slots":2,"cards":2}
     {"event":"thread","slot":1,"tid":4243,"name":"engine"}
     {"event":"span","id":17,"parent":9,"trace":7,"name":"kernel:matvec","cat":"kernel","tid":1,"plan":55,

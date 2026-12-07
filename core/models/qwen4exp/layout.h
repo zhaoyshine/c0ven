@@ -27,6 +27,11 @@
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
 
+// MTP's source row for each of the step's 16 rows, stored in StepPlan::pad and pad2[0].
+SHARED_FN u64 q_mtp_pack_row(u32 row, u32 source) { return (u64)source << (4 * row); }
+SHARED_FN u32 q_mtp_source(u32 low, u32 high, u32 row) { return ((row < 8 ? low : high) >> (4 * (row % 8))) & 15; }
+SHARED_ASSERT(STEP_MAX_ROWS <= 16, "the MTP row map holds 16 rows");
+
 // The DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"): Qwen3-shaped layers that read the main
 // model's hidden states at five layers. Its norms take no +1.
 #define DF_EMBD 2560                  // its hidden size; the main file's embedding must equal it
@@ -101,19 +106,6 @@ SHARED_ASSERT(sizeof(SlotRope) == 32, "SlotRope layout");
 // s npp + i of its own pool.
 #ifdef __OPENCL_C_VERSION__
 SHARED_ASSERT(KV_PAGE_CELLS == Q_IDX_BLOCK, "a page is one indexer block");  // shape.cpp's static_assert checks this
-#endif
-#define KV_NO_PAGE 0xffffffffu
-
-// A cell's index in the pool, from the page holding it and its position in the sequence.
-SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
-
-#ifdef __OPENCL_C_VERSION__
-// The page holding a slot's position: from the slot's row of the table (npp entries), or with no table the slot's own
-// run of npp pages.
-static inline uint kv_page(__global const uint *pt, uint npp, uint slot, uint pos) {
-  uint i = slot * npp + pos / KV_PAGE_CELLS;
-  return pt ? pt[i] : i;
-}
 #endif
 
 #endif

@@ -140,6 +140,7 @@ def prompt_with(
         (BUDGET_TEMPLATE, "/v1/chat/completions", {"reasoning_effort": "minimal"}, "50"),
         (BUDGET_TEMPLATE, "/v1/chat/completions", {"chat_template_kwargs": {"reasoning_effort": 30}}, "30"),
         (BUDGET_TEMPLATE, "/v1/messages", {"reasoning_effort": "xhigh"}, "100"),
+        (BUDGET_TEMPLATE, "/v1/messages", {"output_config": {"effort": "max"}}, "100"),
         (BUDGET_TEMPLATE, "/v1/messages", {"chat_template_kwargs": {"reasoning_effort": 30}}, "30"),
     ],
 )
@@ -156,6 +157,49 @@ def test_reasoning_effort_becomes_a_level_the_template_accepts(
     engine.output = "Hello."
     prompt = prompt_with(model, engine, tokenizer, template=template, path=path, body=body)
     assert prompt.startswith(f"effort {effort}\n")
+
+
+@pytest.mark.parametrize(
+    ("config", "extra", "expected"),
+    [
+        ({"effort": "low"}, {"reasoning_effort": "none"}, "low"),
+        ({"effort": "medium"}, {}, "medium"),
+        ({"effort": "high"}, {}, "xhigh"),
+        ({"effort": "xhigh"}, {}, "xhigh"),
+        ({"effort": "max"}, {}, "xhigh"),
+        ({"effort": "max"}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}, "medium"),
+        ({"effort": None}, {"reasoning_effort": "low"}, "low"),
+    ],
+)
+def test_anthropic_output_effort_in_the_rendered_prompt(
+    model: Model,
+    engine: FakeEngine,
+    tokenizer: Tokenizer,
+    *,
+    config: dict[str, object],
+    extra: dict[str, object],
+    expected: str,
+):
+    body = {"messages": [{"role": "user", "content": "hi"}], "output_config": config, **extra}
+    with TestClient(create_app(replace(model, template=ChatTemplate(LEVEL_TEMPLATE)), engine)) as c:
+        count = c.post("/v1/messages/count_tokens", json=body)
+        message = c.post("/v1/messages", json={**body, "max_tokens": 50})
+    assert message.status_code == count.status_code == 200
+    (prompt,) = engine.prompts
+    assert tokenizer.decode(prompt, skip_special_tokens=False).startswith(f"effort {expected}\n")
+    assert count.json() == {"input_tokens": len(prompt)}
+
+
+@pytest.mark.parametrize(
+    ("config", "field"),
+    [([], "output_config"), ({"effort": "none"}, "output_config.effort"), ({"effort": 1}, "output_config.effort")],
+)
+def test_anthropic_rejects_invalid_output_effort(client: TestClient, config: object, field: str):
+    body = {"messages": [{"role": "user", "content": "hi"}], "output_config": config}
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        r = client.post(path, json={**body, "max_tokens": 50})
+        assert r.status_code == 400
+        assert field in r.json()["error"]["message"]
 
 
 def test_a_bare_think_starts_the_reasoning(model: Model, engine: FakeEngine, tokenizer: Tokenizer):
@@ -492,6 +536,140 @@ def test_anthropic_tools_both_ways(client: TestClient, engine: FakeEngine, token
     assert "<|im_start|>tool\nsnow" in prompt
 
 
+def test_anthropic_pairs_parallel_tool_results_by_id(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    calls = [{"type": "tool_use", "id": key, "name": "read", "input": {"path": key + ".txt"}} for key in ("a", "b")]
+    results = [
+        {"type": "tool_result", "tool_use_id": "b", "content": "not found", "is_error": True},
+        {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "first result"}]},
+        {"type": "text", "text": "compare them"},
+    ]
+    body = {
+        "messages": [
+            {"role": "user", "content": "read both"},
+            {"role": "assistant", "content": calls},
+            {"role": "user", "content": results},
+        ]
+    }
+    count = client.post("/v1/messages/count_tokens", json=body)
+    assert count.status_code == 200, count.text
+    r = client.post("/v1/messages", json={**body, "max_tokens": 10})
+    assert r.status_code == 200, r.text
+    (ids,) = engine.prompts
+    assert count.json() == {"input_tokens": len(ids)}
+    prompt = tokenizer.decode(ids, skip_special_tokens=False)
+    assert prompt.index("a.txt") < prompt.index("b.txt") < prompt.index("first result")
+    assert prompt.index("first result") < prompt.index("Error: not found") < prompt.index("compare them")
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids", "error"),
+    [
+        (["a"], ["b"], "no tool_use"),
+        (["a", "a"], ["a"], "duplicate tool_use"),
+        (["a"], ["a", "a"], "duplicate tool_result"),
+        (["a", "b"], ["a"], "missing tool_result"),
+        (["a"], [], "missing tool_result"),
+        (["a"], None, "expected a user message"),
+        ([""], ["a"], "tool_use.id must be"),
+        (["a"], [""], "tool_result.tool_use_id must be"),
+        (["a"], [None, "a"], "must come before other content"),
+    ],
+)
+def test_anthropic_rejects_unmatched_tool_results(
+    client: TestClient,
+    path: str,
+    call_ids: list[str],
+    result_ids: list[str | None] | None,
+    error: str,
+    *,
+    engine: FakeEngine,
+):
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "read", "id": key} for key in call_ids]},
+    ]
+    if result_ids is not None:
+        blocks = [
+            {"type": "text", "text": "continue"} if key is None else {"type": "tool_result", "tool_use_id": key}
+            for key in result_ids
+        ]
+        messages.append({"role": "user", "content": blocks})
+    r = client.post(path, json={"max_tokens": 10, "messages": messages})
+    assert r.status_code == 400, r.text
+    assert error in r.json()["error"]["message"]
+    assert not engine.prompts
+
+
+def _search_turn(tool_name: object) -> list[dict[str, Any]]:
+    call = {"type": "tool_use", "name": "lookup_tools", "id": "s1", "input": {"query": "weather"}}
+    parts = [{"type": "text", "text": "Match:"}, {"type": "tool_reference", "tool_name": tool_name}]
+    result = {"type": "tool_result", "tool_use_id": "s1", "content": parts}
+    return [{"role": "assistant", "content": [call]}, {"role": "user", "content": [result]}]
+
+
+def test_anthropic_client_tool_search(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    tools = [
+        {"name": "lookup_tools", "input_schema": {"type": "object"}},
+        {"name": "get_weather", "input_schema": {"properties": {"city": {"type": "string"}}}, "defer_loading": True},
+        {"name": "get_time", "input_schema": {"type": "object"}, "defer_loading": True},
+    ]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "weather?"}]
+    body = {"max_tokens": 400, "messages": messages, "tools": tools, "thinking": {"type": "disabled"}}
+
+    def request() -> tuple[str, dict[str, Any]]:
+        count = client.post("/v1/messages/count_tokens", json=body)
+        response = client.post("/v1/messages", json=body)
+        assert count.status_code == response.status_code == 200
+        assert count.json()["input_tokens"] == len(engine.prompts[-1])
+        return tokenizer.decode(engine.prompts[-1], skip_special_tokens=False), response.json()
+
+    initial, _ = request()
+    assert "lookup_tools" in initial
+    assert "get_weather" not in initial
+    assert "get_time" not in initial
+    messages += _search_turn("get_weather")
+    # A numeric-looking string stays a string only when the discovered schema reaches the output parser.
+    engine.output = CALL.replace("Paris", "123")
+    replay, reply = request()
+    assert '"name": "lookup_tools"' in replay
+    assert '"name": "get_weather"' in replay
+    assert "get_time" not in replay
+    assert "Match:" in replay
+    prefix = initial.split("<|im_start|>assistant\n")[0]
+    assert replay.startswith(prefix)
+    assert '"name": "get_weather"' in replay.split("<|im_start|>tool\n")[1]
+    assert reply["content"][0]["input"] == {"city": "123"}
+    del messages[1:]
+    assert request()[0] == initial
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(("name", "error"), [("absent", "absent"), (None, "tool_name"), ("", "tool_name")])
+def test_anthropic_rejects_invalid_tool_reference(client: TestClient, path: str, name: object, error: str):
+    tools = [{"name": "lookup_tools", "input_schema": {"type": "object"}}]
+    response = client.post(path, json={"max_tokens": 10, "messages": _search_turn(name), "tools": tools})
+    assert response.status_code == 400
+    assert error in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"defer_loading": True}, "defer_loading"),
+        ({"defer_loading": "false"}, "boolean"),
+        ({"defer_loading": True, "cache_control": {"type": "ephemeral"}}, "cache_control"),
+        ({"type": "tool_search_tool_regex_20251119"}, "client"),
+    ],
+)
+def test_anthropic_rejects_unusable_search_tools(client: TestClient, fields: dict[str, Any], error: str):
+    tool = {"name": "find", "input_schema": {"type": "object"}, **fields}
+    body = {"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
+    response = client.post("/v1/messages", json=body)
+    assert response.status_code == 400
+    assert error in response.json()["error"]["message"]
+
+
 def test_anthropic_stream(client: TestClient, engine: FakeEngine):
     engine.output = "Plan.\n</think>\n\nDone." + CALL
     r = client.post(
@@ -585,6 +763,19 @@ def test_the_new_counters_reach_metrics_as_numbers_and_ratios(client: TestClient
     derived = metrics["derived"]
     assert derived["draft_pass_ms"] == 5.0
     assert (derived["layer_accepted_at_1"], derived["layer_stopped_at_share"]) == (0.9, 0.4)
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("index", [1, 2])
+def test_anthropic_system_role_error_for_claude_code(client: TestClient, path: str, index: int):
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    reminder = {"role": "system", "content": [{"type": "text", "text": "reminder"}]}
+    r = client.post(path, json={"max_tokens": 32, "messages": [*history[:index], reminder]})
+    assert r.status_code == 400
+    assert r.json()["error"] == {
+        "type": "invalid_request_error",
+        "message": f"messages.{index}.role: Input should be 'user' or 'assistant'",
+    }
 
 
 def test_anthropic_needs_max_tokens(client: TestClient):

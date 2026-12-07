@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -20,8 +21,12 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/qwen4exp/dflash_drafter.h"
+#include "models/qwen4exp/groups.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mrope.h"
+#include "models/qwen4exp/mtp_drafter.h"
+#include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/ngram.h"
 #include "models/qwen4exp/shape.h"
 #include "quant.h"
@@ -68,13 +73,8 @@ DfConfig read_df_config(const std::string &dir);
 // The BF16 words of one of the drafter's tensors, from dir's model.safetensors. Throws when the tensor is missing,
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
-// The MTP layer's routed experts: its router's rows, from the size of its file in dir. Throws when the file is not a
-// whole number of rows of embd values, or the count has no kernels.
-uint32_t mtp_expert_count(const std::string &dir, uint32_t embd);
-// The drafts a round makes by default: the draft layer's; DFlash 2 drafts a whole window in one pass.
-constexpr uint32_t kDraftMaxLayer = 3, kDraftMaxCap = STEP_MAX_RUN - 1;
 
-class Model final : public engine::Model {
+class Model final : public engine::Model, private MtpPasses, private DflashPasses {
  public:
   Model(const std::string &path, const Options &opt);
   ~Model() override;
@@ -102,35 +102,23 @@ class Model final : public engine::Model {
 
   // With window, the recurrent state is what waits for commit; the KV is written in place.
   std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
-                                           bool prompt = false) override;
+                                           StepInput input = StepInput::decode) override;
   // step_fits_ring at the ring's size now.
   bool step_fits(const StepIn *rows, uint32_t n) const override;
   // Draft-layer passes run beside a commit's work on the cards.
   void commit(uint32_t slot, uint32_t pos0, uint32_t n) override;
   void commit_runs(const CommitRun *runs, uint32_t n) override;
 
-  // The draft layer (mtp.cpp).
-  bool drafting() const override { return mtp_on_ || df_on_; }
-  std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
-                                                  const uint32_t *from = nullptr) override;
-  std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row) override;
-  std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
-  std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                         const std::vector<uint32_t> &keep) override;
-  // The slot's first cell the draft layer attends to (earlier ones were never computed).
-  void mtp_start(uint32_t slot, uint32_t first);
+  Drafter *drafter() override { return drafter_.get(); }
 
-  // The DFlash 2 drafter (dflash.cpp), in place of the draft layer when Options::mtp_dir holds its files. Context
-  // rows put the features of the decode step's rows into the slot's ring; a block's rows after its token are mask
-  // tokens, and attend to the ring.
-  bool dflash() const override { return df_on_; }
-  std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *ctx, uint32_t nctx, const DraftBlock *blocks,
-                                                           uint32_t nblocks) override;
-  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) override;
-  // mtp_start, or DFlash 2's.
-  void draft_start(uint32_t slot, uint32_t first) override;
-  uint32_t draft_max_default() const override { return df_on_ ? kDraftMaxCap : kDraftMaxLayer; }
-  uint32_t draft_max_cap() const override { return kDraftMaxCap; }
+  // Direct list calls for comparison with the bound MTP and DFlash providers.
+  MtpScores mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
+                        const uint32_t *from = nullptr);
+  std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row);
+  void mtp_start(uint32_t slot, uint32_t first) override;
+  DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
+  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
+  void df_start(uint32_t slot, uint32_t first) override;
   // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
   // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x DF_EMBD).
   std::vector<uint16_t> df_features(uint32_t row);
@@ -157,6 +145,7 @@ class Model final : public engine::Model {
   // With Options::trace: the last prompt chunk's (or decode step's) time on a card per kernel, largest first.
   std::vector<TraceRow> prompt_trace(uint32_t card) const;
   std::vector<TraceRow> step_trace(uint32_t card) const;
+  bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
   std::vector<TraceRow> df_trace(uint32_t card) const;  // the last DFlash 2 block pass
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
   std::vector<uint32_t> routing_counts() const;
@@ -178,6 +167,8 @@ class Model final : public engine::Model {
   // Neither set_pages nor copy_cells waits for a window's commit, which reads no KV.
   uint32_t kv_pages() const override { return kv_pages_; }
   uint32_t pages_per_slot() const override { return npp_; }
+  uint64_t checkpoint_layout() const override { return checkpoint_layout_of(groups_); }
+  uint32_t page_classes() const override { return page_classes_; }
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) override;
   void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override;
   // With Options::share_kv (kv_share.cpp) the expert cache may take the memory of the pool's pages from in_use up,
@@ -186,6 +177,11 @@ class Model final : public engine::Model {
   void kv_need(uint32_t in_use, uint32_t resident = UINT32_MAX) override;
   void kv_ahead() override;
   void kvs_drop(uint32_t slot, uint32_t pages) override;
+  // Whole pages to and from host memory for the disk tier (state.cpp): K and V from the host copies when streamed.
+  void kv_back(uint32_t pages) override;
+  uint64_t kv_page_bytes() const override;
+  void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) override;
+  void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) override;
 
   // Adaptive swaps (swap.cpp): a round makes the clearest swaps first.
   void note_prompt_routing(bool add) override;
@@ -234,17 +230,23 @@ class Model final : public engine::Model {
   void load_experts(bool first);
   std::unique_ptr<HostLayer> host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
                                         uint64_t stg_bytes, uint32_t positions);
-  void record(Card &card, uint32_t width, bool kvs = true);  // kvs: with the streamed pool's claim
+  void record(Card &card, uint32_t width, bool kvs = true, bool head = true);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
-  uint64_t mtp_bytes() const;
+  // Provider reads: from contains original row indices in the producing target pass.
+  std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
+                                                      const std::vector<uint32_t> &keep, const uint32_t *from) override;
+  MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
   void load_mtp(Card &card);
   void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
-                                              uint32_t src_rows);
+                                              uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                               const uint32_t *from);
-  bool init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
+  DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+                            std::span<const DfBlock> blocks) override;
+  DfCandidates df_submit(const DfBlock *blocks, uint32_t nblocks);
+  void init_dflash();  // DFlash 2's host buffers, when Options::draft_dir holds its files
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // A block list's key: its width and its head's.
@@ -313,7 +315,8 @@ class Model final : public engine::Model {
   void ring_sync();
   void own_levels();
   uint32_t cache_slots(uint32_t l, size_t blocks) const;
-  void share_cards(bool first, uint64_t budget, const std::vector<uint64_t> &stg_bytes, std::vector<uint32_t> &count);
+  void share_cards(bool first, const std::vector<uint64_t> &budget, const std::vector<uint64_t> &stg_bytes,
+                   std::vector<uint32_t> &count);
   void map_cache(Card &card, uint32_t l, size_t blocks);
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
@@ -349,7 +352,21 @@ class Model final : public engine::Model {
   double measure_copy(uint32_t card);
   void settle_arena();
   uint32_t ngram_ev() const;  // the event the host signals when a decode step's n-gram rows are in
-  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // card c's indexer candidates of attention layer attn are out
+  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // rank c's indexer candidates of attention layer attn are out
+  uint32_t handoff_ev(uint32_t dev) const;           // decode residual handoff event for physical card dev
+  uint32_t df_tap_ev(uint32_t k) const;              // decode DFlash 2 target tap k copied to df_feat_host_
+  uint32_t ngroups() const { return static_cast<uint32_t>(groups_.size()); }
+  uint32_t group_width(uint32_t g) const { return groups_[g].w; }
+  uint32_t last_width() const { return groups_.back().w; }
+  Card &group_card(uint32_t g, uint32_t c) { return *cards_[groups_[g].devs[c]]; }
+  const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
+  Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
+  const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
+  Region &kv_home(uint32_t x);
+  const Region &kv_home(uint32_t x) const;
+  bool peer_access(uint32_t a, uint32_t b) const {
+    return a < p2p_mat_.size() && b < p2p_mat_[a].size() && p2p_mat_[a][b];
+  }
 
   Options opt_;
   GgufModel gguf_;
@@ -365,7 +382,14 @@ class Model final : public engine::Model {
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
   uint32_t ncards_ = 1;
-  bool p2p_ = false;       // cards 0 and 1 can copy device memory directly (ze::Runtime::peer_access)
+  uint32_t page_classes_ = 1;               // max group width (1 or 2): KV page pool class count
+  std::vector<Group> groups_;               // asymmetric layer groups of width 1 or 2
+  std::vector<uint32_t> layer_group_;       // layer -> group index
+  std::vector<std::vector<bool>> p2p_mat_;  // [a][b]: direct peer access between physical cards a and b
+  bool p2p_ = false;       // true when every width-2 group has direct peer access
+  float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
+  float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
+  uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][DF_FEAT] decode DFlash 2 target features across groups
   bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
   std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
@@ -379,6 +403,7 @@ class Model final : public engine::Model {
   std::vector<uint32_t> kvs_to_;    // [slot] the position its pages are claimed through (kvs_claim), 0: not settled
   uint32_t ring_level_ = 0;         // the ring's size on the cards (kst[4])
   uint32_t nslots_cached_ = 0;
+  std::vector<uint32_t> group_floor_;  // per group: minimum cached experts per layer (share_kv and wake)
   bool asleep_ = false;
   struct StagedTensor {
     GgufTensor t;
@@ -400,8 +425,8 @@ class Model final : public engine::Model {
   std::vector<std::vector<ImageBlock>> blocks_;  // [slot] their blocks
   bool commit_pending_ = false;    // the last commit was executed and not yet waited for
   // The draft layer's plan, inputs, exchanges, events and candidates.
-  bool mtp_on_ = false;
-  uint32_t mtp_type_ = QT_IQ4_NL;  // the draft layer's experts' type
+  std::optional<MtpShape> mtp_shape_;
+  MtpSplit mtp_split_{};
   StepPlan *mplan_ = nullptr, *mrest_ = nullptr;  // a pass's rows, and the rows that run the whole layer
   float *membed_ = nullptr, *mex1_ = nullptr, *mex2_ = nullptr;
   uint32_t *mtop_idx_ = nullptr, *mtop_n_ = nullptr;
@@ -410,8 +435,6 @@ class Model final : public engine::Model {
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
   DfConfig dfc_;             // with df_on_
-  uint32_t mtp_experts_ = 0;  // with mtp_on_: the MTP layer's routed experts
-  std::string mtp_module_;    // with mtp_on_: the kernel module built for that count
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;
   float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][DF_EMBD]
@@ -456,6 +479,7 @@ class Model final : public engine::Model {
   std::vector<uint32_t> kv_div_;
   std::vector<uint32_t> kv_cap_;  // per KV region: its pages at most (the pool's, or the ring's)
   std::vector<bool> kv_ring_;     // per KV region: a ring region
+  std::vector<uint32_t> kv_g_;    // per KV region: the group whose attention layer owns it
   std::vector<Evict> evict_next_;
   uint32_t evict_to_ = 0;         // the pages evict_next_ backs
   uint32_t ring_to_ = 0;          // and the ring pages
@@ -537,6 +561,7 @@ class Model final : public engine::Model {
   uint64_t vgen_ = 0;
   std::vector<uint64_t> slot_gen_;  // [slot]
   std::unique_ptr<ze::EventPool> vevents_;
+  std::unique_ptr<Drafter> drafter_;
 };
 
 }  // namespace engine::qwen4exp

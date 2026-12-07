@@ -144,6 +144,10 @@ def load_library(path: Path | None = None) -> ctypes.CDLL:
         "engine_checkpoint": ([_ctx, _u32, _u32], ctypes.c_int),
         "engine_restore": ([_ctx, _u32, _u32], ctypes.c_int),
         "engine_drop": ([_ctx, _u32], ctypes.c_int),
+        "engine_save_pages": ([_ctx, _p_u32, _u32, ctypes.c_char_p], ctypes.c_int),
+        "engine_load_pages": ([_ctx, _p_u32, _u32, ctypes.c_char_p], ctypes.c_int),
+        "engine_save_checkpoint": ([_ctx, _u32, ctypes.c_char_p], ctypes.c_int),
+        "engine_load_checkpoint": ([_ctx, _u32, ctypes.c_char_p, _u32], ctypes.c_int),
         "engine_read_timing": ([_ctx, ctypes.POINTER(abi.CTiming), _u32, _p_u32], ctypes.c_int),
         "engine_read_stats": ([_ctx, ctypes.POINTER(abi.CStats)], ctypes.c_int),
         "engine_read_profile": ([_ctx, ctypes.POINTER(abi.CProfileStats)], ctypes.c_int),
@@ -214,6 +218,10 @@ class Core(Protocol):
     def checkpoint(self, slot: int, checkpoint_id: int) -> None: ...
     def restore(self, slot: int, checkpoint_id: int) -> None: ...
     def drop(self, checkpoint_id: int) -> None: ...
+    def save_pages(self, pages: Sequence[int], path: str) -> None: ...
+    def load_pages(self, pages: Sequence[int], path: str) -> None: ...
+    def save_checkpoint(self, checkpoint_id: int, path: str) -> None: ...
+    def load_checkpoint(self, checkpoint_id: int, path: str, tokens: int) -> None: ...
     def read_timing(self, cap: int) -> list[abi.CTiming]: ...
     def read_stats(self) -> abi.CStats: ...
     def read_profile(self) -> abi.CProfileStats: ...
@@ -300,6 +308,22 @@ class CtypesCore:
 
     def drop(self, checkpoint_id: int) -> None:
         self._check(self._lib.engine_drop(self._ctx, checkpoint_id), "drop")
+
+    def save_pages(self, pages: Sequence[int], path: str) -> None:
+        ids = (_u32 * len(pages))(*pages)
+        self._check(self._lib.engine_save_pages(self._ctx, ids, len(pages), path.encode()), "save_pages")
+
+    def load_pages(self, pages: Sequence[int], path: str) -> None:
+        ids = (_u32 * len(pages))(*pages)
+        self._check(self._lib.engine_load_pages(self._ctx, ids, len(pages), path.encode()), "load_pages")
+
+    def save_checkpoint(self, checkpoint_id: int, path: str) -> None:
+        self._check(self._lib.engine_save_checkpoint(self._ctx, checkpoint_id, path.encode()), "save_checkpoint")
+
+    def load_checkpoint(self, checkpoint_id: int, path: str, tokens: int) -> None:
+        self._check(
+            self._lib.engine_load_checkpoint(self._ctx, checkpoint_id, path.encode(), tokens), "load_checkpoint"
+        )
 
     def read_timing(self, cap: int) -> list[abi.CTiming]:
         n = _u32()
@@ -401,11 +425,14 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "no model file")
         if config.slots > abi.MAX_STEP_SLOTS:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{config.slots} slots > {abi.MAX_STEP_SLOTS}")
+        if config.max_cards > abi.MAX_CARDS:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
         self._model_path = config.shard_paths[0].encode()
         c = abi.CConfig()
         c.model_path = self._model_path
         c.slots = config.slots
         c.max_ctx = config.max_context
+        c.max_cards = config.max_cards
         c.cpu_threads = config.cpu_workers
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
@@ -473,6 +500,8 @@ class NativeEngine:
             expert_budget=tuple(int(info.expert_budget[i]) for i in range(info.cards)),
             fetch_rows=int(info.fetch_rows),
             decode_weight=int(info.decode_weight),
+            page_classes=int(info.page_classes),
+            checkpoint_layout=int(info.checkpoint_layout),
         )
 
     def sleep(self) -> None:
@@ -598,6 +627,20 @@ class NativeEngine:
     def drop(self, checkpoint_id: int) -> None:
         self._core.drop(checkpoint_id)
         self._checkpoint_len.pop(checkpoint_id, None)
+
+    def save_pages(self, pages: Sequence[int], path: Path) -> None:
+        self._core.save_pages(pages, str(path))
+
+    def load_pages(self, pages: Sequence[int], path: Path) -> None:
+        self._core.load_pages(pages, str(path))
+
+    def save_checkpoint(self, checkpoint_id: int, path: Path) -> None:
+        self._core.save_checkpoint(checkpoint_id, str(path))
+
+    def load_checkpoint(self, checkpoint_id: int, path: Path, tokens: int) -> None:
+        self._checkpoint_len.pop(checkpoint_id, None)
+        self._core.load_checkpoint(checkpoint_id, str(path), tokens)
+        self._checkpoint_len[checkpoint_id] = tokens
 
     def poll(self, max_events: int = 256) -> list[Event]:
         self._collect()

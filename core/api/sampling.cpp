@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace engine {
 
@@ -64,6 +65,15 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
     if (r <= 0) return {c[i].token, p[i] / sum};
   }
   return {c[k - 1].token, p[k - 1] / sum};
+}
+
+int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) {
+  if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
+  DraftSampling &s = requests_[request];
+  const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
+  if (probability < min_probability_) return kNoToken;
+  if (penalised(s.settings)) s.history.push_back(token);
+  return token;
 }
 
 }  // namespace engine

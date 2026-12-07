@@ -152,6 +152,50 @@ def test_an_image_from_the_responses_api_reaches_the_engine(model: Model, tokeni
     assert im.tokens == 64
 
 
+def test_anthropic_tool_result_images_stay_with_their_calls(model: Model, tokenizer: Tokenizer):
+    engine = FakeEngine(tokenizer, image_tokens_max=64)
+    raw = [png(32, 32, seed) for seed in range(3)]
+    blocks = [
+        {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(im).decode()},
+        }
+        for im in raw
+    ]
+    calls = [{"type": "tool_use", "id": key, "name": "read", "input": {"file": key}} for key in ("a", "b")]
+    results = [
+        {"type": "tool_result", "tool_use_id": "b", "content": [blocks[1]]},
+        {
+            "type": "tool_result",
+            "tool_use_id": "a",
+            "is_error": True,
+            "content": [{"type": "text", "text": "first:"}, blocks[0], {"type": "text", "text": "after"}],
+        },
+    ]
+    messages = [
+        {"role": "user", "content": "read both"},
+        {"role": "assistant", "content": calls},
+        {"role": "user", "content": [*results, {"type": "text", "text": "user:"}, blocks[2]]},
+    ]
+    with TestClient(create_app(model, engine)) as client:
+        count = client.post("/v1/messages/count_tokens", json={"messages": messages})
+        reply = client.post("/v1/messages", json={"messages": messages, "max_tokens": 8})
+        engine.image_tokens_max = 0
+        text_only = client.post("/v1/messages/count_tokens", json={"messages": messages})
+    assert text_only.status_code == 400
+    assert "reads no images" in text_only.json()["error"]["message"]
+    assert reply.status_code == 200, reply.text
+    (prompt,) = engine.prompts
+    assert count.json() == {"input_tokens": len(prompt)}
+    (sent,) = engine.images
+    assert [im.pixels for im in sent] == [images.prepare(im, 64)[2] for im in raw]
+    for im, prefix in zip(sent, ("tool\nError: first:", "tool\n", "user\nuser:"), strict=True):
+        before = tokenizer.decode(prompt[: im.first - 1], skip_special_tokens=False)
+        assert before.endswith("<|im_start|>" + prefix)
+    after = prompt[sent[0].first + sent[0].tokens :]
+    assert tokenizer.decode(after, skip_special_tokens=False).startswith("<|vision_end|>after<|im_end|>")
+
+
 def test_images_are_refused_by_an_engine_without_them(model: Model, tokenizer: Tokenizer):
     engine = FakeEngine(tokenizer)
     url = "data:image/png;base64," + base64.b64encode(png(64, 64)).decode()

@@ -1,5 +1,7 @@
 #include "prof/prof.h"
 
+#include "engine_api.h"
+
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -501,10 +503,10 @@ void start(const Config &c) {
   char meta[512];
   std::snprintf(meta, sizeof meta,
                 "{\"event\":\"meta\",\"schema\":\"c0ven.profile/1\",\"created_ns\":%llu,\"pid\":%d,"
-                "\"version\":\"%s\",\"abi\":24,\"clock\":\"CLOCK_MONOTONIC\",\"level\":%d,\"gpu\":%d,"
+                "\"version\":\"%s\",\"abi\":%d,\"clock\":\"CLOCK_MONOTONIC\",\"level\":%d,\"gpu\":%d,"
                 "\"stacks\":%s,\"slots\":%u,\"cards\":%u}\n",
                 static_cast<unsigned long long>(p.started_ns), static_cast<int>(::getpid()), c.version.c_str(),
-                c.level, c.gpu, c.stacks ? "true" : "false", c.slots, c.cards);
+                ENGINE_API_VERSION, c.level, c.gpu, c.stacks ? "true" : "false", c.slots, c.cards);
   p.buf += meta;
   p.writer = std::thread([&p] {
     for (;;) {

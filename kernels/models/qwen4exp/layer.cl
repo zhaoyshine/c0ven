@@ -4,42 +4,25 @@
 // are tokens of several sequences or a draft window's positions; row r is at r * width, grids are recorded for the
 // width and return past nrows. Recurrent state updates row by row; all rows' K and V are stored before any attends.
 #include "a8.h"
+#include "attn_merge.h"
 #include "builtins.h"
 #include "layout.h"
+#include "math.h"
 #include "moe_tile.h"
+#include "plan.h"
+#include "ring_commit.h"
 #include "step.h"
+#include "sync.h"
 #include "topk.h"
 #include "xmx.h"
 
+#define RT_EXPERTS Q_EXPERTS
+#define RT_USED Q_USED
 #define RT_SG SG_SIZE
 #include "route.h"
 
-static inline float silu(float x) { return x / (1.0f + exp(-x)); }
-static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
-static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
-
-// Sum over the work-group (at most 1024 work-items, sub-groups of 16). red has 64 floats.
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
-
-static inline float wg_max(float v, __local float *red) {
-  v = sg_max(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = -INFINITY;
-  for (uint i = 0; i < nsg; i++) t = fmax(t, red[i]);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
+#define MG_USED Q_USED
+#include "moe_group.h"
 
 // NeoX RoPE on the first Q_ROT dimensions of a head held in local memory: pairs (i, i + 32), angle
 // pos * base^(-2i / 64) (section 3.3), scaled by fs and the range yl to yh past the trained context (yarn.h). Every
@@ -221,6 +204,98 @@ REQD_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ush
     if (t0 + 8 < ntok) barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
+
+// The same up projection and mix for 16 values a work-group: twice the work-groups, the a8 form of x by quantize_a8
+// afterwards (the same bytes as the fused store). Groups (Q_EMBD / 16), 128.
+REQD_SG __kernel void hc_up_mix_xmx16(__global const ushort *W, __global const ushort *lrb, __global const float *n,
+                                      __global const StepPlan *plan, __global float *x, __global ushort *xb) {
+  __local uint lru[8][Q_HC_LR / 2];
+  __local float ns[8][Q_HC][16];
+  __local float xs[8][16];
+  const uint g = get_group_id(0), sg = sg_id(), nsg = get_num_sub_groups(), lane = sg_lane();
+  const uint lid = get_local_id(0), lsz = get_local_size(0), ntok = plan->nrows, per_sg = 16u / nsg;
+  for (uint t0 = 0; t0 < ntok; t0 += 8) {
+    const uint tm = min(8u, ntok - t0);
+    const uint total = tm * (Q_HC_LR / 2);
+    __global const uint *src = (__global const uint *)(lrb + (ulong)t0 * Q_HC_LR);
+    for (uint idx = lid; idx < total; idx += lsz) lru[idx / (Q_HC_LR / 2)][idx % (Q_HC_LR / 2)] = src[idx];
+    const uint ntotal = tm * Q_HC * 16u;
+    for (uint idx = lid; idx < ntotal; idx += lsz) {
+      const uint ms = idx >> 4, j = idx & 15u, m = ms / Q_HC, s = ms % Q_HC;
+      ns[m][s][j] = n[(ulong)(t0 + m) * Q_HC_DIM + (ulong)s * Q_EMBD + g * 16u + j];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint vi = 0; vi < per_sg; vi++) {
+      const uint local_i = sg * per_sg + vi;
+      const uint i = g * 16u + local_i;
+      for (uint s = 0; s < Q_HC; s++) {
+        __global const ushort *wrow = W + ((ulong)i * Q_HC + s) * Q_HC_LR;
+        float a[8];
+        {
+          const uint4 w0 = intel_sub_group_block_read4((__global const uint *)wrow);
+          const float f0 = as_float(w0.s0 << 16), f1 = as_float(w0.s0 & 0xffff0000u);
+          const float f2 = as_float(w0.s1 << 16), f3 = as_float(w0.s1 & 0xffff0000u);
+          const float f4 = as_float(w0.s2 << 16), f5 = as_float(w0.s2 & 0xffff0000u);
+          const float f6 = as_float(w0.s3 << 16), f7 = as_float(w0.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[lane], u1 = lm[16 + lane], u2 = lm[32 + lane], u3 = lm[48 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] = (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint4 w1 = intel_sub_group_block_read4((__global const uint *)(wrow + 128));
+          const float f0 = as_float(w1.s0 << 16), f1 = as_float(w1.s0 & 0xffff0000u);
+          const float f2 = as_float(w1.s1 << 16), f3 = as_float(w1.s1 & 0xffff0000u);
+          const float f4 = as_float(w1.s2 << 16), f5 = as_float(w1.s2 & 0xffff0000u);
+          const float f6 = as_float(w1.s3 << 16), f7 = as_float(w1.s3 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[64 + lane], u1 = lm[80 + lane], u2 = lm[96 + lane], u3 = lm[112 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float p2 = fma(f4, as_float(u2 << 16), f5 * as_float(u2 & 0xffff0000u));
+            const float p3 = fma(f6, as_float(u3 << 16), f7 * as_float(u3 & 0xffff0000u));
+            a[m] += (p0 + p1) + (p2 + p3);
+          }
+        }
+        {
+          const uint2 w2 = intel_sub_group_block_read2((__global const uint *)(wrow + 256));
+          const float f0 = as_float(w2.s0 << 16), f1 = as_float(w2.s0 & 0xffff0000u);
+          const float f2 = as_float(w2.s1 << 16), f3 = as_float(w2.s1 & 0xffff0000u);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+            if (m >= tm) break;
+            __local const uint *lm = lru[m];
+            const uint u0 = lm[128 + lane], u1 = lm[144 + lane];
+            const float p0 = fma(f0, as_float(u0 << 16), f1 * as_float(u0 & 0xffff0000u));
+            const float p1 = fma(f2, as_float(u1 << 16), f3 * as_float(u1 & 0xffff0000u));
+            const float av = sg_sum(a[m] + (p0 + p1));
+            if (lane == 0) {
+              const float term = ns[m][s][local_i] * sigmoid(av);
+              xs[m][local_i] = s == 0 ? term : xs[m][local_i] + term;
+            }
+          }
+        }
+      }
+      if (lane == 0) {
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          if (m >= tm) break;
+          const float out_v = xs[m][local_i] * Q_HC_MEAN;
+          const uint row = t0 + m;
+          x[(ulong)row * Q_EMBD + i] = out_v;
+          xb[(ulong)row * Q_EMBD + i] = f32_to_bf16(out_v);
+        }
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
 #else
 #define UPM_SGS (128 / XMX_LANES)
 REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ushort *lrb, __global const float *n,
@@ -278,7 +353,8 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
 }
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
-// same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
+// same order as the two kernels, and step_rows_test's reference for their split. Up to two cards. Groups (Q_HC, width),
+// 256.
 REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
                                       uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
                                       __global float *R, __global float *out, __global ushort *outb) {
@@ -315,6 +391,62 @@ REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint
     if (ncards > 1) yy += vload4(lid + 512, p1);
     v2 = vload4(lid + 512, rb) + g * yy;
     vstore4(v2, lid + 512, rb);
+    ss += dot(v2, v2);
+  }
+  ss = wg_sum(ss, red);
+  const float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  if (lid < vecs) {
+    const float4 o = v0 * rs * vload4(lid, gb);
+    vstore4(o, lid, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid, obb);
+  }
+  if (lid + 256 < vecs) {
+    const float4 o = v1 * rs * vload4(lid + 256, gb);
+    vstore4(o, lid + 256, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 256, obb);
+  }
+  if (lid + 512 < vecs) {
+    const float4 o = v2 * rs * vload4(lid + 512, gb);
+    vstore4(o, lid + 512, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 512, obb);
+  }
+}
+
+// hc_combine_norm's two halves, split for more work-groups on the cards' partial sums: the combine's values and the
+// norm's sums in the same order. Groups (Q_EMBD / 64, width), 64 and (Q_HC, width), 256.
+__kernel void hc_combine_pair(__global const float *P, uint ncards, uint width, __global const float *inject,
+                              uint inj_stride, __global const StepPlan *plan, __global float *R) {
+  uint i = get_global_id(0), r = get_group_id(1);
+  ROW_OR_RETURN(r)
+  float y = P[(ulong)r * Q_EMBD + i];
+  if (ncards > 1) y = y + P[((ulong)width + r) * Q_EMBD + i];
+  for (uint s = 0; s < Q_HC; s++)
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN) * y;
+}
+
+REQD_SG __kernel void hc_norm_next(__global const float *R, __global const float *gamma, __global const StepPlan *plan,
+                                   __global float *out, __global ushort *outb) {
+  __local float red[64];
+  const uint s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+  ROW_OR_RETURN(r)
+  const ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
+  __global const float *rb = R + base;
+  __global float *ob = out + base;
+  __global ushort *obb = outb + base;
+  __global const float *gb = gamma + (ulong)s * Q_EMBD;
+  const uint vecs = Q_EMBD / 4;
+  float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f;
+  float ss = 0.0f;
+  if (lid < vecs) {
+    v0 = vload4(lid, rb);
+    ss += dot(v0, v0);
+  }
+  if (lid + 256 < vecs) {
+    v1 = vload4(lid + 256, rb);
+    ss += dot(v1, v1);
+  }
+  if (lid + 512 < vecs) {
+    v2 = vload4(lid + 512, rb);
     ss += dot(v2, v2);
   }
   ss = wg_sum(ss, red);
@@ -381,12 +513,7 @@ __kernel void gdn_conv_commit(__global const float *wm, __global float *state, u
                               __global const CommitPlan *cp) {
   uint ch = get_global_id(0);
   if (ch >= nch) return;
-  for (uint k = 0; k < cp->nruns; k++) {
-    __global const CommitRun *run = cp->runs + k;
-    __global float *st = state + run->slot * slot_stride;
-    for (uint r = 0; r < run->n; r++)
-      st[((run->pos0 + r) % Q_GDN_HIST) * nch + ch] = wm[(ulong)(run->row0 + r) * nch + ch];
-  }
+  ring_commit_channel(wm, nch, state, slot_stride, nch, 0u, ch, Q_GDN_HIST, cp);
 }
 
 // The recurrence's state by column: value column j of a head is 4 neighbouring lanes of one sub-group, lane part p
@@ -865,16 +992,9 @@ REQD_SG __kernel void attn_merge(__global const float *Q, uint nq, __global cons
   ROW_OR_RETURN(r)
   uint ns = (ncells[r] + ATT_SPLIT - 1) / ATT_SPLIT;
   __global const float *pt = part + ((ulong)r * nq + lh) * ATT_SPLITS * ATT_PART;
-  float mx = -INFINITY;
-  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * ATT_PART + Q_ATT_D]);
-  float acc = 0.0f, sum = 0.0f;
-  for (uint s = 0; s < ns; s++) {
-    float f = exp(pt[s * ATT_PART + Q_ATT_D] - mx);
-    acc += f * pt[s * ATT_PART + d];
-    sum += f * pt[s * ATT_PART + Q_ATT_D + 1];
-  }
+  const float v = attn_merge_splits(pt, ns, ATT_PART, Q_ATT_D, d, 0.0f, false, false);
   float gate = Q[((ulong)r * nq + lh) * 2 * Q_ATT_D + Q_ATT_D + d];
-  const float y = acc / sum * sigmoid(gate);
+  const float y = v * sigmoid(gate);
   out[((ulong)r * nq + lh) * Q_ATT_D + d] = y;
   if (!oa) return;
   os[d] = y;
@@ -933,9 +1053,8 @@ static inline void rt_publish(__global MissJob *job, uint n, __global const Step
   sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
   if (sg_lane() == 0) {
     job->nmiss = n;
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-    atomic_store_explicit((volatile __global atomic_uint *)&job->seq, plan->step, memory_order_release,
-                          memory_scope_all_svm_devices);
+    svm_release_fence();
+    svm_store_release_u32(&job->seq, plan->step);
   }
 }
 
@@ -988,12 +1107,7 @@ __kernel void cpu_wait(__global const uint *nmiss, __global const uint *ans_seq,
   uint any = 0;
   for (uint r = 0; r < plan->nrows; r++) any += nmiss[r];
   if (any == 0) return;
-  const uint want = plan->step;
-  for (uint i = 0; i < (1u << 30); i++) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
-    if (*(volatile __global const uint *)ans_seq == want) return;
-  }
-  *stuck = 1;
+  if (!svm_wait_flag(ans_seq, plan->step, 1u << 30)) *stuck = 1;
 }
 
 // This card's partial sum of the block (4.3, 4.4) for row r: the cached experts' outputs y[r][k] weighted in rank
@@ -1009,103 +1123,20 @@ __kernel void moe_combine(__global const float *y, __global const float *w, __gl
     if (slots[r * Q_USED + k] >= 0) acc += w[r * Q_USED + k] * y[((ulong)r * Q_USED + k) * Q_EMBD + i];
   acc += sigmoid(rl[(ulong)r * (Q_EXPERTS + 1) + Q_EXPERTS]) * s[(ulong)r * Q_EMBD + i];
   if (cpu && nmiss[r] > 0) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+    svm_acquire_fence();
     acc += ((volatile __global const float *)cpu)[(ulong)r * Q_EMBD + i];
   }
   out[(ulong)r * Q_EMBD + i] = acc;
 }
 
-// The step's cached experts grouped (MoeGroup): every assignment a = r * Q_USED + k of the plan's rows whose slot is
-// on the card joins its expert's group. A row routes to 10 distinct experts, so an expert has at most one assignment
-// per row; one that more than MOE_GROUP_MAX rows route to takes a group for each MOE_GROUP_MAX of its assignments, in
-// order. Groups are numbered by their first assignment, and members ordered, so the result does not depend on
-// scheduling. One work-group of GROUP_WG, a work-item an assignment.
-#define GROUP_WG MOE_GROUP_WG(STEP_ROWS)
-#if STEP_ROWS * Q_USED > GROUP_WG || STEP_ROWS * SG_SIZE > GROUP_WG
-#error "moe_group takes an assignment a work-item, router_group a row a sub-group"
-#endif
-static inline void group_slots(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
-                               __global uint *ngroups, __local int *sl, __local uint *head_of, __local uint *scan) {
-  const uint a = get_local_id(0), n = plan->nrows * Q_USED;
-  sl[a] = a < n ? slots[a] : -1;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  int s = sl[a];
-  uint rank = 0, lead0 = a;  // the expert's assignments before a, and the first of them
-  if (s >= 0)
-    for (uint b = 0; b < a; b++)
-      if (sl[b] == s) {
-        if (lead0 == a) lead0 = b;
-        rank++;
-      }
-  // The first assignment of a's group: the expert's assignment number rank - rank % MOE_GROUP_MAX. For a's expert's
-  // first group, the one loop above found it.
-  const uint first = rank - rank % MOE_GROUP_MAX;
-  uint leader = first == 0 ? lead0 : a;
-  if (s >= 0 && first > 0 && first < rank)
-    for (uint b = 0, seen = 0; b < a; b++)
-      if (sl[b] == s) {
-        if (seen == first) {
-          leader = b;
-          break;
-        }
-        seen++;
-      }
-  bool head = s >= 0 && leader == a;
-  const uint s_inc = sub_group_scan_inclusive_add(head ? 1u : 0u);
-  if (sg_lane() == SG_SIZE - 1) scan[sg_id()] = s_inc;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  uint prefix = 0u;
-  for (uint k = 0; k < sg_id(); k++) prefix += scan[k];
-  const uint total_inc = prefix + s_inc;
-  if (head) head_of[a] = total_inc - 1;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (s >= 0) {
-    uint g = head_of[leader];
-    groups[g].asg[rank % MOE_GROUP_MAX] = a;
-    if (head) {
-      uint cnt = 0;
-      for (uint b = a; b < n && cnt < MOE_GROUP_MAX; b++) cnt += sl[b] == s;
-      groups[g].slot = s;
-      groups[g].n = cnt;
-    }
-  }
-  if (a == GROUP_WG - 1) *ngroups = total_inc;
-}
+// The step's cached experts grouped (MoeGroup, kernels/shared/moe_group.h). One work-group of GROUP_WG.
+#define GROUP_WG MG_WG
 
 REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
                                 __global uint *ngroups) {
   __local int sl[GROUP_WG];
-  __local uint head_of[GROUP_WG], scan[GROUP_WG];
-  group_slots(slots, plan, groups, ngroups, sl, head_of, scan);
-}
-
-// group_slots for a step of one row, by its sub-group: lane a < Q_USED holds assignment a's slot.
-static inline void group_row(int slot, __global MoeGroup *groups, __global uint *ngroups) {
-  const uint a = sg_lane();
-  const int s = a < Q_USED ? slot : -1;
-  uint leader = a, rank = 0, cnt = 0;
-  for (uint b = 0; b < Q_USED; b++) {
-    const int sb = sub_group_broadcast(s, b);
-    if (s >= 0 && sb == s) {
-      if (b < a) {
-        if (leader == a) leader = b;
-        rank++;
-      } else {
-        cnt++;
-      }
-    }
-  }
-  const uint head = s >= 0 && leader == a;
-  const uint g = (uint)sg_shuffle_ul((ulong)sub_group_scan_exclusive_add(head), leader);
-  if (s >= 0) {
-    groups[g].asg[rank] = a;
-    if (head) {
-      groups[g].slot = s;
-      groups[g].n = cnt;
-    }
-  }
-  const uint ng = sub_group_reduce_add(head);
-  if (a == 0) *ngroups = ng;
+  __local uint scan[MG_SCAN_SLM];
+  group_slots(slots, plan, groups, ngroups, sl, scan);
 }
 
 // router and moe_group in one launch: sub-group r routes row r, then the work-group groups the slots. A step of one
@@ -1117,7 +1148,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
                                    __global uint *nmiss, __global MissJob *jobs, __global const StepPlan *plan,
                                    __global MoeGroup *groups, __global uint *ngroups) {
   __local int sl[GROUP_WG];
-  __local uint head_of[GROUP_WG], scan[GROUP_WG];
+  __local uint scan[MG_SCAN_SLM];
   __local uint2 cand[STEP_ROWS * RT_SLM];
   __local int sm[Q_EXPERTS];
   __local float2 ms;
@@ -1136,7 +1167,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
     } else if (jobs) {
       for (uint i = get_local_id(0) - 3 * SG_SIZE; i < Q_EMBD / 4; i += GROUP_WG - 3 * SG_SIZE)
         vstore4(vload4(i, x), i, jobs->x);
-      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+      svm_release_fence();
     }
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
     if (sg != 0) return;
@@ -1149,7 +1180,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
   if (sg < plan->nrows)
     route(sg, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + sg : 0, plan, cand + sg * RT_SLM);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  group_slots(slots_all, plan, groups, ngroups, sl, head_of, scan);
+  group_slots(slots_all, plan, groups, ngroups, sl, scan);
 }
 
 // swiglu_rows, stored only as a8 (a8.h) into ha (rows ff + ff / 8 bytes apart): silu(g) * u for 32 of a row's ff
@@ -1245,12 +1276,7 @@ __kernel void ple_conv(__global const float *N, __global const float *v, __globa
 __kernel void ple_commit(__global const float *N, __global float *hist, ulong slot_stride,
                          __global const CommitPlan *cp) {
   uint ch = get_global_id(0);
-  for (uint k = 0; k < cp->nruns; k++) {
-    __global const CommitRun *run = cp->runs + k;
-    __global float *h = hist + run->slot * slot_stride;
-    for (uint r = 0; r < run->n; r++)
-      h[((run->pos0 + r) % 9) * Q_HC_DIM + ch] = N[(ulong)(run->row0 + r) * Q_HC_DIM + ch];
-  }
+  ring_commit_channel(N, Q_HC_DIM, hist, slot_stride, Q_HC_DIM, 0u, ch, Q_PLE_HIST, cp);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1270,14 +1296,14 @@ __kernel void mtp_norm_e(__global const float *e, __global const float *g, __glo
 }
 
 // mtp_norm_h: out[r] = RMSNorm(H[src_row(r)]) * g over all 10,240 values at once (not per stream). src_row: rows of
-// H in order, or, with chain, the row in 4-bit field r of plan->pad (the draft before's own residual). Groups
+// H in order, or from the MTP pass's source map. Groups
 // (width), 256.
 __kernel void mtp_norm_h(__global const float *H, __global const float *g, uint chain, __global const StepPlan *plan,
                          __global float *out) {
   __local float red[64];
   uint r = get_group_id(0);
   ROW_OR_RETURN(r)
-  __global const float *x = H + (ulong)(chain ? (plan->pad >> (4 * r)) & 15 : r) * Q_HC_DIM;
+  __global const float *x = H + (ulong)(chain ? q_mtp_source(plan->pad, plan->pad2[0], r) : r) * Q_HC_DIM;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_HC_DIM; i += get_local_size(0)) ss += x[i] * x[i];
   float rs = rsqrt(wg_sum(ss, red) / (float)Q_HC_DIM + Q_EPS);

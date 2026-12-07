@@ -31,12 +31,14 @@ inline constexpr uint32_t kCpuRows = 3;
 // p_idx_score_xmx's work-group (prompt_attn.cl): IDX_XMX_ROWS rows by kIdxXmxSg sub-groups of 16 IDX_XMX_TB blocks.
 inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 2 * kIdxXmxSg;
 // The streamed pool (kvs_claim): the logical pages a claim takes past each row's, so the steps that open them need
-// no claim; the pages a row's claim takes at most; the pages a step's rows can claim at most, its miss list; and what
-// a width's list without the claim adds to its key (Model::record).
+// no claim; the pages a row's claim takes at most; and the size of a step's miss list.
 inline constexpr uint32_t kKvsAhead = 32;
 inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 2 + kKvsAhead; }
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * kvs_row_claims(s); }
-inline constexpr uint32_t kKvsSkipList = 16;
+// Each combination of KV claim and head has its own range of list widths.
+inline uint32_t step_list_key(uint32_t width, bool kvs, bool head) {
+  return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS);
+}
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
 // The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
 // and expert kernels compute that many.
@@ -169,10 +171,9 @@ struct Model::MtpCard {
   uint16_t *hc_down[2] = {}, *hc_up[2] = {};  // down: 320 rows then inject's 4
   uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
   float *qn = nullptr, *kn = nullptr;
-  uint16_t *router = nullptr;  // 512 rows, then the shared expert's gate
+  uint16_t *router = nullptr;  // one row per MTP expert, then the shared expert's gate
   uint16_t *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
   uint8_t *cache = nullptr;
-  uint64_t slot_bytes = 0, up_off = 0, down_off = 0;
   int32_t *slot_map = nullptr;
   uint8_t *kc = nullptr, *vc = nullptr;
   uint64_t kv_stride = 0;
@@ -182,6 +183,7 @@ struct Model::MtpCard {
   // Buffers, STEP_MAX_ROWS rows (hn and hs: 4 streams a row).
   float *R = nullptr, *e = nullptr, *en = nullptr, *hn = nullptr, *hs = nullptr;
   uint32_t *first = nullptr;  // per slot: its first cell
+  std::vector<uint32_t> first_host;  // mirror of first, including after a wake
   StepPlan *plan = nullptr;     // the draft step's plan, copied from host memory by each list's first commands
   StepPlan *rest = nullptr;     // the rows of it that run the whole layer, first in the plan
   uint32_t *counts = nullptr;   // counts[i] = i, for row counts that are not the plan's
@@ -218,7 +220,15 @@ struct Model::DfCard {
 };
 
 struct Model::Card {
-  uint32_t c = 0, C = 1;  // this card, and how many
+  uint32_t dev = 0;         // physical card index 0 .. ncards_ - 1
+  uint32_t g = 0;           // group index 0 .. ngroups - 1
+  uint32_t c = 0, C = 1;    // rank within group (0 .. C - 1) and group width (1 or 2)
+  uint32_t l0 = 0, l1 = 0;  // layers [l0, l1) held by this card's group
+  bool p2p = false;         // C == 2 and direct peer access within this group
+  bool last_ = false;       // this card is in the last group
+  bool holds(uint32_t l) const { return l >= l0 && l < l1; }
+  bool first() const { return g == 0; }
+  bool last() const { return last_; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
   uint32_t vocab0 = 0, vocab_n = 0;
   std::vector<Layer> layers;
@@ -252,6 +262,7 @@ struct Model::Card {
   StepPlan *plan = nullptr;  // the step plan, copied from host memory by the decode step's first command
   std::unique_ptr<ze::List> up;
   std::unique_ptr<ze::Queue> step_queue;                  // shared queue for split decode lists (!host_poll_)
+  std::unique_ptr<ze::List> page_copy;                    // regular copy-engine list for whole-page disk tier transfers (state.cpp)
   std::map<uint32_t, std::unique_ptr<ze::List>> lists;    // the decode step, per width (kStepWidths)
   std::map<uint32_t, uint64_t *> trace;                 // their timestamps, with Options::trace
   std::unique_ptr<ze::List> commit;                     // a window's commit (CommitPlan)

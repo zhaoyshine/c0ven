@@ -56,6 +56,12 @@ bool check_peer_probe(ze_result_t r, const std::string &what, std::string *why, 
   return false;
 }
 
+bool peer_probe_allowed(const Card &a, const Card &b) {
+  if (a.is_hpg() || b.is_hpg()) return false;
+  const char *v = std::getenv("ENGINE_NO_P2P");
+  return !(v && *v && std::strcmp(v, "0") != 0);
+}
+
 std::vector<uint8_t> read_file(const std::string &path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) throw std::runtime_error("cannot read " + path);
@@ -798,6 +804,12 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     if (why) *why = msg;
     return false;
   };
+  if (!peer_probe_allowed(cards_[a], cards_[b])) {
+    if (cards_[a].is_hpg() || cards_[b].is_hpg())
+      return fail("Alchemist cards have no peer access; exchanges go through host memory");
+    const char *v = std::getenv("ENGINE_NO_P2P");
+    return fail("peer access is off (ENGINE_NO_P2P=" + std::string(v) + ")");
+  }
   for (int dir = 0; dir < 2; dir++) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     const ze_device_handle_t ds = cards_[s].device, dd = cards_[d].device;

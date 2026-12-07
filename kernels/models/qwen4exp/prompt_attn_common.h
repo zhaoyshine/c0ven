@@ -3,11 +3,12 @@
 #ifndef KERNELS_QWEN4EXP_PROMPT_ATTN_COMMON_H
 #define KERNELS_QWEN4EXP_PROMPT_ATTN_COMMON_H
 
+#include "attn_merge.h"
 #include "layout.h"
+#include "math.h"
+#include "plan.h"
 #include "step.h"
 #include "xmx.h"
-
-static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // A short run's rows (at most PROMPT_SHORT_RUN: a decode row and its drafts) attend as the decode step's attn_split
 // and attn_merge (layer.cl) do: over the cells p_idx_merge chose, read from the 8-bit cache through the page table,
@@ -19,12 +20,6 @@ static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 #define ATT_SPLITS ((Q_IDX_CELLS + ATT_SPLIT - 1) / ATT_SPLIT)
 #define ATT_PART (Q_ATT_D + 2)
 #define ATT_GQA (Q_ATT_H / Q_ATT_KV)
-
-// Row y of the short runs' grid: its run's plan, or null when the run is long or holds no row y.
-static inline __global const PromptPlan *short_row(__global const PromptPlan *runs, uint y) {
-  __global const PromptPlan *pp = runs + y / PROMPT_SHORT_RUN;
-  return pp->n > PROMPT_SHORT_RUN || y % PROMPT_SHORT_RUN >= pp->n ? 0 : pp;
-}
 
 REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
                                   __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
@@ -117,16 +112,9 @@ REQD_SG __kernel void p_attn_rows_merge(__global const float *Q, uint nq, __glob
   const uint r = pp->row0 + y % PROMPT_SHORT_RUN;
   uint ns = (ncells[r] + ATT_SPLIT - 1) / ATT_SPLIT;
   __global const float *pt = part + ((ulong)y * nq + lh) * ATT_SPLITS * ATT_PART;
-  float mx = -INFINITY;
-  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * ATT_PART + Q_ATT_D]);
-  float acc = 0.0f, sum = 0.0f;
-  for (uint s = 0; s < ns; s++) {
-    float f = exp(pt[s * ATT_PART + Q_ATT_D] - mx);
-    acc += f * pt[s * ATT_PART + d];
-    sum += f * pt[s * ATT_PART + Q_ATT_D + 1];
-  }
+  const float v = attn_merge_splits(pt, ns, ATT_PART, Q_ATT_D, d, 0.0f, false, false);
   float gate = Q[((ulong)r * nq + lh) * 2 * Q_ATT_D + Q_ATT_D + d];
-  o16[((ulong)r * nq + lh) * Q_ATT_D + d] = convert_half(acc / sum * sigmoid(gate));
+  o16[((ulong)r * nq + lh) * Q_ATT_D + d] = convert_half(v * sigmoid(gate));
 }
 
 // The prompt indexer's scores on the XMX units: scores[t][lb] = sum_h relu(iq_h . K_b) for this card's blocks complete

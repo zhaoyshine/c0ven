@@ -245,15 +245,15 @@ int main(int argc, char **argv) {
   opt.slots = 2;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 0;
-  opt.mtp_dir = dir;
+  opt.draft_dir = dir;
   qwen4exp::Model model(path, opt);
-  EXPECT(model.dflash(), "the drafter is not DFlash 2");
+  EXPECT(model.drafter() && !model.drafter()->inputs().layer_mean_bf16.empty(), "the drafter is not DFlash 2");
 
   // The prompt in steps of 8 rows, each step's features as the context, for both slots.
   std::vector<std::vector<float>> feat;
   for (uint32_t s = 0; s < 2; s++) {
     model.reset_slot(s);
-    model.draft_start(s, 0);
+    model.df_start(s, 0);
     for (uint32_t i = 0; i < N; i += 8) {
       std::vector<qwen4exp::StepIn> rows;
       for (uint32_t k = i; k < i + 8; k++)
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
   }
 
   // One block of 8 on slot 0 against the CPU.
-  qwen4exp::Model::DraftBlock blk{0, N, toks[N], B};
+  qwen4exp::DfBlock blk{0, N, toks[N], B};
   auto alone8 = model.df_pass(nullptr, 0, &blk, 1);
   EXPECT(alone8.size() == 1 && alone8[0].size() == B - 1, "a block of 8 gives 7 drafts' candidates");
   auto hid = model.df_hidden();
@@ -297,9 +297,9 @@ int main(int argc, char **argv) {
   }
 
   // Two slots' blocks of 4 in one pass, against each alone.
-  qwen4exp::Model::DraftBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
+  qwen4exp::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
   auto a0 = model.df_pass(nullptr, 0, &b0, 1), a1 = model.df_pass(nullptr, 0, &b1, 1);
-  qwen4exp::Model::DraftBlock both[2] = {b0, b1};
+  qwen4exp::DfBlock both[2] = {b0, b1};
   auto ab = model.df_pass(nullptr, 0, both, 2);
   uint32_t bad = 0;
   for (uint32_t k = 0; k < 3; k++) bad += !same(ab[0][k], a0[0][k]) + !same(ab[1][k], a1[0][k]);
