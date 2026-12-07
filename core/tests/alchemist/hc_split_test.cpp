@@ -34,7 +34,7 @@ uint64_t fnv1a(const void *p, size_t n) {
   return h;
 }
 
-}  // namespace
+}
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -141,7 +141,7 @@ int main() {
     plan->nrows = nrows;
     double best_f = 1e30, best_s = 1e30;
     for (uint32_t rep = 0; rep < reps; rep++) {
-      ze::List fused(rt, card, ze::List::regular);
+      ze::List fused(rt, card, ze::List::regular, false, false);
       for (uint32_t i = 0; i < iters; i++)
         fused.launch(lib.get(card, "qwen4exp", "hc_combine_norm"),
                      {P, 2u, width, dInj, lw, dGamma, plan, dR, dN, dB}, Q_HC, nrows, 1, 256);
@@ -152,7 +152,7 @@ int main() {
       auto f1 = std::chrono::steady_clock::now();
       best_f = std::min(best_f, std::chrono::duration<double, std::micro>(f1 - f0).count() / iters);
 
-      ze::List split(rt, card, ze::List::regular);
+      ze::List split(rt, card, ze::List::regular, false, false);
       for (uint32_t i = 0; i < iters; i++) {
         split.launch(lib.get(card, "qwen4exp_hc_split", "hc_combine_pair"), {P, 2u, width, dInj, lw, plan, dR},
                      Q_EMBD / 64, nrows, 1, 64);
