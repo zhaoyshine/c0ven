@@ -265,6 +265,20 @@ int main() {
       rt.free(dRef);
       rt.free(dP);
     }
+    std::mt19937 check_rng(99);
+    for (uint32_t type : {QT_Q4_K, QT_Q5_K}) {
+      const uint32_t rows = 300, K = 2560, bpr = K / quant_block_values(type);
+      std::vector<uint8_t> blocks = test::random_blocks(type, rows * bpr, check_rng);
+      std::vector<uint8_t> runs(runs_bytes(type, (uint64_t)rows * bpr));
+      to_runs(type, {{blocks.data(), (uint64_t)bpr * quant_block_bytes(type), 0, rows, 0, bpr}}, runs.data());
+      auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
+      L.copy(dW, runs.data(), runs.size());
+      L.synchronize();
+      const bool same = alchemist::big_dequant_matches(rt, lib, card, type, dW, rows, K, bpr, grids);
+      std::printf("big_dequant_matches %-6s: %s\n", ggml_type_label(type), same ? "dequant_f16's values" : "FAIL");
+      failures += !same;
+      rt.free(dW);
+    }
     rt.free(grids);
   }
 
