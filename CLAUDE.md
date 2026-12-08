@@ -50,10 +50,10 @@ if (alchemist_pref_on()) {
 
 ## review 要求
 
-启动最少 3 轮代码对抗性 review：
-- 1 轮为 /code-review medium
-- 1 轮聚焦边界条件，对比原有逻辑和新逻辑的差异，确保新逻辑不破坏原有逻辑，
-- 1 轮 review 关注代码是否严格按照if (alchemist_pref_on()) { ... } else { ... } 结构改动，确保原有逻辑不被破坏；和 alchemist 的新代码是否都在 alchemist/ 子目录下的新文件中。
+启动最少 3 轮代码对抗性 review 来 review 这次修改：
+- 1 轮为 `/code-review medium <这次改动>`，必须要求是这次改动，不然就变成和main分支的对比了
+- 1 轮聚焦边界条件，对比原有逻辑和新改动的差异，确保新改动不破坏原有逻辑，
+- 1 轮 review 关注改动是否严格按照if (alchemist_pref_on()) { ... } else { ... } 结构改动，确保原有逻辑不被破坏；和 alchemist 的新代码是否都在 alchemist/ 子目录下的新文件中。
 
 ## 可参考项目
 

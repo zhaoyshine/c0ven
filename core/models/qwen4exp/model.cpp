@@ -21,6 +21,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/mv_maxt1.h"
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/split_decode.h"
@@ -1275,15 +1276,28 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   if (m.rows <= kMvKsRows && lanes == 8) {
     // Few rows: K split over 4 sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
     const uint32_t ks = 4;
-    list.launch(kernel(card.dev, mv_module(m.type, 8, W), "matvec_ks"),
-                {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, ks}, (m.rows + 1) / 2, 1, 1,
-                16 * ks, 1, 1, signal);
+    if (alchemist_pref_on()) {
+      list.launch(kernel(card.dev, alchemist::mv_maxt1_module(mv_module(m.type, 8, W), m.type, 8, W), "matvec_ks"),
+                  {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, ks}, (m.rows + 1) / 2, 1, 1,
+                  16 * ks, 1, 1, signal);
+    } else {
+      list.launch(kernel(card.dev, mv_module(m.type, 8, W), "matvec_ks"),
+                  {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, ks}, (m.rows + 1) / 2, 1, 1,
+                  16 * ks, 1, 1, signal);
+    }
     return;
   }
-  auto k = kernel(card.dev, mv_module(m.type, lanes, W), "matvec");
-  uint32_t rows_per_wg = 4 * (16 / lanes);
-  list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
-              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+  if (alchemist_pref_on()) {
+    auto k = kernel(card.dev, alchemist::mv_maxt1_module(mv_module(m.type, lanes, W), m.type, lanes, W), "matvec");
+    uint32_t rows_per_wg = 4 * (16 / lanes);
+    list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
+                (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+  } else {
+    auto k = kernel(card.dev, mv_module(m.type, lanes, W), "matvec");
+    uint32_t rows_per_wg = 4 * (16 / lanes);
+    list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
+                (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+  }
 }
 
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
