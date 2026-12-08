@@ -11,6 +11,7 @@
 
 #include "models/qwen4exp/model_impl.h"
 #include "models/qwen4exp/vision_sizes.h"
+#include "prof/prof.h"
 
 namespace engine::qwen4exp {
 
@@ -109,6 +110,7 @@ ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
 
 
 void Model::set_images(uint32_t slot, const Image *images, uint32_t n) {
+  PROF_SCOPE_ARGS("io.images", kIo, slot, n);
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   std::vector<Image> ims;
   std::vector<ImageBlock> blocks;

@@ -8,6 +8,8 @@
 #include <set>
 #include <string>
 
+#include "prof/prof.h"
+
 namespace engine {
 
 namespace {
@@ -74,6 +76,7 @@ void Pool::work(int cpu) {
 }
 
 void Pool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
+  PROF_SCOPE_ARGS("cpu.pool", kCpuPool, n, (uint64_t)size());
   auto job = std::make_shared<Job>();
   job->fn = &f;
   job->n = n;

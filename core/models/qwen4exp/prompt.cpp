@@ -17,6 +17,7 @@
 
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
+#include "prof/prof.h"
 
 namespace engine::qwen4exp {
 
@@ -192,6 +193,7 @@ void Model::load_prompt(Card &card) {
 // The staging buffer, the experts' staging maps, and the copy list that streams the experts a chunk of more than
 // kFetchRows needs: each held layer's uncached experts into slot (l - card.l0) % 2.
 void Model::record_prompt_copy(Card &card) {
+  PROF_SCOPE_ARGS("io.copies", kIo, card.c, 0);
   PromptCard &P = *card.pc;
   const HostLayer *warm_hl = nullptr;
   for (uint32_t l = card.l0; l < card.l1; l++) {
@@ -260,6 +262,7 @@ uint32_t Model::fetch_rows() const {
 }
 
 void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>> &order, bool rare) {
+  PROF_SCOPE_ARGS("io.experts.fetch", kIo, order.size(), rare ? 1 : 0);
   Card &card = *cards_[dev];
   PromptCard &P = *card.pc;
   const bool wb = rt_->cards()[dev].writeback_mapping;
@@ -319,6 +322,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
 }
 
 void Model::rare_experts() {
+  PROF_SCOPE("cpu.expert.rare", kCpuExpert);
   PromptCard &P = *cards_[0]->pc;
   const bool wb = rt_->cards()[0].writeback_mapping;
   const uint32_t E = shape_.embd;
@@ -446,6 +450,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const size_t cap = 1 << 16;
     P.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(cap * 8));
     L.trace(P.trace[key], cap);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 1 << 16);
   }
   const uint32_t c = card.c, C = card.C, dev = card.dev;
   const bool gp2p = card.p2p;
@@ -602,6 +608,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     }
   }
   for (uint32_t l = card.l0; l < card.l1; l++) {
+    L.profile_layer(l);
     Layer &Ly = card.layers[l];
     HostLayer &hl = *host_layers_[l];
     if (l == 1) {  // the PLE module
@@ -918,6 +925,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     for (uint32_t d = 0; d < ncards_; d++) {
       if (!card_fetch[d]) continue;
       fetchers.emplace_back([this, d, rare, &order, &fetch_err] {
+        prof::no_sample();
         try {
           fetch_experts(d, order, rare);
         } catch (...) {
