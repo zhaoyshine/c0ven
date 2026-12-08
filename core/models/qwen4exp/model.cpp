@@ -1655,9 +1655,15 @@ void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t 
     L.launch(common("matvec_bf16_ks"), {card.out_down, shape_.hc_lr, shape_.hc_dim(), card.n, shape_.hc_dim(),
                                         &plan->nrows, card.lr, lw, mode_silu, quarter, post}, shape_.hc_lr, 1, 1, 256);
     uint32_t lpr = bf16_lanes(shape_.hc_lr);
-    L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
-                                     shape_.hc_dim(), zero, one, lpr},
-             (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+    if (alchemist_pref_on()) {
+      L.launch(kernel(dev, "qwen4exp_bf16_rows", "matvec_bf16_rows"),
+               {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a, shape_.hc_dim(), zero, one, lpr},
+               (shape_.hc_dim() + kSgSize / lpr - 1) / (kSgSize / lpr), 1, 1, kSgSize);
+    } else {
+      L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
+                                       shape_.hc_dim(), zero, one, lpr},
+               (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+    }
   }
   L.launch(q4("hc_mix"), {card.n, card.a, plan, card.x}, shape_.embd / 64, W, 1, 64);
   uint32_t units = shape_.embd / 32 * W;
