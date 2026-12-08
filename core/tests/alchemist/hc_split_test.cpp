@@ -170,10 +170,12 @@ int main() {
     split_us[ci] = best_s;
     std::printf("hc_split perf W=%u: fused %.3f us, split %.3f us, %.2fx\n", nrows, best_f, best_s, best_f / best_s);
   }
-  if (!(split_us[0] < fused_us[0])) {
-    std::printf("FAIL hc_split perf W=1: split %.3f us not faster than fused %.3f us\n", split_us[0], fused_us[0]);
-    failures++;
-  }
+  for (uint32_t ci = 0; ci < 3; ci++)
+    if (!(split_us[ci] < fused_us[ci])) {
+      std::printf("FAIL hc_split perf W=%u: split %.3f us not faster than fused %.3f us\n", perf_rows[ci],
+                  split_us[ci], fused_us[ci]);
+      failures++;
+    }
 
   if (failures) return 1;
   std::printf("hc_split_test: ok\n");

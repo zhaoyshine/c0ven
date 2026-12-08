@@ -1354,16 +1354,19 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm && alchemist_pref_on()) {
-      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R},
-               shape_.embd / 64, W, 1, 64);
-      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    } else if (next_norm)
-      L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    else
+    if (next_norm) {
+      if (alchemist_pref_on()) {
+        L.launch(kernel(dev, "qwen4exp_hc_split", "hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R},
+                 shape_.embd / 64, W, 1, 64);
+        L.launch(kernel(dev, "qwen4exp_hc_split", "hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16},
+                 shape_.hc, W, 1, 256);
+      } else {
+        L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
+                 shape_.hc, W, 1, 256);
+      }
+    } else {
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+    }
   };
   const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
   const bool peer = C > 1 && card.p2p && W > 1;
