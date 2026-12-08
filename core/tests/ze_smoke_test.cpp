@@ -178,6 +178,7 @@ int main() {
       std::ifstream in(path);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       uint32_t kernels = 0, flagged = 0, boundary_gaps = 0, inside = 0;
+      uint32_t submits = 0, waits = 0, resets = 0;
       int64_t outer_start = -1, outer_end = -1;
       std::vector<std::pair<int64_t, int64_t>> windows;
       std::istringstream lines(text);
@@ -188,6 +189,9 @@ int main() {
         }
         if (line.find("\"cat\":\"gpu.gap\"") != std::string::npos && line.find("\"a1\":0") != std::string::npos)
           boundary_gaps++;
+        if (line.find("\"name\":\"card.submit\"") != std::string::npos) submits++;
+        if (line.find("\"name\":\"card.wait\"") != std::string::npos) waits++;
+        if (line.find("\"name\":\"card.reset\"") != std::string::npos) resets++;
         if (line.find("\"name\":\"smoke\"") == std::string::npos) continue;
         kernels++;
         if (line.find("\"flags\":[\"gpu\"") != std::string::npos) flagged++;
@@ -206,6 +210,10 @@ int main() {
       EXPECT(boundary_gaps >= 2 * rt.ncards(), "profile: %u split-part gaps for %u cards", boundary_gaps, rt.ncards());
       EXPECT(inside == kernels, "profile: %u of %u kernel spans lie inside their host span", inside, kernels);
       EXPECT(half && second_min > first_max, "profile: the second run's spans start after the first run's");
+      EXPECT(submits == 4 * rt.ncards(), "profile: %u card.submit spans, expected %u", submits, 4 * rt.ncards());
+      EXPECT(resets == 4 * rt.ncards(), "profile: %u card.reset spans, expected %u", resets, 4 * rt.ncards());
+      EXPECT(waits == 2 * (rt.ncards() + 1), "profile: %u card.wait spans, expected %u", waits,
+             2 * (rt.ncards() + 1));
     }
   }
   if (rt.ncards() > 1) {

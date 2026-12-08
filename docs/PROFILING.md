@@ -23,7 +23,7 @@ samples. It cannot start later: recorded lists bake the events and metadata at r
 | `id` | `(thread slot << 48) | sequence`, unique in the file |
 | `parent` | the enclosing span's `id`, 0 for a root |
 | `trace` | the request's id, 0 for work that serves several requests or none |
-| `name` | stable: `request`, `request.queue`, `request.admit`, `request.tag`, `request.images`, `request.submit`, `request.release`, `plan`, `prompt.chunk`, `prompt.windows`, `decode.setup`, `decode.step`, `decode.round`, `decode.rounds`, `decode.choose`, `decode.embed`, `decode.sample`, `decode.readback`, `decode.commit`, `decode.commit.wait`, `decode.token`, `decode.kvs`, `decode.kv_need`, `decode.kv_ahead`, `decode.gpu`, `decode.gpu.submit`, `decode.gpu.sync`, `decode.split`, `draft.pass`, `draft.begin`, `draft.confirm`, `draft.request`, `draft.advance`, `draft.finish`, `draft.retire`, `draft.dflash`, `df.plan`, `df.upload`, `df.submit`, `df.context.submit`, `df.blocks.submit`, `df.wait`, `df.readback`, `df.context_prompt`, `swap.round`, `swap.plan`, `swap.apply`, `swap.start`, `swap.choose`, `swap.fill`, `swap.release`, `swap.stage`, `swap.settle`, `swap.copies`, `swap.file`, `swap.bg`, `swap.evict.plan`, `swap.evict.fill`, `swap.evict.apply`, `swap.refill.plan`, `layer`, `sync.layer`, `cpu.expert`, `cpu.expert.rare`, `cpu.pool`, `ngram`, `io.*`, `gpu.gap`, and the launch's kernel name |
+| `name` | stable: `request`, `request.queue`, `request.admit`, `request.tag`, `request.images`, `request.submit`, `request.release`, `plan`, `prompt.chunk`, `prompt.windows`, `decode.setup`, `decode.step`, `decode.round`, `decode.rounds`, `decode.choose`, `decode.embed`, `decode.sample`, `decode.readback`, `decode.commit`, `decode.commit.wait`, `decode.token`, `decode.kvs`, `decode.kv_need`, `decode.kv_ahead`, `decode.gpu`, `decode.gpu.submit`, `decode.gpu.sync`, `decode.split`, `card.reset`, `card.submit`, `card.wait`, `draft.pass`, `draft.begin`, `draft.confirm`, `draft.request`, `draft.advance`, `draft.finish`, `draft.retire`, `draft.dflash`, `df.plan`, `df.upload`, `df.submit`, `df.context.submit`, `df.blocks.submit`, `df.wait`, `df.readback`, `df.context_prompt`, `swap.round`, `swap.plan`, `swap.apply`, `swap.start`, `swap.choose`, `swap.fill`, `swap.release`, `swap.stage`, `swap.settle`, `swap.copies`, `swap.file`, `swap.bg`, `swap.evict.plan`, `swap.evict.fill`, `swap.evict.apply`, `swap.refill.plan`, `layer`, `sync.layer`, `cpu.expert`, `cpu.expert.rare`, `cpu.pool`, `ngram`, `io.*`, `gpu.gap`, and the launch's kernel name |
 | `cat` | `request`, `queue`, `plan`, `prompt`, `decode`, `draft`, `layer`, `kernel`, `copy`, `cpu.expert`, `cpu.pool`, `swap`, `io`, `ngram`, `load`, `sync`, `control`, `sample`, `gpu.gap` |
 | `tid` | the profiler's thread slot, named by the file's `thread` line |
 | `plan` | the plan's sequence number, 0 when none |
@@ -74,6 +74,7 @@ arrival time the scheduler tagged the slot with, so it includes the wait for a s
         swap.evict.plan, swap.evict.fill, swap.evict.apply, swap.refill.plan
       io.experts.fetch, io.copies, io.vm, io.ring.*, io.state.*, io.page.*
         sync.layer            a layer's wait for the card's records
+      card.reset, card.submit, card.wait  a part's event resets, its queue submission and the host's wait for its fence
       the launch's kernel name, then gpu.gap  each launch and the time to the next
       gpu.gap                   the time between two launches
 
@@ -98,7 +99,11 @@ instead, from its first launch's start to its last launch's end.
 
 A kernel's duration is the device's own execution window, not the host's submit time. The difference between them is
 the `gpu.gap` spans, the host scopes around the list, and, in pairs mode, the wait between the parts of a split
-list: a part's first launch to the previous part's last launch is a `gpu.gap` too. Every part a card submits reaches
+list: a part's first launch to the previous part's last launch is a `gpu.gap` too.
+
+`card.wait` and `gpu.gap` measure the same stall from the two sides: `card.wait` is the host's block in the card's
+fence or queue, `gpu.gap` is the card idle over that window. A part whose `card.wait` ends long after its last kernel
+waits on the driver; one whose `gpu.gap` opens after a completed `card.submit` waits on the host. Every part a card submits reaches
 the profile, including the parts the host synchronized only through that card's last part.
 
 ## Sampled call stacks

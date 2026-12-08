@@ -879,17 +879,25 @@ void List::execute_part(uint32_t part) {
     }
     prof_submitted_[part] = true;
     if (part < prof_part_begin_.size()) {
+      const uint64_t reset0 = prof::now_ns();
       const size_t begin = prof_part_begin_[part];
       const size_t end =
           part + 1 < prof_part_begin_.size() ? prof_part_begin_[part + 1] : prof_events_.size();
       for (size_t i = begin; i < end; i++) ZE_CHECK(zeEventHostReset(prof_events_[i]));
+      static const uint32_t reset_name = prof::intern("card.reset");
+      prof::Scope(reset_name, prof::Cat::kControl, reset0, prof::now_ns(), card_, part);
     }
   }
   if (part == 0)
     for (ze_event_handle_t e : split_events_) ZE_CHECK(zeEventHostReset(e));
   Part &p = parts_.at(part);
   if (p.submitted) ZE_CHECK(zeFenceReset(p.fence));
+  const uint64_t t0 = prof::now_ns();
   ZE_CHECK(zeCommandQueueExecuteCommandLists(queue_, 1, &p.list, p.fence));
+  if (prof::active()) {
+    static const uint32_t submit_name = prof::intern("card.submit");
+    prof::Scope(submit_name, prof::Cat::kDecode, t0, prof::now_ns(), card_, part);
+  }
   p.submitted = true;
   if (part == 0) submitted_ = true;
 }
@@ -1003,7 +1011,12 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
 void List::synchronize() {
   ONE_USER;
   if (kind_ == immediate) {
+    const uint64_t t0 = prof::now_ns();
     const ze_result_t r = zeCommandListHostSynchronize(list_, kListWaitNs);
+    if (prof::active()) {
+      static const uint32_t wait_name = prof::intern("card.wait");
+      prof::Scope(wait_name, prof::Cat::kSync, t0, prof::now_ns(), card_, 0);
+    }
     if (r == ZE_RESULT_NOT_READY) {
       stuck = true;
       throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +
@@ -1028,7 +1041,12 @@ void List::synchronize_part(uint32_t part) {
   ONE_USER;
   Part &p = parts_.at(part);
   if (!p.submitted) return;
+  const uint64_t t0 = prof::now_ns();
   const ze_result_t r = zeFenceHostSynchronize(p.fence, kListWaitNs);
+  if (prof::active()) {
+    static const uint32_t wait_name = prof::intern("card.wait");
+    prof::Scope(wait_name, prof::Cat::kSync, t0, prof::now_ns(), card_, part);
+  }
   if (r == ZE_RESULT_NOT_READY) {
     stuck = true;
     throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +
