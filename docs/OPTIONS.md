@@ -44,6 +44,13 @@ default it is in RAM when the host has room for it, `--hugepages`, which puts th
 huge pages (see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
 
+## Profiling
+
+The runtime profile is always on: host spans, a timestamp pair around every kernel launch, and 50 Hz sampled C++
+stacks ([PROFILING.md](PROFILING.md)). The file is `ENGINE_CACHE_DIR/profiles/c0ven-profile-<YYYYMMDD-HHMMSS-mmm>.jsonl`
+when that variable is set, else under `profiles/` in `$TMPDIR`, else `/tmp`, and the engine prints its path. There are no flags. The profile makes the run
+slower, so use it to find where time goes, not to measure a performance number.
+
 ## Reserved huge pages
 
 The cards read the expert arena in place. When the kernel moves one of its small pages, a card stops until it can

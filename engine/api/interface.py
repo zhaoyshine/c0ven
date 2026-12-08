@@ -480,7 +480,14 @@ class TimingStage(IntEnum):
 class Engine(Protocol):
     def open(self, config: OpenConfig) -> EngineFacts: ...
     def admit(
-        self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()
+        self,
+        slot: int,
+        settings: SlotSettings,
+        prompt: tuple[int, ...],
+        images: tuple[Image, ...] = (),
+        *,
+        trace_id: int = 0,
+        received_ns: int = 0,
     ) -> None: ...
     def release(self, slot: int) -> None: ...
     def submit(self, plan: StepPlan) -> None: ...

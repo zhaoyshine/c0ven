@@ -14,6 +14,7 @@ add_library(engine_core STATIC
   load/gguf.cpp
   load/runs.cpp
   models/open.cpp
+  prof/prof.cpp
   util/json.cpp
   util/parallel.cpp
   ze/ze.cpp)
@@ -22,10 +23,12 @@ target_include_directories(engine_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAK
 target_include_directories(engine_core SYSTEM PUBLIC ${ENGINE_GGML_INCLUDE_DIR})
 target_include_directories(engine_core PRIVATE ${ENGINE_GGML_SRC_DIR})
 # The core links no ggml: each library below links one level's (cmake/ggml.cmake), and the tests the first level's.
-target_link_libraries(engine_core PUBLIC PkgConfig::LEVEL_ZERO Threads::Threads PRIVATE engine_warnings)
+target_link_libraries(engine_core PUBLIC PkgConfig::LEVEL_ZERO Threads::Threads PRIVATE engine_warnings
+                      ${CMAKE_DL_LIBS})
 target_compile_definitions(engine_core PUBLIC ENGINE_KERNEL_DIR="${ENGINE_KERNEL_DIR}"
                            ENGINE_KERNEL_SPIRV_DIR="${ENGINE_KERNEL_SPIRV_DIR}"
-                           ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_DIR}")
+                           ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_DIR}"
+                           ENGINE_VERSION="${C0VEN_VERSION}")
 # A command list called from a second thread while one is inside it throws (ze/ze.h, List). On in builds without NDEBUG.
 option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command list" OFF)
 if(ENGINE_CHECK_LISTS)

@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include "prof/prof.h"
+
 namespace engine::ze {
 
 // Throws std::runtime_error naming the call and the result code.
@@ -228,6 +230,12 @@ class List {
   void label(std::string name) { label_ = std::move(name); }  // names the next launch in the trace instead
   const std::vector<std::string> &trace_names() const { return trace_names_; }
 
+  // Runtime profile (docs/PROFILING.md): timestamps around every launch, the launches emitted after the fence.
+  // mode 1 emits one span per layer, 2 one per launch.
+  void enable_gpu_profile(uint32_t mode, size_t max_launches);
+  void profile_layer(uint32_t layer) { prof_layer_ = layer; }
+  void emit_prof(uint32_t part);
+
   void split();                       // regular lists: close the current part and start another on the same queue
   void close();                       // regular lists: end recording
   void execute();                     // regular lists: submit on the card's queue (does not wait)
@@ -272,6 +280,16 @@ class List {
   uint64_t *trace_ = nullptr;
   size_t trace_cap_ = 0;
   std::vector<std::string> trace_names_;
+
+  bool prof_ = false;
+  uint32_t prof_mode_ = 0;
+  uint32_t prof_layer_ = UINT32_MAX;
+  size_t prof_cap_ = 0;
+  uint64_t *prof_ts_ = nullptr;
+  std::vector<prof::GpuLaunch> prof_launches_;
+  std::vector<size_t> prof_part_begin_{0};
+  std::vector<uint64_t> prof_parent_, prof_trace_;
+  std::vector<uint32_t> prof_slot_, prof_plan_;
   std::string label_;
 };
 
