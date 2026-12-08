@@ -41,3 +41,7 @@
 ## 有加速但未落地
 
 - **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 37.09 → 33.90 µs（1.09x），down 17.72 → 17.46 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
+
+## 待优化
+
+- **part 提交与 fence 等待串行**（`submit-overlap/`）：prof 分支的 profile（128 token，decode 窗口 18.87 s）里 `card.submit` 占 10.88 s（57.6%），其中 477 次 ≥1 ms、均值 22.6 ms，其间设备空闲 9.99 s（92%）、执行内核 73 ms（1%）。`split_decode.h` 的顺序是先 `synchronize_part(mi)` 再 `execute_part(mi+2)`，提交不覆盖执行。本分支最小验证 `submit_overlap_test`（单卡，4 个 part，同一 list 反复提交）：2400/9600/24000 launches per part 下两序比值 0.959/1.000/1.003x，无 ≥1 ms 提交，提交合计 20.4–132.6 µs。合成条件复现不出 13.5–22.6 ms 的提交尖峰，重排收益未证实，需在真实 decode 上以 `ALCHEMIST_PREF_ON` 开关实测。
