@@ -9,7 +9,7 @@
 - 每个实验一个文件夹，放源码、模块构建文件和测试；这些文件是测量件，不加入构建目标。
 - 测量条件：双 A770，`ENGINE_NO_P2P=1`，运行时 12.55.8 内核二进制。
 - 正确性以与旧逻辑逐位一致为准；性能记录新旧耗时与比值。
-- 结果分三类：已完成（已落地）、负优化（实测不更快，不落地）、待确定（未测或不可测，注明原因）。
+- 结果分三类：已完成（已落地）、负优化（实测不更快或收益不抵改动，不落地）、有加速但未落地（机制已验证，需端到端确认）。
 
 ## 已完成优化
 
@@ -26,13 +26,19 @@
 - **moe `MOE_WG_ROWS=16`**：256-GRF 专家模块每工作组 16 行。A=1–8 为 0.95–1.03x，随 token 数与乘积混合。
 - **layer 256-GRF**：layer 模块每线程 256 GRF。`hc_up_mix_xmx` 1–16 rows 为 1.00x。
 - **`hc_up_mix_xmx16`**：`hc_up_mix_xmx` 改为每工作组 64 线程（16 个值），xa 交给 `quantize_a8`；与旧输出逐位相同。1/2/8/16 行 0.89/0.92/0.97/1.01x；单内核在 8/16 行略快，多出的启动约 1.6 µs。
+- **HPG 8-lane 子组重写**（`hpg-subgroup/`）：`matvec` Q6_K 124,160×2,560 650.7 → 632.5 µs（1.03x），`matvec_ks` IQ4_XS 320×2,560 5.06 → 4.77 µs（1.06x），输出逐位相同。仅这两个产品内核，layer 内核未验证。
+- **hc_down 打包 DPAS + K-split**（`hc-down-pack/`）：打包输出逐位相同，50.2 → 48.0 µs/次（1.04x，ntok=1；ntok=2/8 为 1.03x/1.02x）。对照 `matvec_bf16_ks` 同维度 13.1 µs（3.8x），但其 FP 顺序不同且 act 为 float，不能逐位落地。声称的 107 → 23–28 µs 未复现。
+- **小行 BF16 打包**（`bf16-small-pack/`）：输出逐位相同。冷缓存每步 2.129 → 2.062 ms（1.03x）；router/idx_w 1.01x（启动受限），ab 1.13x、ple_k 1.07x、ple_v 1.05x。声称的 2.28 → 1.2–1.4 ms 未复现。
+- **路由前移**（`router-early/`）：profile 同设备时间戳显示 router 主导组 1、router_group 主导组 2；前移量 0.004–0.013 ms/步（together 重叠）到 1.40–1.41 ms/步（串行上界），低于声称的 2.0–2.4 ms。主机是瓶颈，前移不等于 tok/s 增益。
+- **host arena 全落 hugepages**（`arena-hugepages/`）：本机 `HugePages_Total=0`，hugetlb 不可测。THP `MADV_HUGEPAGE+COLLAPSE` 使 4 GiB 区间 100% 落大页，读 33.88 GB/s 对默认 33.54、`MADV_NOHUGEPAGE` 32.87（−2.0%–+1.0%），未复现 28.5 → 31.4（9%）。
+- **`router_group` 剥离 PCIe 写**（`router-group-pcie/`）：真实 `router_group` W=1，host jobs 8.30 µs 对 device jobs 8.23 µs（1.01x），48 次 0.399 vs 0.395 ms，差 0.004 ms；单独的 10 KB store host 1.98 vs device 2.17 µs。声称的单次 33.6 µs / 1.61 ms 未复现。
+- **`hc_up_mix_xmx` 权重打包**（`hc-up-mix-pack/`）：输出逐位相同。冷缓存 W=1 23.33 → 20.71 µs（1.13x），W=2 1.13x、W=8 1.06x、W=16 1.03x；声称的 33.7 → 21 µs 未复现。
+- **`hc_norm_next` / `gdn_recur` 提占用率**（`gdn-occupancy/`）：输出逐位相同（o、state、oa8）。`hc_norm_next` 0.82–0.84x；`gdn_recur` rows=1 gy=1 10.94 → 11.91 µs（0.92x），rows=16 122.7 → 125.4 µs（0.98x）。
 
 ## 有加速但未落地
 
 - **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 48.96 → 33.97 µs（1.44x），down 17.83 → 17.52 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
-
-## 待确定优化
-
-- **HPG sub-group kernel rewrite**：layer 与产品内核按 HPG 子组重写。改动大，未声明 FP 顺序不变。
+- **去掉 49 个 part 的 split/fence**（`split-removal/`）：48-part 序列当前机制 5.91 ms，单 list + host seq 轮询 1.90 ms，单 list 无通知 1.89 ms；split+fence 开销 4.02 ms/48 part，按 49 part 折算 6.04 → 1.94 ms。机制验证，需端到端确认。
+- **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：head Q6_K 124,160×2,560 1.00x（401 GB/s 不变）；真实小矩阵路径冷缓存 `matvec_ks` 1.13–1.28x、down 1.09–1.15x，warm 1.2–1.3x，输出逐位相同。收益集中在小的 dense 乘积；中矩阵 K-split 未单独测量。
 
 正向对照：已落地的 256-GRF 专家模块在 8 个 token 的分配下，上游模块 2,302 µs，256-GRF 模块 63 µs。
