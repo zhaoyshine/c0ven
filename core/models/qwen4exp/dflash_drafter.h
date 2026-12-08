@@ -4,6 +4,8 @@
 #include <array>
 
 #include "api/drafter.h"
+#include "models/qwen4exp/alchemist/dflash_drafts.h"
+#include "models/qwen4exp/alchemist/pref.h"
 
 namespace engine::qwen4exp {
 
@@ -56,7 +58,13 @@ class DflashDrafter final : public Drafter {
       : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers) {}
   DraftInputs inputs() const override { return {false, true, true, layers_}; }
   bool proposes_from_history() const override { return true; }
-  uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
+  uint32_t default_tokens() const override {
+    if (alchemist_pref_on()) {
+      return alchemist::kDflashDrafts;
+    } else {
+      return STEP_MAX_RUN - 1;
+    }
+  }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
 
  private:

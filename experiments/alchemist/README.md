@@ -20,6 +20,7 @@
 - **Hyper-connection combine split**：`hc_combine_norm` 拆成 combine 与 norm 两次启动。`hc_split_test`：W=1/2/8 14.1–15.0 → 6.1–6.6 µs（2.29–2.31x）。
 - **bf16 out product 每工作组 4 行**：out product 的 `matvec_bf16` 从每工作组 16 行降到 4 行（一个 16-lane 子组）；上游目标 `mv_bf16_hpg` 本分支没有，改在 `matvec_bf16` 上。`bf16_row_tile_test`：T=1/2/8/16 11.27→8.55、14.47→11.16、36.16→29.72、65.16→54.89 µs（1.19–1.32x）。
 - **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：`ALCHEMIST_PREF_ON` 且步宽为 1 时，dense 乘积换用 `-DMAXT=1` 编译的模块（Q4_K/Q5_K/Q6_K/IQ4_XS 的 l8，IQ4_NL/Q8_0 的 l4；其余组合回退原模块）。`mv_maxt1_test`：输出逐位相同；head Q6_K 124,160×2,560 1.00x；冷缓存 gate/up 1.12–1.58x，down 1.09–1.15x；warm 1.19–1.54x。
+- **DFlash 2 默认草稿 7 → 5**（`dflash-drafts/`）：`ALCHEMIST_PREF_ON` 开时 `default_tokens()` 返回 5，上限仍为 7。`dflash_drafts_perf_test`：输出逐 token 相同；三次 ABBA 默认 5 中位 47.40–47.93 tok/s，显式 7 为 45.46–46.29（1.035–1.043x）；5 的 6、7 号草稿计数为 0。
 
 ## 负优化
 
