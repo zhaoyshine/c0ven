@@ -1354,16 +1354,19 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm && alchemist_pref_on()) {
-      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R},
-               shape_.embd / 64, W, 1, 64);
-      L.launch(kernel(dev, "qwen4exp_hc_split", "hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    } else if (next_norm)
-      L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
-               shape_.hc, W, 1, 256);
-    else
+    if (next_norm) {
+      if (alchemist_pref_on()) {
+        L.launch(kernel(dev, "qwen4exp_hc_split", "hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R},
+                 shape_.embd / 64, W, 1, 64);
+        L.launch(kernel(dev, "qwen4exp_hc_split", "hc_norm_next"), {card.R, next_norm, plan, card.n, card.xb16},
+                 shape_.hc, W, 1, 256);
+      } else {
+        L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
+                 shape_.hc, W, 1, 256);
+      }
+    } else {
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+    }
   };
   const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
   const bool peer = C > 1 && card.p2p && W > 1;
@@ -1655,9 +1658,15 @@ void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t 
     L.launch(common("matvec_bf16_ks"), {card.out_down, shape_.hc_lr, shape_.hc_dim(), card.n, shape_.hc_dim(),
                                         &plan->nrows, card.lr, lw, mode_silu, quarter, post}, shape_.hc_lr, 1, 1, 256);
     uint32_t lpr = bf16_lanes(shape_.hc_lr);
-    L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
-                                     shape_.hc_dim(), zero, one, lpr},
-             (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+    if (alchemist_pref_on()) {
+      L.launch(kernel(dev, "qwen4exp_bf16_rows", "matvec_bf16_rows"),
+               {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a, shape_.hc_dim(), zero, one, lpr},
+               (shape_.hc_dim() + kSgSize / lpr - 1) / (kSgSize / lpr), 1, 1, kSgSize);
+    } else {
+      L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
+                                       shape_.hc_dim(), zero, one, lpr},
+               (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+    }
   }
   L.launch(q4("hc_mix"), {card.n, card.a, plan, card.x}, shape_.embd / 64, W, 1, 64);
   uint32_t units = shape_.embd / 32 * W;

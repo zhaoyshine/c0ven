@@ -34,6 +34,42 @@ uint8_t *big_alloc(ze::Runtime &rt, uint32_t card, uint64_t bytes, ze::List &up)
 
 }  // namespace engine::alchemist
 
+namespace engine::alchemist {
+
+bool big_dequant_matches(ze::Runtime &rt, ze::Library &lib, uint32_t dev, uint32_t type, const uint8_t *p,
+                         uint32_t rows, uint32_t K, uint32_t bpr, const uint8_t *grids) {
+  const uint32_t units = K / 32, ksteps = K / 16;
+  const uint64_t words = (uint64_t)((rows + 127) / 128) * 16 * ksteps * 64;
+  auto *dRef = static_cast<uint16_t *>(rt.alloc_device(dev, (size_t)rows * K * 2));
+  auto *dP = static_cast<uint32_t *>(rt.alloc_device(dev, words * 4));
+  std::string mod = std::string("qgemm_") + ggml_type_label(type);
+  for (auto &ch : mod) ch = (char)std::tolower(ch);
+  ze::List L(rt, dev, ze::List::immediate);
+  L.launch(lib.get(dev, mod, "dequant_f16"), {p, rows, bpr, 0u, units, dRef, K, grids},
+           (rows * units + 63) / 64, 1, 1, 64);
+  L.launch(lib.get(dev, qgemm_pack_module(mod), "dequant_f16_p"), {p, rows, bpr, 0u, units, dP, ksteps, grids},
+           (units + 7) / 8, (rows + 7) / 8, 1, 64, 1, 1);
+  L.synchronize();
+  std::vector<uint16_t> ref((size_t)rows * K);
+  std::vector<uint32_t> back(words);
+  L.copy(ref.data(), dRef, ref.size() * 2);
+  L.copy(back.data(), dP, back.size() * 4);
+  L.synchronize();
+  size_t bad = 0;
+  for (uint32_t r = 0; r < rows; r++)
+    for (uint32_t k = 0; k < K; k++)
+      bad += (uint16_t)(back[((size_t)(r / 8) * ksteps + k / 16) * 64 + ((k % 16) / 2) * 8 + (r % 8)] >>
+                        (16 * (k % 2))) != ref[(size_t)r * K + k];
+  if (bad)
+    std::fprintf(stderr, "engine: big tile self-check: dequant_f16_p %s differs in %zu of %u values\n",
+                 ggml_type_label(type), bad, rows * K);
+  rt.free(dRef);
+  rt.free(dP);
+  return bad == 0;
+}
+
+}  // namespace engine::alchemist
+
 namespace engine::qwen4exp {
 
 // The big tile against gemm_f16/gemm_bf16, bit for bit, on this card's driver: a driver that gets the shape, partial
@@ -91,7 +127,7 @@ bool Model::big_self_check(uint32_t c) {
     size_t bad = 0, bad2 = 0;
     for (uint32_t t = 0; t < f.ntok; t++)
       for (size_t i = 0; i < (size_t)f.N * elem; i++)
-        bad += h0[(size_t)t * f.ldy + i] != h1[(size_t)t * f.ldy + i];
+        bad += h0[(size_t)t * f.ldy * elem + i] != h1[(size_t)t * f.ldy * elem + i];
     if (f.yhalf) {
       const auto *h1u = reinterpret_cast<const uint16_t *>(h1);
       for (uint32_t t = 0; t < f.ntok; t++)
@@ -114,6 +150,23 @@ bool Model::big_self_check(uint32_t c) {
     rt_->free(dY2);
     rt_->free(dWp);
     rt_->free(dXp);
+  }
+  // big_dense's extra kernel: dequant_f16_p's packed values against dequant_f16's, for each dense type the card holds.
+  // Both take the runs layout's field offsets from the matrix's whole block count, so rows is the matrix's.
+  {
+    Card &card = *cards_[c];
+    std::vector<std::pair<uint32_t, const Mat *>> dense;
+    for (uint32_t l = card.l0; l < card.l1; l++) {
+      auto &L = card.layers[l];
+      for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down}) {
+        if (detail::is_raw(m->type) || m->rows < 128 || m->K % 32 != 0) continue;
+        bool seen = false;
+        for (auto &d : dense) seen = seen || d.first == m->type;
+        if (!seen) dense.push_back({m->type, m});
+      }
+    }
+    for (auto &[type, m] : dense)
+      ok = alchemist::big_dequant_matches(*rt_, *lib_, c, type, m->p, m->rows, m->K, m->bpr, card.grids) && ok;
   }
   return ok;
 }
