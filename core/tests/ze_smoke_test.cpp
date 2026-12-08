@@ -2,14 +2,33 @@
 // exchanges between the cards. The lists are regular (recorded) lists, submitted in reverse order so that each
 // wait is submitted before its signal; an immediate list blocks the host in that case. ENGINE_EXPECT_GPUS=N makes
 // it fail unless N cards ran.
-#include <cstdlib>
-#include <memory>
+#include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <sstream>
+#include <string>
+
+#include "prof/prof.h"
 #include "test_util.h"
 #include "ze/library.h"
 #include "ze/ze.h"
 
 using namespace engine;
+
+namespace {
+
+int64_t json_int(const std::string &line, const char *key) {
+  const std::string pat = std::string("\"") + key + "\":";
+  const size_t p = line.find(pat);
+  return p == std::string::npos ? -1 : std::strtoll(line.c_str() + p + pat.size(), nullptr, 10);
+}
+
+}  // namespace
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -110,6 +129,84 @@ int main() {
     for (uint32_t i = 0; i < n; i++) wrong += out[i] != i + b1;
     EXPECT(wrong == 0, "split list ordering: %u values wrong", wrong);
     rt.free(out);
+  }
+  {
+    char path[] = "/tmp/c0ven-ze-prof-XXXXXX";
+    const int pfd = mkstemp(path);
+    EXPECT(pfd >= 0, "profile test: mkstemp");
+    if (pfd >= 0) {
+      close(pfd);
+      prof::Config pc;
+      pc.path = path;
+      pc.level = 1;
+      pc.gpu = 2;
+      pc.stacks = false;
+      pc.flush_ms = 10;
+      pc.version = "test";
+      prof::start(pc);
+      auto *out = static_cast<uint32_t *>(rt.alloc_host(n * sizeof(uint32_t)));
+      for (uint32_t i = 0; i < n; i++) out[i] = 0xffffffffu;
+      ze::EventPool sig(rt, 2);
+      std::vector<std::unique_ptr<ze::List>> lists2;
+      {
+        prof::Scope outer(prof::intern("test.gpu"), prof::Cat::kDecode);
+        for (uint32_t c = 0; c < rt.ncards(); c++) {
+          auto L = std::make_unique<ze::List>(rt, c, ze::List::regular);
+          L->enable_gpu_profile(2, 64);
+          const ze_kernel_handle_t k = mods[c]->kernel("smoke");
+          L->launch(k, {out, 5000u}, n / 64, 1, 1, 64, 1, 1, sig[0]);
+          L->split();
+          L->launch(k, {out, 6000u}, n / 64, 1, 1, 64, 1, 1, sig[1], {sig[0]});
+          L->close();
+          lists2.push_back(std::move(L));
+        }
+        auto run = [&] {
+          for (uint32_t c = rt.ncards(); c-- > 0;) lists2[c]->execute_part(0);
+          for (uint32_t c = rt.ncards(); c-- > 0;) lists2[c]->execute_part(1);
+          lists2[0]->synchronize_part(0);
+          lists2[0]->synchronize_part(1);
+          for (uint32_t c = 1; c < rt.ncards(); c++) lists2[c]->synchronize_part(1);
+        };
+        run();
+        run();
+      }
+      uint32_t wrong = 0;
+      for (uint32_t i = 0; i < n; i++) wrong += out[i] != i + 6000u;
+      EXPECT(wrong == 0, "profiled launches with relayed signals: %u values wrong", wrong);
+      rt.free(out);
+      prof::stop();
+      std::ifstream in(path);
+      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      uint32_t kernels = 0, flagged = 0, boundary_gaps = 0, inside = 0;
+      int64_t outer_start = -1, outer_end = -1;
+      std::vector<std::pair<int64_t, int64_t>> windows;
+      std::istringstream lines(text);
+      for (std::string line; std::getline(lines, line);) {
+        if (line.find("\"name\":\"test.gpu\"") != std::string::npos) {
+          outer_start = json_int(line, "start_ns");
+          outer_end = outer_start + json_int(line, "dur_ns");
+        }
+        if (line.find("\"cat\":\"gpu.gap\"") != std::string::npos && line.find("\"a1\":0") != std::string::npos)
+          boundary_gaps++;
+        if (line.find("\"name\":\"smoke\"") == std::string::npos) continue;
+        kernels++;
+        if (line.find("\"flags\":[\"gpu\"") != std::string::npos) flagged++;
+        windows.emplace_back(json_int(line, "start_ns"), json_int(line, "dur_ns"));
+      }
+      for (const auto &[start, dur] : windows) inside += start >= outer_start && start + dur <= outer_end;
+      const size_t half = windows.size() / 2;
+      int64_t first_max = 0, second_min = INT64_MAX;
+      for (size_t i = 0; i < windows.size(); i++) {
+        if (i < half) first_max = std::max(first_max, windows[i].first);
+        else second_min = std::min(second_min, windows[i].first);
+      }
+      std::remove(path);
+      EXPECT(kernels == 4 * rt.ncards(), "profile: %u kernel spans, expected %u", kernels, 4 * rt.ncards());
+      EXPECT(flagged == kernels, "profile: %u of %u kernel spans carry the gpu flag", flagged, kernels);
+      EXPECT(boundary_gaps >= 2 * rt.ncards(), "profile: %u split-part gaps for %u cards", boundary_gaps, rt.ncards());
+      EXPECT(inside == kernels, "profile: %u of %u kernel spans lie inside their host span", inside, kernels);
+      EXPECT(half && second_min > first_max, "profile: the second run's spans start after the first run's");
+    }
   }
   if (rt.ncards() > 1) {
     ze::Library lib(rt);

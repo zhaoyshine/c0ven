@@ -13,8 +13,8 @@ stderr. The path is `ENGINE_CACHE_DIR/profiles/c0ven-profile-<YYYYMMDD-HHMMSS-mm
 else `$TMPDIR/profiles/...`, else `/tmp/profiles/...`; the name holds the run's start time, and the `profiles` folder
 is created when it is missing.
 
-There are no switches. Every plan is recorded in full: host scopes, a timestamp pair around every kernel launch,
-50 Hz stack samples. It cannot start later: recorded lists bake the timestamps and metadata at record time.
+There are no switches. Every plan is recorded in full: host scopes, a kernel-timestamp event per launch, 50 Hz stack
+samples. It cannot start later: recorded lists bake the events and metadata at record time.
 
 ## What a span is
 
@@ -74,27 +74,31 @@ arrival time the scheduler tagged the slot with, so it includes the wait for a s
       io.experts.fetch, io.copies, io.vm, io.ring.*, io.state.*, io.page.*
         sync.layer            a layer's wait for the card's records
       the launch's kernel name, then gpu.gap  each launch and the time to the next
-      kernel:<name>             each launch, under the plan that recorded the list
       gpu.gap                   the time between two launches
-      decode.token              one sampled token, with its request and slot
 
 A plan that names one tagged slot carries that `trace`; one that batches several carries `trace` 0 and, in `args`,
 the slots it served. A kernel launch is not separable per request; per-token spans are.
 
 ## GPU time
 
-Each card's global timestamp has a tick of about 52 ns (`timer_hz`, `timestamp_mask`;
-[LEVEL_ZERO.md](measurements/LEVEL_ZERO.md)). A `gpu_clock` line gives the conversion and its error bound:
+Each launch's event is created in a pool with `ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP`, and
+`zeEventQueryKernelTimestamp` gives its start and end after the fence. A kernel's span is that window on the card's
+timer (`timer_hz`; [LEVEL_ZERO.md](measurements/LEVEL_ZERO.md)). A kernel timestamp holds the timer's low
+`kernelTimestampValidBits` bits (`kernel_ts_mask`). The thread that synchronizes the list takes each value's run
+nearest a reference read with `zeDeviceGetGlobalTimestamps` beside the steady clock after the fence, so a wrap
+between launches does not move the span; a part emitted more than half the timer's period after it ran is too old to
+place. A `gpu_clock` line records the timer and its error bound:
 
     {"event":"gpu_clock","card":0,"timer_hz":19200000,"mask":"0xffffffffffffffff","offset_ns":-1234,
      "error_ns":200,"source":"zeDeviceGetGlobalTimestamps"}
 
-`gpu=pairs` writes a timestamp with `zeCommandListAppendWriteGlobalTimestamp` before and after every launch; a
-kernel's span is the pair. This keeps each window attributable and therefore turns off `together()` overlap while
-on. `gpu=layers` emits one span per layer instead, from its first launch's start to its last launch's end.
+`gpu=pairs` emits one span per launch; launches keep the `together()` overlap. `gpu=layers` emits one span per layer
+instead, from its first launch's start to its last launch's end.
 
 A kernel's duration is the device's own execution window, not the host's submit time. The difference between them is
-the `gpu.gap` spans and the host scopes around the list.
+the `gpu.gap` spans, the host scopes around the list, and, in pairs mode, the wait between the parts of a split
+list: a part's first launch to the previous part's last launch is a `gpu.gap` too. Every part a card submits reaches
+the profile, including the parts the host synchronized only through that card's last part.
 
 ## Sampled call stacks
 
@@ -139,9 +143,8 @@ derived from the same raw spans; self time is a span's duration less the union o
 - The profiler makes a run slower than an unprofiled build would be; use it to attribute time, not to claim a
   performance number. On 256 decode tokens it cost 5-10%
   ([MEASUREMENTS.md](measurements/MEASUREMENTS.md#2026-12-08-profile-overhead)).
-- `together()` overlap is off while recording GPU windows, so overlapped launches appear serialized.
 - Host durations are `steady_clock` nanoseconds; each read costs about 20 ns. A span's start and end are separate
   reads, so nested spans agree to that cost.
-- GPU durations carry the tick (52 ns) and the timestamp command's write latency; the `gpu_clock` line gives the
-  calibration's error bound.
+- GPU spans are kernel-timestamp windows; the timer's tick and the host/device pairing at query time bound their
+  absolute error, and the `gpu_clock` line records the timer's error bound.
 - Sampled stacks miss frames the unwinder cannot walk and do not resolve static or inlined symbols.

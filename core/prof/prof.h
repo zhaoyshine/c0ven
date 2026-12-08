@@ -152,10 +152,10 @@ class Scope {
 
 // A span from another thread (a pool worker, a background thread), under parent.
 void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint64_t dur_ns, uint64_t a0, uint64_t a1,
-                uint64_t trace, uint32_t slot, uint32_t plan);
+                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags = 0);
 
-// GPU launches in one command list. ticks are the list's global timestamps: pairs mode writes two per launch around
-// it, layers mode writes two per layer with layer set on the launches.
+// GPU launches in one command list. ns holds each launch's start and end on the steady clock, two per launch in pairs
+// mode, or two per layer in layers mode (with layer set on the launches).
 struct GpuLaunch {
   uint32_t card = 0;
   uint32_t layer = UINT32_MAX;
@@ -166,7 +166,7 @@ struct GpuLaunch {
 };
 void gpu_clock(uint32_t card, uint64_t timer_hz, uint64_t mask, int64_t offset_ns, int64_t error_ns,
                const char *source);
-void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t *ticks, size_t n_ticks, uint64_t parent,
+void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t *ns, size_t n_ns, uint64_t parent,
              uint64_t trace, uint32_t slot, uint32_t plan, bool pairs);
 
 }  // namespace engine::prof

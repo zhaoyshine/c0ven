@@ -60,14 +60,6 @@ const char *cat_name(uint16_t c) {
   return "other";
 }
 
-struct CardClock {
-  uint64_t timer_hz = 0;
-  uint64_t mask = UINT64_MAX;
-  int64_t offset_ns = 0;
-  int64_t error_ns = 0;
-  std::string source;
-};
-
 struct ThreadState {
   ThreadState(size_t cap, uint16_t s) : ring(cap), slot(s) {}
 
@@ -138,9 +130,6 @@ struct Profiler {
 
   std::mutex ctl_mu;
   std::vector<std::string> ctl;
-
-  std::mutex clock_mu;
-  CardClock clocks[kCards];
 
   std::thread writer;
   std::thread sampler;
@@ -405,13 +394,13 @@ Scope::~Scope() {
 }
 
 void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint64_t dur_ns, uint64_t a0, uint64_t a1,
-                uint64_t trace, uint32_t slot, uint32_t plan) {
+                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags) {
   if (!active()) return;
   ThreadState &s = state();
   Record r;
   r.id = s.leaf(&r.parent);
   r.parent = parent;
-  r.flags |= kExplicitParent;
+  r.flags |= kExplicitParent | flags;
   r.trace = trace, r.slot = slot, r.plan = plan;
   r.name = name, r.cat = static_cast<uint16_t>(cat);
   r.start_ns = start_ns, r.dur_ns = dur_ns, r.arg0 = a0, r.arg1 = a1;
@@ -422,10 +411,6 @@ void gpu_clock(uint32_t card, uint64_t timer_hz, uint64_t mask, int64_t offset_n
                const char *source) {
   Profiler &p = profiler();
   if (!p.on.load(std::memory_order_relaxed) || card >= kCards) return;
-  {
-    std::lock_guard<std::mutex> lk(p.clock_mu);
-    p.clocks[card] = {timer_hz, mask, offset_ns, error_ns, source ? source : ""};
-  }
   char line[512];
   std::snprintf(line, sizeof line,
                 "{\"event\":\"gpu_clock\",\"card\":%u,\"timer_hz\":%llu,\"mask\":\"0x%llx\",\"offset_ns\":%lld,"
@@ -436,42 +421,26 @@ void gpu_clock(uint32_t card, uint64_t timer_hz, uint64_t mask, int64_t offset_n
   p.ctl.emplace_back(line);
 }
 
-namespace {
-
-uint64_t ticks_to_ns(uint64_t ticks, const CardClock &c) {
-  if (!c.timer_hz) return ticks;
-  const long double ns = static_cast<long double>(ticks & c.mask) * 1e9L / static_cast<long double>(c.timer_hz);
-  const long double out = ns + static_cast<long double>(c.offset_ns);
-  return out > 0 ? static_cast<uint64_t>(out) : 0;
-}
-
-}  // namespace
-
 void no_sample() {
   tls_no_sample = true;
   if (tls_state) tls_state->samplable.store(false, std::memory_order_relaxed);
 }
 
-void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t *ticks, size_t n_ticks, uint64_t parent,
+void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t *ns, size_t n_ns, uint64_t parent,
              uint64_t trace, uint32_t slot, uint32_t plan, bool pairs) {
-  if (!active() || !launches || !ticks || card >= kCards) return;
-  CardClock clock;
-  {
-    std::lock_guard<std::mutex> lk(profiler().clock_mu);
-    clock = profiler().clocks[card];
-  }
+  if (!active() || !launches || !ns || card >= kCards) return;
   if (pairs) {
     for (size_t i = 0; i < n; i++) {
       const size_t a = 2 * i, b = 2 * i + 1;
-      if (b >= n_ticks) break;
-      const uint64_t start = ticks_to_ns(ticks[a], clock), end = ticks_to_ns(ticks[b], clock);
+      if (b >= n_ns) break;
+      const uint64_t start = ns[a], end = ns[b];
       const GpuLaunch &l = launches[i];
       emit_child(parent, l.name, static_cast<Cat>(l.cat), start, end > start ? end - start : 0, l.layer, l.extra,
-                 trace, slot, plan);
-      if (i + 1 < n && b + 1 < n_ticks) {
-        const uint64_t gap0 = end, gap1 = ticks_to_ns(ticks[b + 1], clock);
+                 trace, slot, plan, kGpu);
+      if (i + 1 < n && b + 1 < n_ns) {
+        const uint64_t gap0 = end, gap1 = ns[b + 1];
         if (gap1 > gap0)
-          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan);
+          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan, kGpu);
       }
     }
     return;
@@ -482,10 +451,10 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
     const size_t begin = i;
     while (i < n && launches[i].layer == layer) i++;
     const size_t end = i;
-    const uint64_t start = ticks_to_ns(ticks[2 * begin], clock), stop = ticks_to_ns(ticks[2 * end - 1], clock);
+    const uint64_t start = ns[2 * begin], stop = ns[2 * end - 1];
     static const uint32_t kLayer = intern("layer");
     emit_child(parent, kLayer, Cat::kLayer, start, stop > start ? stop - start : 0, layer, end - begin, trace, slot,
-               plan);
+               plan, kGpu);
   }
 }
 
