@@ -27,9 +27,12 @@
 - **layer 256-GRF**：layer 模块每线程 256 GRF。`hc_up_mix_xmx` 1–16 rows 为 1.00x。
 - **`hc_up_mix_xmx16`**：`hc_up_mix_xmx` 改为每工作组 64 线程（16 个值），xa 交给 `quantize_a8`；与旧输出逐位相同。1/2/8/16 行 0.89/0.92/0.97/1.01x；单内核在 8/16 行略快，多出的启动约 1.6 µs。
 
+## 有加速但未落地
+
+- **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 48.96 → 33.97 µs（1.44x），down 17.83 → 17.52 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
+
 ## 待确定优化
 
 - **HPG sub-group kernel rewrite**：layer 与产品内核按 HPG 子组重写。改动大，未声明 FP 顺序不变。
-- **MTP expert 两项子组 launch**：MTP 专家产品每工作组两个子组。依赖 matvec `WG_SG=2`，该项已判负。
 
 正向对照：已落地的 256-GRF 专家模块在 8 个 token 的分配下，上游模块 2,302 µs，256-GRF 模块 63 µs。
