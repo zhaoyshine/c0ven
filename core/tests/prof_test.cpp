@@ -53,7 +53,8 @@ int main() {
     engine::prof::Scope outer(plan, engine::prof::Cat::kPlan, 5, 9);
     {
       engine::prof::Scope inner(step, engine::prof::Cat::kDecode);
-      engine::prof::emit_child(engine::prof::current_span(), step, engine::prof::Cat::kKernel, 1, 2, 0, 0, 7, 3, 11);
+      engine::prof::emit_child(engine::prof::current_span(), step, engine::prof::Cat::kKernel, 1, 2, 0, 0, 7, 3, 11, 0,
+                               2);
     }
   }
   auto wave = [step] {
@@ -81,6 +82,7 @@ int main() {
   check(contains(text, "\"trace\":7"), "trace id");
   check(contains(text, "\"event\":\"summary\""), "summary line");
   check(contains(text, "\"parent\":0"), "outer has no parent");
+  check(contains(text, "\"card\":2"), "a GPU span names its card");
   std::remove(path);
   return failures ? 1 : 0;
 }

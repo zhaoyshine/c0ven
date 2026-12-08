@@ -53,6 +53,7 @@ struct Record {
   uint32_t slot = UINT32_MAX;
   uint32_t plan = 0;
   uint16_t thread_slot = 0;
+  uint32_t card = UINT32_MAX;  // the card a GPU span ran on; UINT32_MAX for host spans
 };
 
 // One sampled call stack: the interrupted PC first, then the return addresses the unwinder found.
@@ -152,7 +153,7 @@ class Scope {
 
 // A span from another thread (a pool worker, a background thread), under parent.
 void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint64_t dur_ns, uint64_t a0, uint64_t a1,
-                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags = 0);
+                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags = 0, uint32_t card = UINT32_MAX);
 
 // GPU launches in one command list. ns holds each launch's start and end on the steady clock, two per launch in pairs
 // mode, or two per layer in layers mode (with layer set on the launches).

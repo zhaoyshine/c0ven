@@ -394,7 +394,7 @@ Scope::~Scope() {
 }
 
 void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint64_t dur_ns, uint64_t a0, uint64_t a1,
-                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags) {
+                uint64_t trace, uint32_t slot, uint32_t plan, uint16_t flags, uint32_t card) {
   if (!active()) return;
   ThreadState &s = state();
   Record r;
@@ -404,6 +404,7 @@ void emit_child(uint64_t parent, uint32_t name, Cat cat, uint64_t start_ns, uint
   r.trace = trace, r.slot = slot, r.plan = plan;
   r.name = name, r.cat = static_cast<uint16_t>(cat);
   r.start_ns = start_ns, r.dur_ns = dur_ns, r.arg0 = a0, r.arg1 = a1;
+  r.card = card;
   s.emit(r);
 }
 
@@ -436,11 +437,12 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
       const uint64_t start = ns[a], end = ns[b];
       const GpuLaunch &l = launches[i];
       emit_child(parent, l.name, static_cast<Cat>(l.cat), start, end > start ? end - start : 0, l.layer, l.extra,
-                 trace, slot, plan, kGpu);
+                 trace, slot, plan, kGpu, card);
       if (i + 1 < n && b + 1 < n_ns) {
         const uint64_t gap0 = end, gap1 = ns[b + 1];
         if (gap1 > gap0)
-          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan, kGpu);
+          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan, kGpu,
+                     card);
       }
     }
     return;
@@ -454,7 +456,7 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
     const uint64_t start = ns[2 * begin], stop = ns[2 * end - 1];
     static const uint32_t kLayer = intern("layer");
     emit_child(parent, kLayer, Cat::kLayer, start, stop > start ? stop - start : 0, layer, end - begin, trace, slot,
-               plan, kGpu);
+               plan, kGpu, card);
   }
 }
 
@@ -544,6 +546,11 @@ void start(const Config &c) {
                         static_cast<unsigned long long>(r.start_ns), static_cast<unsigned long long>(r.dur_ns),
                         static_cast<unsigned long long>(r.arg0), static_cast<unsigned long long>(r.arg1));
           p.buf += rest;
+          if (r.card != UINT32_MAX) {
+            char on_card[32];
+            std::snprintf(on_card, sizeof on_card, ",\"card\":%u", r.card);
+            p.buf += on_card;
+          }
           append_flags(p.buf, r.flags);
           p.buf += "}\n";
         }

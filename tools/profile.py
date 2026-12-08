@@ -41,6 +41,7 @@ class Span:
     a0: int
     a1: int
     flags: tuple[str, ...] = ()
+    card: int = -1
 
     @property
     def end_ns(self) -> int:
@@ -87,6 +88,7 @@ def load(paths: Iterable[Path]) -> tuple[list[Span], list[str], dict[str, Any]]:
                     a0=int(args.get("a0", 0)),
                     a1=int(args.get("a1", 0)),
                     flags=tuple(ev.get("flags") or ()),
+                    card=int(ev.get("card", -1)),
                 )
             )
     return spans, lost, meta

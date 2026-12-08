@@ -30,6 +30,7 @@ samples. It cannot start later: recorded lists bake the events and metadata at r
 | `slot` | the request's slot, -1 when the span serves none or several |
 | `start_ns`, `dur_ns` | nanoseconds on the host's steady clock |
 | `args.a0`, `args.a1` | rows, misses, bytes, layer, position or another count the site gives |
+| `card` | the card a GPU span ran on (`kernel`, `gpu.gap`, `layer`); absent on host spans |
 | `flags` | `gpu`, `orphan`, `depth_overflow`, `truncated`, `explicit_parent` |
 
 Host spans use `CLOCK_MONOTONIC`, the same clock as Python's `time.monotonic_ns()`. A request's span starts at the
