@@ -18,6 +18,7 @@
 - **hc_down banded big tile**：big tile 路径内，336 宽行距的 hc_down 同位。加速计入上项 3.13–4.32x。
 - **Hyper-connection combine split**：`hc_combine_norm` 拆成 combine 与 norm 两次启动。`hc_split_test`：W=1/2/8 14.0–15.1 → 6.1–6.5 µs（2.30–2.31x）。
 - **bf16 out product 每工作组 4 行**：out product 的 `matvec_bf16` 从每工作组 16 行降到 4 行（一个 16-lane 子组）；上游目标 `mv_bf16_hpg` 本分支没有，改在 `matvec_bf16` 上。`bf16_row_tile_test`：T=1/2/8/16 11.3→8.5、14.5→11.1、36.2→29.7、65.3→54.9 µs（1.19–1.32x）。
+- **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：`ALCHEMIST_PREF_ON` 且步宽为 1 时，dense 乘积换用 `-DMAXT=1` 编译的模块（Q4_K/Q5_K/Q6_K/IQ4_XS 的 l8，IQ4_NL/Q8_0 的 l4；其余组合回退原模块）。`mv_maxt1_test`：输出逐位相同；head Q6_K 124,160×2,560 1.00x；冷缓存 gate/up 1.13–1.61x，down 1.09–1.14x；warm 1.19–1.55x。
 
 ## 负优化
 
@@ -39,6 +40,5 @@
 
 - **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 48.96 → 33.97 µs（1.44x），down 17.83 → 17.52 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
 - **去掉 49 个 part 的 split/fence**（`split-removal/`）：48-part 序列当前机制 5.91 ms，单 list + host seq 轮询 1.90 ms，单 list 无通知 1.89 ms；split+fence 开销 4.02 ms/48 part，按 49 part 折算 6.04 → 1.94 ms。机制验证，需端到端确认。
-- **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：head Q6_K 124,160×2,560 1.00x（401 GB/s 不变）；真实小矩阵路径冷缓存 `matvec_ks` 1.13–1.28x、down 1.09–1.15x，warm 1.2–1.3x，输出逐位相同。收益集中在小的 dense 乘积；中矩阵 K-split 未单独测量。
 
 正向对照：已落地的 256-GRF 专家模块在 8 个 token 的分配下，上游模块 2,302 µs，256-GRF 模块 63 µs。
