@@ -54,11 +54,24 @@ int main() {
           packed[((size_t)(t * ksteps + ks) * 8 + lane) * 16 + j] = W[(size_t)n * K + ks * 16 + j];
       }
 
+  std::vector<uint32_t> packed_soa((size_t)ntiles * ksteps * 64, 0);
+  for (uint32_t t = 0; t < ntiles; t++)
+    for (uint32_t ks = 0; ks < ksteps; ks++)
+      for (uint32_t w = 0; w < 8; w++)
+        for (uint32_t lane = 0; lane < 8; lane++) {
+          const uint32_t n = t * 8 + lane;
+          if (n >= N) continue;
+          const uint16_t lo = W[(size_t)n * K + ks * 16 + 2 * w];
+          const uint16_t hi = W[(size_t)n * K + ks * 16 + 2 * w + 1];
+          packed_soa[((size_t)(t * ksteps + ks) * 8 + w) * 8 + lane] = (uint32_t)lo | ((uint32_t)hi << 16);
+        }
+
   auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
   std::memset(plan, 0, sizeof(StepPlan));
   auto *dPlan = static_cast<StepPlan *>(rt.alloc_device(card, sizeof(StepPlan)));
   auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
   auto *dWp = static_cast<uint16_t *>(rt.alloc_device(card, packed.size() * 2));
+  auto *dWpSoa = static_cast<uint32_t *>(rt.alloc_device(card, packed_soa.size() * 4));
   auto *dXb = static_cast<uint16_t *>(rt.alloc_device(card, xb.size() * 2));
   auto *dX = static_cast<float *>(rt.alloc_device(card, xf.size() * 4));
   auto *dPart = static_cast<float *>(rt.alloc_device(card, (size_t)ksplit * max_rows * N * 4));
@@ -66,6 +79,7 @@ int main() {
   auto *dYNew = static_cast<float *>(rt.alloc_device(card, (size_t)max_rows * N * 4));
   L.copy(dW, W.data(), W.size() * 2);
   L.copy(dWp, packed.data(), packed.size() * 2);
+  L.copy(dWpSoa, packed_soa.data(), packed_soa.size() * 4);
   L.copy(dXb, xb.data(), xb.size() * 2);
   L.copy(dX, xf.data(), xf.size() * 4);
   L.synchronize();
@@ -84,6 +98,12 @@ int main() {
     l.launch(lib.get(card, "hc_down_pack", "hc_down_pack_reduce"), {dPart, N, &dPlan->nrows, N, mode, scale, post, y},
              gx_red, 1, 1, 64);
   };
+  auto launch_new_soa = [&](ze::List &l, float *y) {
+    l.launch(lib.get(card, "hc_down_pack", "hc_down_pack_partial_soa"), {dWpSoa, N, K, dXb, &dPlan->nrows, dPart},
+             gx_new, 1, 1, lx_new);
+    l.launch(lib.get(card, "hc_down_pack", "hc_down_pack_reduce"), {dPart, N, &dPlan->nrows, N, mode, scale, post, y},
+             gx_red, 1, 1, 64);
+  };
   auto launch_ref = [&](ze::List &l, float *y) {
     l.launch(lib.get(card, "common", "matvec_bf16_ks"),
              {dW, N, K, dX, K, &dPlan->nrows, y, N, mode, scale, post}, N, 1, 1, 256);
@@ -93,17 +113,22 @@ int main() {
     plan->nrows = ntok;
     L.copy(dPlan, plan, sizeof(StepPlan));
     const size_t n = (size_t)ntok * N;
-    std::vector<float> nanv(n, NAN), old_v(n), new_v(n);
+    std::vector<float> nanv(n, NAN), old_v(n), new_v(n), soa_v(n);
     L.copy(dYOld, nanv.data(), n * 4);
     L.copy(dYNew, nanv.data(), n * 4);
     launch_old(L, dYOld);
     launch_new(L, dYNew);
     L.copy(old_v.data(), dYOld, n * 4);
     L.copy(new_v.data(), dYNew, n * 4);
+    L.copy(dYNew, nanv.data(), n * 4);
+    launch_new_soa(L, dYNew);
+    L.copy(soa_v.data(), dYNew, n * 4);
     L.synchronize();
     const bool same = std::memcmp(old_v.data(), new_v.data(), n * 4) == 0;
-    std::printf("hc_down_pack ntok=%u: %s\n", ntok, same ? "same" : "DIFFER");
-    failures += !same;
+    const bool same_soa = std::memcmp(old_v.data(), soa_v.data(), n * 4) == 0;
+    std::printf("hc_down_pack ntok=%u: aos %s, soa %s\n", ntok, same ? "same" : "DIFFER",
+                same_soa ? "same" : "DIFFER");
+    failures += !same || !same_soa;
   }
 
   auto bench = [&](int which) {
@@ -116,6 +141,8 @@ int main() {
           launch_new(l, dYNew);
         } else if (which == 2) {
           launch_ref(l, dYNew);
+        } else if (which == 3) {
+          launch_new_soa(l, dYNew);
         } else {
           launch_old(l, dYOld);
         }
@@ -135,9 +162,11 @@ int main() {
     plan->nrows = ntok;
     L.copy(dPlan, plan, sizeof(StepPlan));
     L.synchronize();
-    const double old_us = bench(0), new_us = bench(1);
-    std::printf("hc_down_pack perf ntok=%u: old %.3f us (%.1f GB/s), new %.3f us (%.1f GB/s), %.2fx\n", ntok, old_us,
-                bytes / old_us / 1e3, new_us, bytes / new_us / 1e3, old_us / new_us);
+    const double old_us = bench(0), new_us = bench(1), soa_us = bench(3);
+    std::printf("hc_down_pack perf ntok=%u: old %.3f us (%.1f GB/s), aos %.3f us (%.1f GB/s), soa %.3f us (%.1f GB/s), "
+                "soa/aos %.2fx, old/soa %.2fx\n",
+                ntok, old_us, bytes / old_us / 1e3, new_us, bytes / new_us / 1e3, soa_us, bytes / soa_us / 1e3,
+                new_us / soa_us, old_us / soa_us);
     if (ntok == 1) {
       const double ref_us = bench(2);
       std::printf("hc_down_pack ref ntok=1: matvec_bf16_ks %.3f us (%.1f GB/s), old/ref %.2fx, packed/ref %.2fx\n",
@@ -145,8 +174,8 @@ int main() {
     }
   }
 
-  for (void *p : {(void *)plan, (void *)dPlan, (void *)dW, (void *)dWp, (void *)dXb, (void *)dX, (void *)dPart,
-                  (void *)dYOld, (void *)dYNew})
+  for (void *p : {(void *)plan, (void *)dPlan, (void *)dW, (void *)dWp, (void *)dWpSoa, (void *)dXb, (void *)dX,
+                  (void *)dPart, (void *)dYOld, (void *)dYNew})
     rt.free(p);
   if (failures) return 1;
   std::printf("hc_down_pack_test: ok\n");
