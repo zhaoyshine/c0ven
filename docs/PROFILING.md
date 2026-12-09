@@ -153,8 +153,9 @@ derived from the same raw spans; self time is a span's duration less the union o
 - The profiler makes a run slower than an unprofiled build would be; use it to attribute time, not to claim a
   performance number. On 256 decode tokens it cost 5-10%
   ([MEASUREMENTS.md](measurements/MEASUREMENTS.md#2026-12-08-profile-overhead)).
-- Host durations are `steady_clock` nanoseconds; each read costs about 20 ns. A span's start and end are separate
-  reads, so nested spans agree to that cost.
+- Host durations are `steady_clock` nanoseconds; each read costs about 20 ns (*estimate*: one `clock_gettime` through
+  the vDSO, a cost the test machine has not measured). A span's start and end are separate reads, so nested spans
+  agree to that cost.
 - GPU spans are kernel-timestamp windows; the timer's tick and the host/device pairing at query time bound their
   absolute error, and the `gpu_clock` line records the timer's error bound.
 - Sampled stacks miss frames the unwinder cannot walk and do not resolve static or inlined symbols.
