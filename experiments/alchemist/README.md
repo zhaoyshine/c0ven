@@ -20,6 +20,7 @@
 - **Hyper-connection combine split**：`hc_combine_norm` 拆成 combine 与 norm 两次启动。`hc_split_test`：W=1/2/8 14.1–15.0 → 6.1–6.6 µs（2.29–2.31x）。
 - **bf16 out product 每工作组 4 行**：out product 的 `matvec_bf16` 从每工作组 16 行降到 4 行（一个 16-lane 子组）；上游目标 `mv_bf16_hpg` 本分支没有，改在 `matvec_bf16` 上。`bf16_row_tile_test`：T=1/2/8/16 11.27→8.55、14.47→11.16、36.16→29.72、65.16→54.89 µs（1.19–1.32x）。
 - **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：`ALCHEMIST_PREF_ON` 且步宽为 1 时，dense 乘积换用 `-DMAXT=1` 编译的模块（Q4_K/Q5_K/Q6_K/IQ4_XS 的 l8，IQ4_NL/Q8_0 的 l4；其余组合回退原模块）。`mv_maxt1_test`：输出逐位相同；head Q6_K 124,160×2,560 1.00x；冷缓存 gate/up 1.12–1.58x，down 1.09–1.15x；warm 1.19–1.54x。
+- **DFlash 2 默认草稿 7 → 5**（`dflash-drafts/`）：`ALCHEMIST_PREF_ON` 开时 `default_tokens()` 返回 5，上限仍为 7。`dflash_drafts_perf_test`：输出逐 token 相同；三次 ABBA 默认 5 中位 47.40–47.93 tok/s，显式 7 为 45.46–46.29（1.035–1.043x）；5 的 6、7 号草稿计数为 0。
 
 ## 负优化
 
@@ -41,3 +42,10 @@
 ## 有加速但未落地
 
 - **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 37.09 → 33.90 µs（1.09x），down 17.72 → 17.46 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
+
+## 待优化
+
+- **part 提交与 fence 等待串行**（`submit-overlap/`）：prof 分支的 profile（128 token，decode 窗口 18.87 s）里 `card.submit` 占 10.88 s（57.6%），其中 477 次 ≥1 ms、均值 22.6 ms，其间设备空闲 9.99 s（92%）、执行内核 73 ms（1%）。`split_decode.h` 的顺序是先 `synchronize_part(mi)` 再 `execute_part(mi+2)`，提交不覆盖执行。本分支最小验证 `submit_overlap_test`（单卡，4 个 part，同一 list 反复提交）：2400/9600/24000 launches per part 下两序比值 0.959/1.000/1.003x，无 ≥1 ms 提交，提交合计 20.4–132.6 µs。合成条件复现不出 13.5–22.6 ms 的提交尖峰，重排收益未证实，需在真实 decode 上以 `ALCHEMIST_PREF_ON` 开关实测。
+- **hc_down（`mv_xmx_bf16` gx=21，324×10240 bf16）**：decode profile（103 步，双卡 93 ms/步）里 192 次/步，p50 134.8 µs，26.7 ms/步，占 decode GPU 的 28.7%。llama.cpp 的 M=1 bf16 GEMV 不走 XMX，用标量 DMMV（每 16-lane 子组一行，`ggml-sycl/dmmv.cpp:53`）；inferzero 的 `hc_down1` 同样每子组一行、K 切 8（`ops_flashnext.cl:877`）。本机同形状标量 `matvec_bf16_ks` 为 13.11 µs（`hc-down-pack/`），比 DPAS 快 3.8x，但求和顺序不同；能否逐位复现 DPAS 的 16 项求和未验证。
+- **`matvec`（稠密量化乘积）**：362 次/步，均值 36 µs，13.1 ms/步，占 14.1%。llama.cpp 的 mmvq 每 16-lane 子组默认一行，rows > 6272 且 3–4 列时改两行，快 8–15%（`ggml-sycl/mmvq.cpp:52`）；现实现 Q6_K 用 8 lanes（每子组两行）。inferzero 的 `gemv_v` 另有窗口与寄存器预读（`decode.cl:2152`）。本机真实 rows 下 lanes 16 与 8 的取舍、预读的收益未测。
+- **`hc_up_mix_xmx`（N=10240，K=320 bf16）**：192 次/步，43.7 µs/次，8.4 ms/步，占 9.0%。inferzero 的 `hc_up1` 每子组算一列、4 流复用一次读，并把 down partial 求和、silu、mix、量化融进同一 kernel（`ops_flashnext.cl:976`）；llama.cpp 无对应融合。每列一子组与现 16 值/子组的耗时、以及 DPAS 的 20 次 k16 求和能否在标量路径逐位复现，未测。

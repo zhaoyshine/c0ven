@@ -55,6 +55,8 @@ engine_test(bf16_row_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchem
 engine_test(moe_grf_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/moe_grf_test.cpp)
 engine_test(mv_maxt1_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/mv_maxt1_test.cpp)
 engine_test(big_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/big_tile_test.cpp)
+engine_test(dflash_drafts_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_test.cpp)
+set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(topk_test GPU SOURCES topk_test.cpp)
 engine_test(gemm_test GPU SOURCES gemm_test.cpp)
 engine_test(qgemm_test GPU SOURCES qgemm_test.cpp)
@@ -87,3 +89,19 @@ add_dependencies(api_test ${kernels})
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test dflash_provider_gpu_test dflash_test kl_test encoder_test
   api_test PROPERTIES
   FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+
+add_executable(dflash_drafts_api_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_api_test.c)
+target_link_libraries(dflash_drafts_api_test PRIVATE engine)
+target_include_directories(dflash_drafts_api_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME dflash_drafts_api_test COMMAND dflash_drafts_api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(dflash_drafts_api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(dflash_drafts_api_test ${kernels})
+
+add_executable(dflash_drafts_perf_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_perf_test.c)
+target_link_libraries(dflash_drafts_perf_test PRIVATE engine)
+target_include_directories(dflash_drafts_perf_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME dflash_drafts_perf_test COMMAND dflash_drafts_perf_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(dflash_drafts_perf_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(dflash_drafts_perf_test ${kernels})
