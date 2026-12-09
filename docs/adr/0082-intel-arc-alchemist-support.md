@@ -37,10 +37,11 @@ major 20) in five ways that break unmodified Battlemage kernels and runtime path
 3. Gate Alchemist runtime behaviors on `ze::Card::is_hpg()` (`ip_version` release `12.55.x`–`12.57.x`) with environment
    overrides for testing:
    - `host_flag_polling = false` (`ENGINE_NO_HOST_POLL`): record regular decode command lists on one shared `ze::Queue`
-     per card (`Card::step_queue`) split around each miss layer (`ze::List::split`, ordered by internal events without
-     setting `ZE_COMMAND_QUEUE_FLAG_IN_ORDER` on regular queues), compute misses on the host after each router part
-     finishes, signal a Level Zero host event before `moe_combine`, and clean up or mark queues stuck if an exception
-     unwinds mid-step.
+     per card (`Card::step_queue`) with a host-visible signal event at each miss layer, ordered by the lists' barriers
+     without setting `ZE_COMMAND_QUEUE_FLAG_IN_ORDER` on regular queues. The step submits each card's list once, the
+     host waits each part's event and computes its misses, signals a Level Zero host event before `moe_combine`, and
+     cleans up or marks queues stuck if an exception unwinds mid-step. `ALCHEMIST_PREF_ON=0` keeps one list a part
+     (`ze::List::split`) and submits them around each miss layer.
    - `writeback_mapping = true` (`ENGINE_STAGE_FLUSH`): flush CPU cache lines (`_mm_clflushopt` or `_mm_clflush` plus
      `_mm_sfence`) across written staging ranges, during the initial page-fault touch in `record_prompt_copy`, and
      before the ordering PCIe readback byte.
