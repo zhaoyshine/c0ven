@@ -23,6 +23,7 @@
 #include "load/runs.h"
 #include "models/qwen4exp/alchemist/mv_maxt1.h"
 #include "models/qwen4exp/alchemist/pref.h"
+#include "models/qwen4exp/alchemist/split_single.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/split_decode.h"
 #include "quant.h"
@@ -1311,9 +1312,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   // Not in order: the launches between L.together(true) and L.together(false) read the same inputs and write their
   // own outputs, so they may run side by side; each other command waits for those before it.
   std::unique_ptr<ze::List> list;
+  const bool split_single = host_events && alchemist_pref_default_on();
   if (host_events) {
     if (!card.step_queue) card.step_queue = std::make_unique<ze::Queue>(*rt_, card.dev, false, false);
     list = std::make_unique<ze::List>(*rt_, *card.step_queue);
+    if (split_single) card.split_events[key] = std::make_unique<ze::EventPool>(*rt_, (uint32_t)gmiss_count + 1);
   } else {
     list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular, false, false);
   }
@@ -1436,6 +1439,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   bool normed = false;  // the layer's first norm done by the exchange before it
   size_t mi = 0;
   while (mi < miss_layers_.size() && miss_layers_[mi] < card.l0) mi++;
+  size_t part = 0;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     Layer &Ly = card.layers[l];
     if (l == 1) {  // the PLE module (MODEL_IO.md, 1.3), after the host has read the rows (ADR-0015)
@@ -1532,7 +1536,12 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
-    if (layer_split) L.split();
+    if (layer_split) {
+      if (split_single)
+        L.signal((*card.split_events.at(key))[(uint32_t)part]);
+      else
+        L.split();
+    }
     if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
       std::string gm = moe_module(Ly.gu_type, A, false), dm = moe_module(Ly.down_type, A, true);
@@ -1567,6 +1576,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (layer_split) {
       if (c == 0) L.wait({(*miss_events_)[(uint32_t)mi]});
       mi++;
+      part++;
     } else if (c == 0) {
       L.launch(q4("cpu_wait"), {nmiss, ans_seq_ + 16 * l, plan, stuck_}, 1, 1, 1, 1);
     }
@@ -1611,6 +1621,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   } else if (head) {
     record_head(L, card, plan, W);
   }
+  if (split_single) L.signal((*card.split_events.at(key))[(uint32_t)gmiss_count]);
   L.close();
   card.lists[key] = std::move(list);
 }
@@ -1817,6 +1828,56 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
           ngram_done = true;
         }
         for (uint32_t c = 0; c < grp.w; c++) group_card(g, c).lists.at(key)->synchronize();
+      } else if (alchemist_pref_default_on()) {
+        const size_t nparts = group_card(g, 0).split_events.at(key)->size();
+        alchemist::run_split_single(
+            grp.w, gmiss.size(), nparts,
+            [&](uint32_t c) {
+              const Card &pc = group_card(g, c);
+              const auto &parts = *pc.split_events.at(key);
+              if (parts.size() != nparts || pc.lists.at(key)->nparts() != 1)
+                throw std::logic_error("the single-submission step list and its part events disagree");
+              for (uint32_t p = 0; p < parts.size(); p++) ZE_CHECK(zeEventHostReset(parts[p]));
+            },
+            [&](uint32_t c) { group_card(g, c).lists.at(key)->execute(); },
+            [&](uint32_t c, uint32_t part) {
+              const Card &pc = group_card(g, c);
+              alchemist::wait_part_event((*pc.split_events.at(key))[part], pc.dev);
+              if (part + 1 == nparts) pc.lists.at(key)->synchronize();
+            },
+            [&]() {
+              if (holds_ple && !ngram_done) {
+                gather_ngram();
+                ngram_done = true;
+              }
+            },
+            [&]() noexcept {
+              return !holds_ple || ngram_done || zeEventHostSignal((*events_)[ngram_ev()]) == ZE_RESULT_SUCCESS;
+            },
+            [&](size_t local_mi) {
+              const uint32_t l = miss_layers_[gmiss[local_mi]];
+              jobs.clear();
+              HostLayer &hl = *host_layers_[l];
+              for (uint32_t r = 0; r < n; r++) {
+                MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
+                const uint32_t nm = J.nmiss;
+                if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
+                if (nm == 0) continue;
+                std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
+                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+              }
+              if (!jobs.empty()) {
+                stats_.misses += (uint32_t)jobs.size();
+                stats_.layers_missed++;
+                cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+                _mm_sfence();
+              }
+            },
+            [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
+            [&](size_t local_mi) noexcept {
+              return zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]]) == ZE_RESULT_SUCCESS;
+            },
+            []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
       } else {
         run_split_decode(
             grp.w, gmiss.size(),
