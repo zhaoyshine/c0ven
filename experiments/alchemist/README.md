@@ -97,9 +97,9 @@
 
 路径：`experiments/alchemist/submit-overlap/`。文件名：`submit_overlap_test.cpp`。方法或行数：`split_decode.h` 先 `synchronize_part(mi)` 再 `execute_part(mi+2)`；提议先提交、后同步。优化前行为：同步 part mi 之后才提交 part mi+2，提交不覆盖执行。优化后行为：先提交 part mi+2，再同步 part mi。优化前耗时：profile（128 token，decode 窗口 18.87 s）`card.submit` 10.88 s（57.6%），477 次 ≥1 ms、均值 22.6 ms；设备空闲 9.99 s（92%），执行内核 73 ms（1%）。优化后耗时：单卡 4 part 合成测试 2400/9600/24000 launches/part 两序比值 0.959/1.000/1.003x，提交合计 20.4–132.6 µs，无 ≥1 ms 提交；合成条件复现不出 13.5–22.6 ms 提交尖峰，重排收益未证实，需真实 decode 实测。
 
-**hc_down 标量 GEMV**
+**`mv_bf16_ks_hpg`（hc_down 标量 GEMV）**
 
-路径：`experiments/alchemist/hc-down-scalar/`。文件名：`kernels/common.cl`。方法或行数：`mv_xmx_bf16`（第 126 行）与 `matvec_bf16_ks`（第 72 行）；提议改走每 16-lane 子组一行、K 切 8 的标量 GEMV（llama.cpp `ggml-sycl/dmmv.cpp:53`；inferzero `ops_flashnext.cl:877`）。优化前行为：DPAS XMX 路径。优化后行为：标量路径，每子组一行。优化前耗时：p50 134.8 µs/次，192 次/步 26.7 ms/步，占 decode GPU 28.7%。优化后耗时：同形状 `matvec_bf16_ks` 13.11 µs（3.8x），但求和顺序不同；能否逐位复现 DPAS 的 16 项求和未验证。
+路径：`experiments/alchemist/hc-down-scalar/`。文件名：`kernels/common.cl`。方法或行数：`mv_xmx_bf16`（第 126 行）与 `matvec_bf16_ks`（第 72 行）；main-alchemist 的 `mv_bf16_ks_hpg`（`kernels/common.cl:231`，行数不超过 1024 的 bf16 乘积，每行按 K 切 8 或 4 给子组）即此实现，提议改走每 16-lane 子组一行、K 切 8 的标量 GEMV（llama.cpp `ggml-sycl/dmmv.cpp:53`；inferzero `ops_flashnext.cl:877`）。优化前行为：DPAS XMX 路径。优化后行为：标量路径，每子组一行。优化前耗时：p50 134.8 µs/次，192 次/步 26.7 ms/步，占 decode GPU 28.7%。优化后耗时：同形状 `matvec_bf16_ks` 13.11 µs（3.8x），但求和顺序不同；`mv_bf16_ks_hpg` 本身未测。
 
 **matvec 稠密量化乘积**
 
@@ -111,7 +111,7 @@
 
 **`mv_bf16_hpg`**
 
-路径：main-alchemist 的 `kernels/common.cl`（本分支无实验）。文件名：`common.cl`。方法或行数：`mv_bf16_hpg`（第 262 行）、`bf16_row_accum`（第 134 行）、`bf16_post`（第 125 行）；行数大于 1024 的 bf16 乘积。优化前行为：`mv_xmx_bf16`（第 198 行），每工作组 16 行，K 切 4/16。优化后行为：每子组 2 行、每工作组 4 行（32 线程）。优化前耗时：未测。优化后耗时：未测。
+路径：main-alchemist 的 `kernels/common.cl`（本分支无实验）。文件名：`common.cl`。方法或行数：`mv_bf16_hpg`（第 262 行）、`bf16_row_accum`（第 134 行）、`bf16_post`（第 125 行）；行数大于 1024 的 bf16 乘积，行数不超过 1024 时用 `mv_bf16_ks_hpg`（第 231 行）。优化前行为：`mv_xmx_bf16`（第 198 行），每工作组 16 行，K 切 4/16。优化后行为：每子组 2 行、每工作组 4 行（32 线程）。优化前耗时：未测。优化后耗时：未测。
 
 **`hc_up_mix_xmx` 的 HPG 标量版**
 
