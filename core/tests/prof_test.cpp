@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +58,21 @@ int main() {
                                2);
     }
   }
+  {
+    std::vector<std::unique_ptr<engine::prof::Scope>> deep;
+    for (int i = 0; i < 63; i++)
+      deep.push_back(std::make_unique<engine::prof::Scope>(step, engine::prof::Cat::kDecode));
+    engine::prof::Scope bottom(step, engine::prof::Cat::kDecode);
+    const uint64_t bottom_id = engine::prof::current_span();
+    {
+      engine::prof::Scope overflow(step, engine::prof::Cat::kDecode);
+    }
+    check(engine::prof::current_span() == bottom_id, "an overflowed scope keeps the open stack");
+    {
+      engine::prof::Scope sibling(step, engine::prof::Cat::kDecode);
+      check(engine::prof::current_span() == bottom_id, "a span after an overflow keeps its parent");
+    }
+  }
   auto wave = [step] {
     std::vector<std::thread> threads;
     for (int i = 0; i < 32; i++)
@@ -84,5 +100,31 @@ int main() {
   check(contains(text, "\"parent\":0"), "outer has no parent");
   check(contains(text, "\"card\":2"), "a GPU span names its card");
   std::remove(path);
+
+  char rot[] = "/tmp/c0ven-prof-rot-XXXXXX";
+  const int rfd = mkstemp(rot);
+  if (rfd < 0) return 77;
+  close(rfd);
+  const std::string rot_path = std::string(rot) + ".jsonl";
+  engine::prof::Config rc;
+  rc.path = rot_path;
+  rc.gpu = 0;
+  rc.ring_records = 1 << 16;
+  rc.flush_ms = 10;
+  rc.max_bytes = 256 * 1024;
+  rc.version = "test";
+  engine::prof::start(rc);
+  for (int i = 0; i < 8000; i++) {
+    engine::prof::Scope s(step, engine::prof::Cat::kDecode);
+    if ((i + 1) % 500 == 0) usleep(20000);
+  }
+  engine::prof::stop();
+  const std::string part2 = std::string(rot) + "-p2.jsonl";
+  std::ifstream rin(part2);
+  const std::string rtext((std::istreambuf_iterator<char>(rin)), std::istreambuf_iterator<char>());
+  check(contains(rtext, "\"schema\":\"c0ven.profile/1\""), "a later part repeats the meta line");
+  check(contains(rtext, "\"event\":\"summary\""), "the summary goes in the last part");
+  std::remove(rot_path.c_str());
+  std::remove(part2.c_str());
   return failures ? 1 : 0;
 }

@@ -177,7 +177,7 @@ int main() {
       prof::stop();
       std::ifstream in(path);
       const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      uint32_t kernels = 0, flagged = 0, boundary_gaps = 0, inside = 0;
+      uint32_t kernels = 0, flagged = 0, boundary_gaps = 0, uncarded_gaps = 0, inside = 0;
       uint32_t submits = 0, waits = 0, resets = 0;
       int64_t outer_start = -1, outer_end = -1;
       std::vector<std::pair<int64_t, int64_t>> windows;
@@ -187,8 +187,10 @@ int main() {
           outer_start = json_int(line, "start_ns");
           outer_end = outer_start + json_int(line, "dur_ns");
         }
-        if (line.find("\"cat\":\"gpu.gap\"") != std::string::npos && line.find("\"a1\":0") != std::string::npos)
+        if (line.find("\"cat\":\"gpu.gap\"") != std::string::npos && line.find("\"a1\":0") != std::string::npos) {
           boundary_gaps++;
+          if (line.find("\"card\":") == std::string::npos) uncarded_gaps++;
+        }
         if (line.find("\"name\":\"card.submit\"") != std::string::npos) submits++;
         if (line.find("\"name\":\"card.wait\"") != std::string::npos) waits++;
         if (line.find("\"name\":\"card.reset\"") != std::string::npos) resets++;
@@ -208,12 +210,56 @@ int main() {
       EXPECT(kernels == 4 * rt.ncards(), "profile: %u kernel spans, expected %u", kernels, 4 * rt.ncards());
       EXPECT(flagged == kernels, "profile: %u of %u kernel spans carry the gpu flag", flagged, kernels);
       EXPECT(boundary_gaps >= 2 * rt.ncards(), "profile: %u split-part gaps for %u cards", boundary_gaps, rt.ncards());
+      EXPECT(uncarded_gaps == 0, "profile: %u split-part gaps name no card", uncarded_gaps);
       EXPECT(inside == kernels, "profile: %u of %u kernel spans lie inside their host span", inside, kernels);
       EXPECT(half && second_min > first_max, "profile: the second run's spans start after the first run's");
       EXPECT(submits == 4 * rt.ncards(), "profile: %u card.submit spans, expected %u", submits, 4 * rt.ncards());
       EXPECT(resets == 4 * rt.ncards(), "profile: %u card.reset spans, expected %u", resets, 4 * rt.ncards());
       EXPECT(waits == 2 * (rt.ncards() + 1), "profile: %u card.wait spans, expected %u", waits,
              2 * (rt.ncards() + 1));
+    }
+  }
+  // An immediate list records a second batch after its first synchronize.
+  {
+    char path[] = "/tmp/c0ven-ze-prof-imm-XXXXXX";
+    const int pfd = mkstemp(path);
+    EXPECT(pfd >= 0, "immediate profile test: mkstemp");
+    if (pfd >= 0) {
+      close(pfd);
+      prof::Config pc;
+      pc.path = path;
+      pc.level = 1;
+      pc.gpu = 2;
+      pc.stacks = false;
+      pc.flush_ms = 10;
+      pc.version = "test";
+      prof::start(pc);
+      auto *out = static_cast<uint32_t *>(rt.alloc_host(n * sizeof(uint32_t)));
+      for (uint32_t i = 0; i < n; i++) out[i] = 0xffffffffu;
+      const ze_kernel_handle_t k = mods[0]->kernel("smoke");
+      {
+        prof::Scope outer(prof::intern("test.gpu.imm"), prof::Cat::kDecode);
+        ze::List L(rt, 0, ze::List::immediate);
+        L.enable_gpu_profile(2, 8);
+        L.launch(k, {out, 7100u}, n / 64, 1, 1, 64);
+        L.synchronize();
+        L.launch(k, {out, 8100u}, n / 64, 1, 1, 64);
+        L.synchronize();
+      }
+      prof::stop();
+      std::ifstream in(path);
+      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      uint32_t kernels = 0;
+      std::istringstream lines(text);
+      for (std::string line; std::getline(lines, line);)
+        if (line.find("\"cat\":\"kernel\"") != std::string::npos && line.find("\"name\":\"smoke\"") != std::string::npos)
+          kernels++;
+      EXPECT(kernels == 2, "profile: an immediate list wrote %u kernel spans, expected 2", kernels);
+      uint32_t wrong = 0;
+      for (uint32_t i = 0; i < n; i++) wrong += out[i] != i + 8100u;
+      EXPECT(wrong == 0, "profiled immediate launches: %u values wrong", wrong);
+      rt.free(out);
+      std::remove(path);
     }
   }
   if (rt.ncards() > 1) {

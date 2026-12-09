@@ -511,7 +511,7 @@ estimates. The protocol's
 
 `Options::trace` in the core times every kernel of a prompt chunk's or a decode step's lists, for tests and tools.
 
-The runtime profiler ([PROFILING.md](PROFILING.md)) is the detailed path: it is always on and writes one JSONL file
+The runtime profiler ([PROFILING.md](PROFILING.md)) is the detailed path: it is always on and writes JSONL files
 of spans for every plan, with host scopes, a span per kernel launch, sampled C++ stacks and the
 request ids the scheduler tags. `tools/profile.py` derives the summary, folded stacks and a Perfetto trace.
 `tools/attach.py` reads a shared timing region that no backend provides; the profiler's file replaces it (ADR-0027,

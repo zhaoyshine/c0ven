@@ -72,6 +72,7 @@ struct ThreadState {
   Context ctx;
   uint32_t tid = 0;
   pthread_t thread{};
+  uint64_t session = 0;  // the start() that last announced this state's thread line
   std::atomic<bool> alive{true};
   std::atomic<bool> samplable{true};
   std::atomic<uint64_t> lost_samples{0};
@@ -116,8 +117,13 @@ struct ThreadState {
 };
 
 struct Profiler {
+  ~Profiler() {
+    if (on.load(std::memory_order_relaxed)) stop();
+  }
+
   std::atomic<bool> on{false};
   std::atomic<bool> stopping{false};
+  std::atomic<uint64_t> session{0};
   Config cfg;
   std::mutex mu;  // threads, start/stop
   std::condition_variable cv;
@@ -136,6 +142,7 @@ struct Profiler {
   std::atomic<bool> sampling_on{false};
   FILE *f = nullptr;
   std::string buf;
+  std::string meta;
   std::atomic<uint64_t> bytes{0};
   std::atomic<uint64_t> spans{0};
   std::atomic<uint64_t> samples{0};
@@ -145,7 +152,6 @@ struct Profiler {
   std::atomic<uint64_t> files{0};
   std::string base_path;
   bool failed = false;
-  std::unordered_map<uint16_t, uint32_t> seen_threads;
 
   std::string name_of(uint32_t id) {
     std::lock_guard<std::mutex> lk(name_mu);
@@ -167,6 +173,14 @@ struct Profiler {
 Profiler &profiler() {
   static Profiler p;
   return p;
+}
+
+void announce(Profiler &p, const ThreadState &ts) {
+  char line[256];
+  std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n", ts.slot, ts.tid,
+                ts.name);
+  std::lock_guard<std::mutex> lk(p.ctl_mu);
+  p.ctl.emplace_back(line);
 }
 
 thread_local ThreadState *tls_state = nullptr;
@@ -204,13 +218,13 @@ void on_sigprof(int, siginfo_t *, void *uctx) {
 }
 
 ThreadState &state() {
+  Profiler &p = profiler();
   if (!tls_holder.state) {
-    Profiler &p = profiler();
     std::shared_ptr<ThreadState> ts;
     {
       std::lock_guard<std::mutex> lk(p.mu);
       for (auto &c : p.threads)
-        if (!c->alive.load(std::memory_order_relaxed) && c->ring.empty() && c->samples.empty()) {
+        if (!c->alive.load(std::memory_order_acquire) && c->ring.empty() && c->samples.empty()) {
           ts = c;
           break;
         }
@@ -218,18 +232,23 @@ ThreadState &state() {
         ts = std::make_shared<ThreadState>(p.cfg.ring_records, p.next_slot.fetch_add(1));
         p.threads.push_back(ts);
       }
+      // Fill the identity before alive lets the sampler read it. alive is published under mu so the writer cannot
+      // recycle a state a new thread is claiming.
+      ts->depth = 0;
+      ts->ctx = {};
+      ts->tid = static_cast<uint32_t>(::syscall(SYS_gettid));
+      ts->thread = pthread_self();
+      pthread_getname_np(ts->thread, ts->name, sizeof ts->name);
+      ts->session = 0;
+      ts->lost_first.store(kLostNone, std::memory_order_relaxed);
+      ts->lost_last.store(0, std::memory_order_relaxed);
+      ts->lost_count.store(0, std::memory_order_relaxed);
+      ts->lost_samples.store(0, std::memory_order_relaxed);
+      ts->samplable.store(!tls_no_sample, std::memory_order_relaxed);
+      ts->session = p.session.load(std::memory_order_relaxed);
+      announce(p, *ts);
+      ts->alive.store(true, std::memory_order_release);
     }
-    ts->alive.store(true, std::memory_order_relaxed);
-    ts->samplable.store(!tls_no_sample, std::memory_order_relaxed);
-    ts->depth = 0;
-    ts->ctx = {};
-    ts->tid = static_cast<uint32_t>(::syscall(SYS_gettid));
-    ts->thread = pthread_self();
-    pthread_getname_np(pthread_self(), ts->name, sizeof ts->name);
-    ts->lost_first.store(kLostNone, std::memory_order_relaxed);
-    ts->lost_last.store(0, std::memory_order_relaxed);
-    ts->lost_count.store(0, std::memory_order_relaxed);
-    ts->lost_samples.store(0, std::memory_order_relaxed);
     if (p.cfg.stacks) {
       if (!ts->alt_stack) ts->alt_stack = std::make_unique<char[]>(1 << 16);
       stack_t ss{};
@@ -241,7 +260,14 @@ ThreadState &state() {
     tls_state = ts.get();
     tls_holder.state = std::move(ts);
   }
-  return *tls_holder.state;
+  ThreadState &ts = *tls_holder.state;
+  const uint64_t session = p.session.load(std::memory_order_relaxed);
+  if (ts.session != session) {
+    // The writer never reads the identity fields: the owning thread writes the thread line itself.
+    ts.session = session;
+    announce(p, ts);
+  }
+  return ts;
 }
 
 void json_escape(std::string &out, const std::string &s) {
@@ -381,7 +407,7 @@ Scope::Scope(uint32_t name, Cat cat, uint64_t start_ns, uint64_t end_ns, uint64_
 Scope::~Scope() {
   if (!on_) return;
   ThreadState &s = state();
-  if (s.depth) s.depth--;
+  if (s.depth && !(flags_ & kDepthOverflow)) s.depth--;
   Record r;
   r.id = id_, r.parent = parent_;
   r.trace = trace_, r.slot = slot_, r.plan = plan_;
@@ -475,11 +501,11 @@ void start(const Config &c) {
   p.buf.clear();
   p.base_path = c.path;
   p.failed = false;
-  p.seen_threads.clear();
   {
     std::lock_guard<std::mutex> lk(p.ctl_mu);
     p.ctl.clear();
   }
+  p.session.fetch_add(1, std::memory_order_relaxed);
   p.f = std::fopen(c.path.c_str(), "w");
   if (p.f) {
     p.base_path = c.path;
@@ -503,8 +529,11 @@ void start(const Config &c) {
                 "\"stacks\":%s,\"slots\":%u,\"cards\":%u}\n",
                 static_cast<unsigned long long>(p.started_ns), static_cast<int>(::getpid()), c.version.c_str(),
                 ENGINE_API_VERSION, c.level, c.gpu, c.stacks ? "true" : "false", c.slots, c.cards);
-  p.buf += meta;
+  p.meta = meta;
+  p.buf += p.meta;
   p.writer = std::thread([&p] {
+    uint64_t part_bytes = 0;
+    bool rotate_failed = false;
     for (;;) {
       std::vector<std::shared_ptr<ThreadState>> threads;
       {
@@ -522,14 +551,6 @@ void start(const Config &c) {
         while (ts->ring.pop(r)) {
           any = true;
           p.spans++;
-          auto seen = p.seen_threads.find(ts->slot);
-          if (seen == p.seen_threads.end() || seen->second != ts->tid) {
-            p.seen_threads[ts->slot] = ts->tid;
-            char line[256];
-            std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n",
-                          ts->slot, ts->tid, ts->name);
-            p.buf += line;
-          }
           const std::string name = p.name_of(r.name);
           char head[256];
           std::snprintf(head, sizeof head,
@@ -557,14 +578,6 @@ void start(const Config &c) {
         StackSample sm;
         while (ts->samples.pop(sm)) {
           p.samples.fetch_add(1, std::memory_order_relaxed);
-          auto seen = p.seen_threads.find(ts->slot);
-          if (seen == p.seen_threads.end() || seen->second != ts->tid) {
-            p.seen_threads[ts->slot] = ts->tid;
-            char line[256];
-            std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n",
-                          ts->slot, ts->tid, ts->name);
-            p.buf += line;
-          }
           append_sample(p.buf, sm);
         }
         const uint64_t sl = ts->lost_samples.exchange(0);
@@ -586,15 +599,36 @@ void start(const Config &c) {
         if (p.f && (!p.buf.empty())) {
           const size_t w = std::fwrite(p.buf.data(), 1, p.buf.size(), p.f);
           p.bytes += w;
+          part_bytes += w;
           p.buf.clear();
           std::fflush(p.f);
+        }
+        if (p.f && !rotate_failed && p.cfg.max_bytes && part_bytes >= p.cfg.max_bytes) {
+          const uint64_t part = p.files.load(std::memory_order_relaxed) + 1;
+          std::string next = p.base_path;
+          if (next.size() >= 6 && next.compare(next.size() - 6, 6, ".jsonl") == 0) next.resize(next.size() - 6);
+          next += "-p" + std::to_string(part) + ".jsonl";
+          if (FILE *nf = std::fopen(next.c_str(), "w")) {
+            std::fclose(p.f);
+            p.f = nf;
+            p.files.store(part, std::memory_order_relaxed);
+            part_bytes = std::fwrite(p.meta.data(), 1, p.meta.size(), p.f);
+            p.bytes += part_bytes;
+            std::fflush(p.f);
+            std::fprintf(stderr, "engine: profile: %s\n", next.c_str());
+          } else {
+            rotate_failed = true;
+            std::fprintf(stderr, "engine: profile: cannot start %s; the part keeps growing\n", next.c_str());
+          }
         }
       }
       if (any) continue;
       std::unique_lock<std::mutex> lk(p.mu);
       const bool done = p.stopping.load();
       if (done) break;
-      p.cv.wait_for(lk, std::chrono::milliseconds(p.cfg.flush_ms), [&p] { return p.stopping.load(); });
+      // Wake at least every 20 ms while idle: a dead thread's ring must drain before its state can be reused.
+      p.cv.wait_for(lk, std::chrono::milliseconds(p.cfg.flush_ms < 20 ? p.cfg.flush_ms : 20),
+                    [&p] { return p.stopping.load(); });
     }
     if (p.f && !p.buf.empty()) {
       p.bytes += std::fwrite(p.buf.data(), 1, p.buf.size(), p.f);
@@ -638,7 +672,7 @@ void start_sampling() {
         threads = p.threads;
       }
       for (auto &ts : threads)
-        if (ts->alive.load(std::memory_order_relaxed) && ts->samplable.load(std::memory_order_relaxed) && ts->thread)
+        if (ts->alive.load(std::memory_order_acquire) && ts->samplable.load(std::memory_order_relaxed) && ts->thread)
           pthread_kill(ts->thread, SIGPROF);
     }
   });

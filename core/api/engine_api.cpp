@@ -1449,6 +1449,8 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
       pc.slots = opt.slots;
       pc.cards = opt.max_cards;  // the most the model may use; the loaded count is in engine_info
       pc.ring_records = 1 << 16;
+      // A long-lived server would otherwise grow one file without bound.
+      pc.max_bytes = 1ull << 30;
       prof::start(pc);
       e->prof_on = prof::active();
       prof_started = e->prof_on;
@@ -2046,13 +2048,14 @@ engine_status engine_read_stats(engine_ctx *e, engine_stats *out) {
 engine_status engine_read_profile(engine_ctx *e, engine_profile_stats *out) {
   if (!e || !out) return ENGINE_BAD_ARGUMENT;
   *out = engine_profile_stats{};
+  out->enabled = e->prof_on ? 1 : 0;
+  if (!e->prof_on) return ENGINE_OK;
   const prof::Stats s = prof::stats();
   const prof::Config &c = prof::config();
   out->spans = s.spans;
   out->dropped = s.dropped;
   out->bytes = s.bytes;
   out->files = s.files;
-  out->enabled = e->prof_on ? 1 : 0;
   out->level = static_cast<uint32_t>(c.level);
   out->gpu = static_cast<uint32_t>(c.gpu);
   out->stacks = c.stacks ? 1 : 0;

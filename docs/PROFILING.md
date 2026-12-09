@@ -1,7 +1,7 @@
 # Profiling
 
-The engine writes a runtime profile every run: one JSONL file of hierarchical spans, each with an exact start and
-duration, plus sampled C++ call stacks. Every plan is recorded in full: host work, each card's kernel launches and
+The engine writes a runtime profile every run: one or more JSONL files of hierarchical spans, each with an exact start
+and duration, plus sampled C++ call stacks. Every plan is recorded in full: host work, each card's kernel launches and
 the time between them.
 
 This page holds the decisions and their reasons.
@@ -12,6 +12,10 @@ The profiler is always on. `engine_open` starts it, `engine_close` stops it, and
 stderr. The path is `ENGINE_CACHE_DIR/profiles/c0ven-profile-<YYYYMMDD-HHMMSS-mmm>.jsonl` when that variable is set,
 else `$TMPDIR/profiles/...`, else `/tmp/profiles/...`; the name holds the run's start time, and the `profiles` folder
 is created when it is missing.
+
+Once a part holds 1 GiB of records, the next flush starts the next part, named as the first with `-p2`, `-p3` and so
+on before `.jsonl`; each part repeats the `meta` line, and the core prints its path. Pass every part to
+`tools/profile.py`.
 
 There are no switches. Every plan is recorded in full: host scopes, a kernel-timestamp event per launch, 50 Hz stack
 samples. It cannot start later: recorded lists bake the events and metadata at record time.

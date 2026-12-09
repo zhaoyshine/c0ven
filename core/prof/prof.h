@@ -102,7 +102,7 @@ struct Stats {
   uint64_t files = 0;
 };
 Stats stats();
-// The registered thread states; short-lived threads reuse those of exited threads.
+// The registered thread states, kept for reuse: a short-lived thread takes that of an exited one.
 size_t thread_states();
 
 // Resolves a name to its table id. The per-call-site static in PROF_SCOPE keeps the lookup off the hot path.

@@ -678,7 +678,7 @@ void List::emit_prof(uint32_t part) {
   if (pairs && prof_has_prev_ && prof_ns_[0] > prof_prev_end_ns_)
     prof::emit_child(prof_prev_parent_, prof::intern("gpu.gap"), prof::Cat::kGpuGap, prof_prev_end_ns_,
                      prof_ns_[0] - prof_prev_end_ns_, card_, prof_prev_part_, prof_prev_trace_, prof_prev_slot_,
-                     prof_prev_plan_, prof::kGpu);
+                     prof_prev_plan_, prof::kGpu, card_);
   prof::gpu_run(card_, prof_launches_.data() + begin, n, prof_ns_.data(), 2 * n, prof_parent_[part],
                 prof_trace_[part], prof_slot_[part], prof_plan_[part], pairs);
   prof_emitted_[part] = true;
@@ -1031,6 +1031,14 @@ void List::synchronize() {
       prof_slot_.assign(1, c.slot);
       prof_plan_.assign(1, c.plan);
       emit_prof(0);
+      for (ze_event_handle_t e : prof_events_) zeEventDestroy(e);
+      for (ze_event_pool_handle_t pool : prof_pools_) zeEventPoolDestroy(pool);
+      prof_events_.clear();
+      prof_pools_.clear();
+      prof_launches_.clear();
+      prof_part_begin_.assign(1, 0);
+      prof_emitted_.clear();
+      prof_has_prev_ = false;
     }
     return;
   }

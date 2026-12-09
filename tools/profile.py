@@ -72,7 +72,7 @@ def load(paths: Iterable[Path]) -> tuple[list[Span], list[str], dict[str, Any]]:
         elif kind == "lost":
             lost.append(f"tid {ev.get('tid')}: {ev.get('count')} spans, ids {ev.get('first')}-{ev.get('last')}")
         elif kind == "span":
-            args = ev.get("args") or {}
+            args: dict[str, Any] = ev.get("args") or {}
             spans.append(
                 Span(
                     id=int(ev["id"]),
@@ -145,7 +145,7 @@ def summary(spans: list[Span], lost: list[str], meta: dict[str, Any]) -> dict[st
     by_name: dict[str, list[int]] = defaultdict(list)
     for s in spans:
         by_name[s.name].append(selfs[s.id])
-    names = [
+    names: list[dict[str, Any]] = [
         {
             "name": name,
             "count": len(vals),
