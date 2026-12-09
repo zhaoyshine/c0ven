@@ -15,3 +15,4 @@ engine_add_kernel_module(hc_down_v4_8x8 SOURCE experiments/alchemist/hc-down-sca
                          OPTIONS -DHC_RED_MODE=4)
 engine_add_kernel_module(hc_down_v5 SOURCE experiments/alchemist/hc-down-scalar/hc_down_scalar.cl)
 engine_add_kernel_module(hc_down_reduce SOURCE experiments/alchemist/hc-down-scalar/hc_down_scalar.cl)
+engine_add_kernel_module(hc_down_ks SOURCE experiments/alchemist/hc-down-scalar/hc_down_ks.cl)
