@@ -37,12 +37,12 @@ if (alchemist_pref_on()) {
 ```
 
 ## 性能改动要求
-
-- 输出与原有逻辑 bit-for-bit 相同，附本机实测加速数据。
-- 正确性测试：受影响的原有用例 1:1 复制到 `alchemist/` 下的新测试文件，默认走新逻辑，输出和原有逻辑 bit-for-bit 相同。
-- 性能测试：断言比原有逻辑快的性能测试。
-- 实测测试：在实际硬件上运行测试并记录结果作为断言期望项。
-- 提交前在本地跑通新、旧两套全量测试。
+- 参考 `experiments/alchemist/README.md` 先做最小验证
+- 输出与原有逻辑 bit-for-bit 相同，附本机实测加速数据
+- 正确性测试：受影响的原有用例 1:1 复制到 `alchemist/` 下的新测试文件，默认走新逻辑，输出和原有逻辑 bit-for-bit 相同
+- 性能测试：断言比原有逻辑快的性能测试
+- 实测测试：在实际硬件上运行测试并记录结果作为断言期望项
+- 提交前在本地跑通新、旧两套全量测试
 
 ## 修复改动要求
 
@@ -57,4 +57,15 @@ if (alchemist_pref_on()) {
 
 ## 可参考项目
 
-`~/workspace/ai` 下有非常成熟且专业的开源项目，多多参考。
+`~/workspace/ai` 下的推理项目成熟专业，可全程参考：
+- /inferzero Intel iGPU（Xe-LPG/Xe2/Xe3）上的 Level Zero C++ 推理引擎，GGUF 加载与 int8 DP4a 计算可参考。
+- /llama.cpp 全平台 C/C++ 推理引擎，GGUF 格式与各 GPU backend 的通用参考。
+- /Strata 全显卡（NVIDIA RTX、AMD Radeon、Intel Arc、Apple Silicon 等）桌面本地 AI 平台，支持 Qwen3.8-Flash-Next，与本项目直接相关；XeStrata 的上游。
+- /XeStrata 面向 Intel Arc/AMD/NVIDIA 的本地 AI 平台，核心模型为 Qwen3.8-Flash-Next，与本项目直接相关。
+- /Xenithium Intel Arc Pro B70/B65/B60 上的 Linux C++20 推理引擎与 OpenAI 兼容 server，多卡部署可参考。
+- /Aila Intel Arc（Xe-HPG/DG2）上的 C++/SYCL/Level Zero 推理引擎，Aurex ESIMD XMX kernel 与 NF4/BF16 量化可参考，支持 Qwen3.8-Flash-Next。
+- /vllm 高吞吐 GPU 推理引擎，调度、KV cache 与 XPU 路径可参考。
+- /vllm-xpu-kernels vLLM 的 Intel GPU 自定义 kernel 库，XPU kernel 写法可参考。
+- /openvino Intel 推理工具包，模型转换与 Intel GPU 部署可参考。
+- /openvino.genai OpenVINO 的生成式 AI 运行时，LLM pipeline 与 tokenizer 可参考。
+- /ipex-llm Intel 的 LLM 加速库，覆盖 Intel GPU（iGPU、Arc、Flex、Max）、NPU 与 CPU，集成 llama.cpp、vLLM、Ollama 等，支持 FP8/FP6/FP4/INT4 低比特与 XPU 加速；项目已归档。
