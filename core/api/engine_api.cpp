@@ -1544,6 +1544,7 @@ engine_status engine_open(const engine_config *config, engine_info *info, engine
 
 engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *settings, const int32_t *prompt,
                            uint32_t n_prompt) {
+  prof::ContextGuard trace_ctx(0, slot, 0);
   PROF_SCOPE("request.admit", kRequest);
   if (!e || !settings || (!prompt && n_prompt) || n_prompt == 0) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
@@ -1567,6 +1568,7 @@ engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *
 }
 
 engine_status engine_tag_request(engine_ctx *e, uint32_t slot, uint64_t request_id, uint64_t received_ns) {
+  prof::ContextGuard trace_ctx(request_id, slot, 0);
   PROF_SCOPE("request.tag", kRequest);
   if (!e) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
@@ -1585,6 +1587,7 @@ engine_status engine_tag_request(engine_ctx *e, uint32_t slot, uint64_t request_
 }
 
 engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_image *images, uint32_t n) {
+  prof::ContextGuard trace_ctx(0, slot, 0);
   PROF_SCOPE_ARGS("request.images", kRequest, n, 0);
   if (!e || (!images && n)) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
@@ -1626,10 +1629,11 @@ engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_ima
 }
 
 engine_status engine_release(engine_ctx *e, uint32_t slot) {
-  PROF_SCOPE("request.release", kControl);
   if (!e) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
   if (slot >= e->slots.size()) return ENGINE_BAD_ARGUMENT;
+  prof::ContextGuard trace_ctx(e->slots[slot].trace_id, slot, 0);
+  PROF_SCOPE("request.release", kControl);
   if (e->drafter && e->slots[slot].used) {
     e->retire_due = true;
     e->cv.notify_one();
@@ -1639,13 +1643,25 @@ engine_status engine_release(engine_ctx *e, uint32_t slot) {
 }
 
 engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
-  PROF_SCOPE("request.submit", kControl);
   if (!e || !plan || plan->nslots > ENGINE_MAX_STEP_SLOTS || plan->npieces > ENGINE_MAX_PROMPT_PIECES ||
       (plan->npages && !plan->pages))
     return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->plans.size() >= 64) return ENGINE_BUSY;
+  uint32_t trace_slot = UINT32_MAX;
+  bool several = false;
+  for (uint32_t i = 0; i < plan->nslots + plan->npieces && !several; i++) {
+    const uint32_t s = i < plan->nslots ? plan->slots[i] : plan->pieces[i - plan->nslots].slot;
+    if (s >= e->slots.size()) continue;
+    if (trace_slot == UINT32_MAX)
+      trace_slot = s;
+    else if (trace_slot != s)
+      several = true;
+  }
+  if (several) trace_slot = UINT32_MAX;
+  prof::ContextGuard trace_ctx(trace_slot != UINT32_MAX ? e->slots[trace_slot].trace_id : 0, trace_slot, 0);
+  PROF_SCOPE("request.submit", kControl);
   // The page changes against the tables as the plans queued before leave them, all or none.
   const uint32_t C = e->info.page_classes ? e->info.page_classes : std::max<uint32_t>(1, e->info.cards);
   const uint32_t kvp = e->info.kv_pages, npp = e->info.pages_per_slot;

@@ -32,6 +32,7 @@ namespace engine::prof {
 namespace {
 
 constexpr size_t kMaxDepth = 64;
+constexpr size_t kSampleRecords = 1024;
 constexpr uint64_t kLostNone = UINT64_MAX;
 constexpr uint32_t kCards = 8;
 
@@ -61,10 +62,10 @@ const char *cat_name(uint16_t c) {
 }
 
 struct ThreadState {
-  ThreadState(size_t cap, uint16_t s) : ring(cap), slot(s) {}
+  ThreadState(size_t cap, bool stacks, uint16_t s) : ring(cap), samples(stacks ? kSampleRecords : 0), slot(s) {}
 
   Ring<Record> ring;
-  Ring<StackSample> samples{1024};
+  Ring<StackSample> samples;
   uint16_t slot = 0;
   std::atomic<uint64_t> seq{0};
   size_t depth = 0;
@@ -140,6 +141,8 @@ struct Profiler {
   std::thread writer;
   std::thread sampler;
   std::atomic<bool> sampling_on{false};
+  struct sigaction prev_sig {};
+  bool sig_installed = false;
   FILE *f = nullptr;
   std::string buf;
   std::string meta;
@@ -175,12 +178,36 @@ Profiler &profiler() {
   return p;
 }
 
+void json_escape(std::string &out, const std::string &s) {
+  out += '"';
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char b[8];
+          std::snprintf(b, sizeof b, "\\u%04x", c);
+          out += b;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
+  }
+  out += '"';
+}
+
 void announce(Profiler &p, const ThreadState &ts) {
-  char line[256];
-  std::snprintf(line, sizeof line, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":\"%s\"}\n", ts.slot, ts.tid,
-                ts.name);
+  char head[96];
+  std::snprintf(head, sizeof head, "{\"event\":\"thread\",\"slot\":%u,\"tid\":%u,\"name\":", ts.slot, ts.tid);
+  std::string line(head);
+  json_escape(line, std::string(ts.name, strnlen(ts.name, sizeof ts.name)));
+  line += "}\n";
   std::lock_guard<std::mutex> lk(p.ctl_mu);
-  p.ctl.emplace_back(line);
+  p.ctl.emplace_back(std::move(line));
 }
 
 thread_local ThreadState *tls_state = nullptr;
@@ -224,12 +251,13 @@ ThreadState &state() {
     {
       std::lock_guard<std::mutex> lk(p.mu);
       for (auto &c : p.threads)
-        if (!c->alive.load(std::memory_order_acquire) && c->ring.empty() && c->samples.empty()) {
+        if (!c->alive.load(std::memory_order_acquire) && c->ring.empty() && c->samples.empty() &&
+            (!p.cfg.stacks || c->samples.capacity())) {
           ts = c;
           break;
         }
       if (!ts) {
-        ts = std::make_shared<ThreadState>(p.cfg.ring_records, p.next_slot.fetch_add(1));
+        ts = std::make_shared<ThreadState>(p.cfg.ring_records, p.cfg.stacks, p.next_slot.fetch_add(1));
         p.threads.push_back(ts);
       }
       // Fill the identity before alive lets the sampler read it. alive is published under mu so the writer cannot
@@ -268,28 +296,6 @@ ThreadState &state() {
     announce(p, ts);
   }
   return ts;
-}
-
-void json_escape(std::string &out, const std::string &s) {
-  out += '"';
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char b[8];
-          std::snprintf(b, sizeof b, "\\u%04x", c);
-          out += b;
-        } else {
-          out += static_cast<char>(c);
-        }
-    }
-  }
-  out += '"';
 }
 
 void append_flags(std::string &out, uint16_t flags) {
@@ -466,9 +472,10 @@ void gpu_run(uint32_t card, const GpuLaunch *launches, size_t n, const uint64_t 
                  trace, slot, plan, kGpu, card);
       if (i + 1 < n && b + 1 < n_ns) {
         const uint64_t gap0 = end, gap1 = ns[b + 1];
-        if (gap1 > gap0)
-          emit_child(parent, intern("gpu.gap"), Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan, kGpu,
-                     card);
+        if (gap1 > gap0) {
+          static const uint32_t kGap = intern("gpu.gap");
+          emit_child(parent, kGap, Cat::kGpuGap, gap0, gap1 - gap0, card, l.layer, trace, slot, plan, kGpu, card);
+        }
       }
     }
     return;
@@ -662,7 +669,11 @@ void start_sampling() {
   sa.sa_sigaction = on_sigprof;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
   sigemptyset(&sa.sa_mask);
-  sigaction(SIGPROF, &sa, nullptr);
+  if (sigaction(SIGPROF, &sa, &p.prev_sig) != 0) {
+    p.sampling_on.store(false);
+    return;
+  }
+  p.sig_installed = true;
   p.sampler = std::thread([&p] {
     while (!p.stopping.load(std::memory_order_relaxed)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -686,6 +697,10 @@ void stop() {
   p.cv.notify_all();
   if (p.sampler.joinable()) p.sampler.join();
   p.sampling_on.store(false);
+  if (p.sig_installed) {
+    sigaction(SIGPROF, &p.prev_sig, nullptr);
+    p.sig_installed = false;
+  }
   if (p.writer.joinable()) p.writer.join();
 }
 

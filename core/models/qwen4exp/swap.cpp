@@ -262,7 +262,6 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
     const uint64_t nw = swap_next_.size() * (max_w + 1);
     const uint64_t t_fill = prof::now_ns();
     swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
-      prof::no_sample();
       if (i >= nw) {
         const Evict &ev = evict_next_[victims[i - nw].first];
         const uint32_t k = victims[i - nw].second;

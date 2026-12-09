@@ -675,10 +675,12 @@ void List::emit_prof(uint32_t part) {
     prof_ns_[2 * i + 1] = to_ns(t.global.kernelEnd & prof_kernel_mask_);
   }
   const bool pairs = prof_mode_ != 1;
-  if (pairs && prof_has_prev_ && prof_ns_[0] > prof_prev_end_ns_)
-    prof::emit_child(prof_prev_parent_, prof::intern("gpu.gap"), prof::Cat::kGpuGap, prof_prev_end_ns_,
+  if (pairs && prof_has_prev_ && prof_ns_[0] > prof_prev_end_ns_) {
+    static const uint32_t kGap = prof::intern("gpu.gap");
+    prof::emit_child(prof_prev_parent_, kGap, prof::Cat::kGpuGap, prof_prev_end_ns_,
                      prof_ns_[0] - prof_prev_end_ns_, card_, prof_prev_part_, prof_prev_trace_, prof_prev_slot_,
                      prof_prev_plan_, prof::kGpu, card_);
+  }
   prof::gpu_run(card_, prof_launches_.data() + begin, n, prof_ns_.data(), 2 * n, prof_parent_[part],
                 prof_trace_[part], prof_slot_[part], prof_plan_[part], pairs);
   prof_emitted_[part] = true;
@@ -860,6 +862,7 @@ void List::execute() {
 void List::execute_part(uint32_t part) {
   ONE_USER;
   if (kind_ != regular) throw std::runtime_error("execute_part() on an immediate list");
+  if (part >= parts_.size()) throw std::out_of_range("execute_part: no such part");
   if (prof_) {
     if (prof_parent_.size() < parts_.size()) {
       prof_parent_.resize(parts_.size(), 0);
@@ -876,6 +879,9 @@ void List::execute_part(uint32_t part) {
       prof_emitted_.assign(parts_.size(), false);
       prof_submitted_.assign(parts_.size(), false);
       prof_has_prev_ = false;
+    } else {
+      prof_emitted_.resize(parts_.size(), false);
+      prof_submitted_.resize(parts_.size(), false);
     }
     prof_submitted_[part] = true;
     if (part < prof_part_begin_.size()) {
