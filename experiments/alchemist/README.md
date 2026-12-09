@@ -39,6 +39,7 @@
 - **`hc_up_mix_xmx` 权重打包**（`hc-up-mix-pack/`）：输出逐位相同。冷缓存 W=1 23.27 → 20.66 µs（1.13x），W=2/8/16 为 1.13x/1.06x/1.03x；声称的 33.7 → 21 µs 未复现。
 - **`hc_norm_next` / `gdn_recur` 提占用率**（`gdn-occupancy/`）：输出逐位相同（o、state、oa8）。`hc_norm_next` 0.81–0.84x；`gdn_recur` rows=1 gy=1 10.93 → 11.80 µs（0.93x），rows=16 122.6 → 125.2 µs（0.98x）。
 - **去掉 49 个 part 的 split/fence**（`split-removal/`）：4.03 ms 的差额是每层的主机往返，不是 split 本身。内核写 host 内存的 seq 在 list 内对主机不可见（`host_flag_test`：单独 publish 0.12 ms 可见，后接 9 ms 内核则 9.26 ms 可见）；改用 GPU 事件通知可见（123 µs），但 48 part 单 list + 事件 5.69 ms 对 split 5.92 ms，只省 0.23 ms。端到端 `ENGINE_NO_HOST_POLL=0` 的请求全部 completion=0；步时的主项是等 CPU 专家（`router-early/README.md`：moe_down_g 后 gap 490.7 µs/层）。
+- **hc_down ksplit 8 → 16**（`hc-down-scalar/`）：`mv_xmx_bf16` 的 hc_down 启动改为 ksplit=16/local=256。孤立 54.88 → 29.83 µs（1.84x，ntok=1）、95.94 → 61.13 µs（1.57x，ntok=8），`yb` 逐位相同、`y` 最大差 769/3386 ULP；decode 下记录窗口只 101.3 → 80.1 µs（1.26x），hc_down 约占步时 22%，净 ~4.5%，低于 ±5% 噪声：两次 decode 22.4 → 23.3/22.2 tok/s（基线 22.4），无稳定增益；e2e 5/5 轮文本不同（inject 1–2 ULP 经 MoE 路由放大）。非逐位，未落地。
 
 ## 有加速但未落地
 
