@@ -13,6 +13,7 @@
 
 #include "ggml-cpu.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
 #include "util/cache_dir.h"
 
@@ -349,8 +350,15 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, uint32_t down_rows,
                     const StepPlan *p, uint32_t w) {
     L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, s.target.hc, w, 1, 256);
-    L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
-                                     lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
+    if (alchemist_pref_on()) {
+      L.launch(kernel(card.dev, "qwen4exp_bf16_hc_down", "mv_bf16_ks_hpg"),
+               {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri, lw, mode_silu, quarter, post, 8u,
+                card.lrb16}, down_rows, 1, 1, 16 * 8);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
+                                       lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1,
+               16 * 8);
+    }
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, s.hc_dim() / 128, 1, 1,
              128);
   };

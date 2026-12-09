@@ -1361,8 +1361,14 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+    if (alchemist_pref_on()) {
+      L.launch(kernel(dev, "qwen4exp_bf16_hc_down", "mv_bf16_ks_hpg"),
+               {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu, quarter, post, 8u,
+                card.lrb16}, lw, 1, 1, 16 * 8);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                       quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+    }
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
              shape_.hc_dim() / 128, 1, 1, 128);
   };
