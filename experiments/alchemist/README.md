@@ -79,6 +79,10 @@
 
 路径：`experiments/alchemist/matvec-mlp/`。文件名：`matvec_gu.cl`；`matvec_gu.h`。方法或行数：`matvec_gu_ks`（`matvec_gu.cl:43`），一次启动同时算共享专家的 gate/up，共享同一 unit 的 activation 读取。优化前行为：`sh_gate`/`sh_up` 两次启动放在同一 `together` 区。优化后行为：单次启动。优化前耗时：串行两次 31.82/33.13/29.43/32.19 µs；together 20.52/21.09/18.59/27.14 µs（Q4_K/Q5_K/Q6_K/IQ4_XS，ntok=6）。优化后耗时：融合 33.02/34.48/30.21/45.00 µs；ntok=8 为 together 的 1.63–1.67x。端到端 22.4 → 21.6 tok/s 为噪声，~0.1 ms/步的预测无收益。
 
+**decode 的向量化解码与行循环提前退出**
+
+路径：`experiments/alchemist/decode-vec/`。文件名：`decode_vec.h`；`matvec_vec.cl`。方法或行数：`iq4_unpack`（第 114 行）的 `vload4`；`decode_unit`（第 150 行）里 Q8_0 的 `vload8`、Q4_0/Q5_0/Q5_1、Q3_K/Q5_K/Q6_K（各 `vload4`×2）、Q4_K 的 `vload8`、Q2_0/IQ3_XXS/IQ3_S 的 `vload2`、IQ2_S 的 `ld_u32`；`load_act`（第 510 行）的 `vload4`×2；`matvec_vec.cl` 的 `row_dot`（第 48 行）、`row_dot_g`（第 119 行）的 `if (t >= ntok) break;`。优化前行为：逐字段 `dec_u32`，MAXT 个 token 迭代全部展开、每个体判空。优化后行为：整块读、越过行数即退出，输出逐位相同（90 组 `memcmp == 0`）。优化前耗时：MAXT=1（一行步用的模块）Q4_K 3,072×2,560 14.340 µs、Q5_K 16.645、Q6_K 124,160×2,560 651.770、IQ4_XS 320×2,560 5.037、IQ4_NL 2,560×320 4.609、Q8_0 4.051；MAXT=8 的 dense Q4_K ntok 1/6 为 17.418/27.932 µs。优化后耗时：14.274（1.005x）、16.632（1.001x）、651.864（1.000x）、5.048（0.998x）、4.653（0.990x）、4.059（0.998x）：MAXT=1 下提前退出是死代码，这一档就是向量化读本身，等于无收益；MAXT=8 的 dense 快 1.19x/1.07x，但 head 在 ntok=6 慢 1.6%，一行步在接线前已是 MAXT=1 模块（与 break 版同级），加权 6 行步约省 0.16 ms、1 行步 0 ms，不抵 fork 一个头文件与 18 个模块的代价。本机双 A770 手动复测并确认：不接线。
+
 ## 正优化但是不bit for bit
 
 **hc_down ksplit 8 → 16**
@@ -120,14 +124,6 @@
 **`hc_combine_norm` 的 float4 改写**
 
 路径：main-alchemist 的 `kernels/models/qwen4exp/layer.cl`（本分支无实验）。文件名：`layer.cl`。方法或行数：`hc_combine_norm`（第 358 行），`REQD_SG`；按 `lid`、`lid + 256`、`lid + 512` 三带 `vload4`/`vstore4`。优化前行为：每 256 个值一轮的标量循环，先把 `v`/`y`/`y1` 全部读入。优化后行为：三带 float4 读写，`dot(v, v)` 求和。优化前耗时：未测。优化后耗时：未测。
-
-**`decode.h` 的向量化解码**
-
-路径：main-alchemist 的 `kernels/quant/decode.h`（本分支无实验）。文件名：`decode.h`。方法或行数：`iq4_unpack`（第 107 行）、`decode_unit`（第 143 行）、`mins_term`（第 497 行）的 `#ifndef LAYOUT_FILE` 分支；`vload2`/`vload4`/`vload8` 一次读整块，覆盖 IQ4_NL/IQ4_XS、Q8_0、Q4_0/Q5_0、Q5_1、Q3_K、Q2_0、Q4_K/Q5_K、Q6_K、IQ2_S、IQ3_XXS、IQ3_S。优化前行为：逐字节 `dec_u32`/`dec_u16`。优化后行为：整块读，位运算全展开。优化前耗时：未测。优化后耗时：未测。
-
-**matvec/moe 行循环提前退出**
-
-路径：main-alchemist 的 `kernels/quant/matvec.cl`（本分支无实验）。文件名：`matvec.cl`。方法或行数：`row_dot`（第 31 行）的 `if (t >= ntok) break;`，`row_dot_g`（第 100 行）的 `if (t >= na) break;`。优化前行为：`if (t < ntok)`/`if (t < na)` 包住循环体，剩余迭代仍判断。优化后行为：越过行数即退出循环。优化前耗时：未测。优化后耗时：未测。
 
 **`attn_split` 的 q 布局与 4 路点积**
 
