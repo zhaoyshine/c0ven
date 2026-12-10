@@ -20,3 +20,4 @@ __pycache__/
 # The published site and its cache (zensical.toml)
 _site/
 .cache/
+.workbuddy/
