@@ -130,7 +130,7 @@ int main() {
                                  dXb, nrows, y, rows, mode, scale, post, yb);
     };
 
-    for (uint32_t ntok : {1u, 2u, 6u, 8u}) {
+    for (uint32_t ntok : {1u, 2u, 6u, 8u, 12u, 16u}) {
       plan->nrows = ntok;
       ze::List plan_copy(rt, card, ze::List::immediate);
       plan_copy.copy(dPlan, plan, sizeof(StepPlan));
@@ -241,7 +241,7 @@ int main() {
     init.synchronize();
     std::printf("\n%-9s %5s %6s %3s | %9s %9s %7s | %9s %9s %7s\n", "hc_up_mix", "", "", "", "prod us", "hpg us",
                 "warm", "cold us", "cold us", "cold");
-    for (uint32_t ntok : {1u, 2u, 6u, 8u}) {
+    for (uint32_t ntok : {1u, 2u, 6u, 8u, 12u, 16u}) {
       plan->nrows = ntok;
       ze::List plan_copy(rt, card, ze::List::immediate);
       plan_copy.copy(dPlan, plan, sizeof(StepPlan));
