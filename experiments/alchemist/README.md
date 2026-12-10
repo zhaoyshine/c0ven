@@ -19,6 +19,10 @@
 
 ## 负优化
 
+**专家 down 按完成序推进**
+
+路径：`experiments/alchemist/completion-experts/`。文件名：`core/cpu/alchemist/completion_experts.h`；`core/tests/alchemist/cpu_experts_completion_test.cpp`。方法或行数：`completion_run`（`completion_experts.h:27`）；`compute_many` 的开关分支在 `core/cpu/experts.cpp:268-273`。优化前行为：`hr != 0` 路径一个 pool job，down 任务等所有专家的 gate/up 完成。优化后行为：同一 job 内每个（专家完成序, 行 tile）一个任务，某专家 gate/up 完成即放行它自己的 down，行 tile 末尾按 job 序归约 y，输出逐位相同。优化前耗时：12 线程、6 专家、E 2560 F 640、冷读时每层 miss 0.29 ms（1 token）/ 0.84 ms（6 token）。优化后耗时：0.27–0.29 ms / 0.78–0.80 ms（1 token 无差别，6 token 约 5%，在 ABBA 离散范围内）。
+
 **swap 批量拷贝**
 
 路径：`experiments/alchemist/swap-copies/`。文件名：`swap_copy.h`。方法或行数：`SwapCopyLists`（第 12 行），一轮的 cache 与 map 拷贝录到每卡一个普通列表，`flush()` 一次提交。优化前行为：拷贝逐条立即提交。优化后行为：每卡一个普通列表批量提交，可选 copy engine。优化前耗时：6.09 ms。优化后耗时：12.54 ms（普通列表）、12.02 ms（copy engine）。
