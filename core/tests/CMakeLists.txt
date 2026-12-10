@@ -55,6 +55,11 @@ engine_test(hc_split_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/h
 engine_test(bf16_row_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/bf16_row_tile_test.cpp)
 engine_test(moe_grf_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/moe_grf_test.cpp)
 engine_test(mv_maxt1_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/mv_maxt1_test.cpp)
+engine_test(mv_vec_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/mv_vec_test.cpp)
+set_tests_properties(mv_vec_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
+# The same source with the preference off: the names must fall back to the upstream modules.
+engine_test(mv_vec_gate_off_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/mv_vec_test.cpp)
+set_tests_properties(mv_vec_gate_off_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=0")
 engine_test(big_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/big_tile_test.cpp)
 engine_test(list_shared_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_test.cpp)
 engine_test(list_shared_perf_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_perf_test.cpp)

@@ -39,6 +39,10 @@ endforeach()
 # ALCHEMIST_PREF_ON's decode products of one row, the matvec modules built with -DMAXT=1.
 include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/maxt1.cmake)
 
+# ALCHEMIST_PREF_ON's dense decode products with wide reads and the row loops' early break (core/models/qwen4exp/
+# alchemist/mv_vec.h).
+include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/matvec_vec.cmake)
+
 # ALCHEMIST_PREF_ON's prompt products at a 128 x 128 work-group tile, and their operands' layout.
 include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/big_tile.cmake)
 
