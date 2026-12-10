@@ -59,6 +59,13 @@ engine_test(big_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/b
 engine_test(list_shared_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_test.cpp)
 engine_test(list_shared_perf_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_perf_test.cpp)
 engine_test(split_single_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/split_single_test.cpp)
+# compute_many's completion order is the fork's (ALCHEMIST_PREF_ON): the same cases run with the switch on and off.
+engine_test(cpu_experts_completion_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/cpu_experts_completion_test.cpp)
+set_tests_properties(cpu_experts_completion_test PROPERTIES TIMEOUT 1800
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1")
+add_test(NAME cpu_experts_completion_gate_off_test COMMAND cpu_experts_completion_test)
+set_tests_properties(cpu_experts_completion_gate_off_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800
+  ENVIRONMENT "ALCHEMIST_PREF_ON=0")
 engine_test(dflash_drafts_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_test.cpp)
 set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(topk_test GPU SOURCES topk_test.cpp)

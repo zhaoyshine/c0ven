@@ -10,6 +10,8 @@
 
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "alchemist/completion_experts.h"
+#include "models/qwen4exp/alchemist/pref.h"
 #include "multirow.h"
 
 namespace engine {
@@ -263,6 +265,11 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
   };
   const uint64_t ngu = (uint64_t)nd * ft;
   if (hr != 0) {
+    if (alchemist_pref_on()) {
+      alchemist::completion_run(pool_, s, jobs, ntok, of, hq_, hq_bytes, dr, dt, kRowsDown, ft, et, out_, y, y_stride,
+                                gate_up, down_row, down_rows);
+      return;
+    }
     // One pool job, so the workers wake once: the down tasks come after every gate and up task, and wait for them
     // to finish. The pool hands out tasks in order, so by then each of those is running on some thread.
     std::atomic<uint64_t> gu_done{0};
