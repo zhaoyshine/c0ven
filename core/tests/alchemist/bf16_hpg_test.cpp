@@ -65,6 +65,16 @@ uint64_t fnv1a(const void *p, size_t n) {
   return h;
 }
 
+// The post the kernels apply to a row's sum (bf16_post in bf16_hpg.cl), in FP64.
+long double post_ld(long double v, uint32_t r, uint32_t post_rows, long double scale, uint32_t mode) {
+  if (r < post_rows) {
+    v *= scale;
+    if (mode == 1) v = v / (1.0L + expl(-v));
+    if (mode == 2) v = 1.0L / (1.0L + expl(-v));
+  }
+  return v;
+}
+
 void add_err(Err &e, double want, float got) {
   const double d = (double)got - want;
   e.rms += d * d;
@@ -73,6 +83,9 @@ void add_err(Err &e, double want, float got) {
 }
 
 void finish(Err &e) { e.rms = std::sqrt(e.rms / (double)e.n); }
+
+// The float a caller's padding holds: any value the kernel had no business writing differs from it.
+const float kPad = -1.2345678e30f;
 
 }  // namespace
 
@@ -128,6 +141,8 @@ int main() {
   std::memset(plan, 0, sizeof(StepPlan));
   auto *dPlan = static_cast<StepPlan *>(rt.alloc_device(card, sizeof(StepPlan)));
   const uint32_t *nrows = &dPlan->nrows;
+  // The list's width is the step's rows.
+  auto ntok_of_plan = [&]() { return plan->nrows ? plan->nrows : 1u; };
   std::mt19937 rng(20261210);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   // The 14 products' samples together: the sum of squares each path's error made over them.
@@ -162,9 +177,10 @@ int main() {
                16 * ref_ks);
     };
     // The call site's choice (model.cpp's bf16mv): the fork's kernel with the switch on, the upstream one otherwise.
+    // The list's width is the step's rows, so the module is the build for them.
     auto product = [&](float *y, uint32_t y_stride, uint32_t mode, float scale, uint32_t post, uint16_t *yb) {
       if (pref) {
-        alchemist::launch_bf16_hpg(L, [&](const char *name) { return lib.get(card, "qwen4exp_bf16_hpg", name); }, dW, rows,
+        alchemist::launch_bf16_hpg(L, [&](const char *name) { return lib.get(card, alchemist::bf16_hpg_module(ntok_of_plan()).c_str(), name); }, dW, rows,
                                    K, dXb, nrows, y, y_stride, mode, scale, post, yb);
       } else {
         upstream(y, y_stride, mode, scale, post, yb);
@@ -175,8 +191,16 @@ int main() {
       plan->nrows = ntok;
       L.copy(dPlan, plan, sizeof(StepPlan));
       const size_t ny = (size_t)ntok * stride, nyb = cs.yb ? (size_t)ntok * cs.post_rows : 0;
-      std::vector<float> ref(ny), got(ny), raw(ny);
+      std::vector<float> ref(ny), got(ny), raw(ny), rawh(ny);
       std::vector<uint16_t> refb(nyb, 0xffff), gotb(nyb, 0xffff);
+
+      // A row's values end at `rows`; the rest of its stride is the caller's, so a sentinel there must survive.
+      const bool padded = stride > rows;
+      if (padded) {
+        const std::vector<float> pad((size_t)STEP_MAX_ROWS * stride, kPad);
+        L.copy(dNew, pad.data(), pad.size() * 4);
+        L.copy(dRawNew, pad.data(), pad.size() * 4);
+      }
 
       L.launch(lib.get(card, "common", "mv_xmx_bf16"),
                {dW, rows, K, K, dXb, nrows, dRef, stride, cs.mode, cs.scale, cs.post_rows, ref_ks,
@@ -191,16 +215,16 @@ int main() {
       L.copy(ref.data(), dRef, ny * 4);
       L.copy(got.data(), dNew, ny * 4);
       L.copy(raw.data(), dRaw, ny * 4);
-      std::vector<float> raw_new(ny);
-      L.copy(raw_new.data(), dRawNew, ny * 4);
+      L.copy(rawh.data(), dRawNew, ny * 4);
       if (cs.yb) {
         L.copy(refb.data(), dRefYb, nyb * 2);
         L.copy(gotb.data(), dNewYb, nyb * 2);
       }
       L.synchronize();
 
-      // The FP64 sum of the same weights and activations, over 32 rows of the shape.
-      Err er, en;
+      // The FP64 sum of the same weights and activations and the post the kernel owes it, over 32 rows of the shape.
+      // The raw pair checks the sum; the posted pair checks scale, silu and sigmoid, on both sides of post_rows.
+      Err raw_ref, raw_new, post_ref, post_new;
       const uint32_t sampled = std::min(32u, rows);
       for (uint32_t s = 0; s < sampled; s++) {
         const uint32_t r = sampled == rows ? s : (uint32_t)((uint64_t)s * rows / sampled);
@@ -208,29 +232,74 @@ int main() {
           long double sum = 0.0L;
           for (uint32_t k = 0; k < K; k++)
             sum += (long double)from_bf16(W[(size_t)r * K + k]) * (long double)from_bf16(xb[(size_t)t * K + k]);
-          add_err(er, (double)sum, raw[(size_t)t * stride + r]);
-          add_err(en, (double)sum, raw_new[(size_t)t * stride + r]);
+          const size_t i = (size_t)t * stride + r;
+          add_err(raw_ref, (double)sum, raw[i]);
+          add_err(raw_new, (double)sum, rawh[i]);
+          const long double posted = post_ld(sum, r, cs.post_rows, cs.scale, cs.mode);
+          add_err(post_ref, (double)posted, ref[i]);
+          add_err(post_new, (double)posted, got[i]);
         }
       }
-      finish(er);
-      finish(en);
+      finish(raw_ref);
+      finish(raw_new);
+      finish(post_ref);
+      finish(post_new);
 
+      // yb holds each posted value rounded once more to bf16: the fork may move it by the last bit and no more.
+      size_t yb_last = 0, yb_more = 0;
+      for (size_t i = 0; i < nyb; i++) {
+        const double a = from_bf16(gotb[i]), b = from_bf16(refb[i]);
+        const double d = std::fabs(a - b), mag = std::max(std::fabs(a), std::fabs(b));
+        if (d == 0.0) continue;
+        if (d <= mag / 128.0 * 1.5) yb_last++;
+        else yb_more++;
+      }
+
+      // Nothing past a row's `rows` values: the padding a stride leaves.
+      size_t pad_bad = 0;
+      if (padded)
+        for (uint32_t t = 0; t < ntok; t++)
+          for (uint32_t r = rows; r < stride; r++)
+            pad_bad += std::memcmp(&got[(size_t)t * stride + r], &kPad, 4) != 0;
+
+      // A row's own values only: past `rows` a stride holds the caller's padding, which the two launches never agree on.
       size_t diff = 0, yb_diff = 0;
-      for (size_t i = 0; i < ny; i++) diff += std::memcmp(&ref[i], &got[i], 4) != 0;
+      for (uint32_t t = 0; t < ntok; t++)
+        for (uint32_t r = 0; r < rows; r++)
+          diff += std::memcmp(&ref[(size_t)t * stride + r], &got[(size_t)t * stride + r], 4) != 0;
       for (size_t i = 0; i < nyb; i++) yb_diff += refb[i] != gotb[i];
-      std::printf("%-16s %5ux%-6u T=%-2u fp64 rms %.3e -> %.3e max %.3e -> %.3e | y %zu/%zu differ, yb %zu/%zu\n",
-                  cs.name, rows, K, ntok, er.rms, en.rms, er.max, en.max, diff, ny, yb_diff, nyb);
+      std::printf("%-16s %5ux%-6u T=%-2u fp64 rms %.3e -> %.3e max %.3e -> %.3e | posted %.3e -> %.3e max %.3e -> "
+                  "%.3e | y %zu/%zu, yb %zu/%zu (%zu in the last bit)\n",
+                  cs.name, rows, K, ntok, raw_ref.rms, raw_new.rms, raw_ref.max, raw_new.max, post_ref.rms,
+                  post_new.rms, post_ref.max, post_new.max, diff, (size_t)ntok * rows, yb_diff, nyb, yb_last);
       if (cs.real) {
-        real_ref.rms += er.rms * er.rms * (double)er.n;
-        real_new.rms += en.rms * en.rms * (double)en.n;
-        real_ref.n += er.n;
-        real_new.n += en.n;
+        real_ref.rms += raw_ref.rms * raw_ref.rms * (double)raw_ref.n;
+        real_new.rms += raw_new.rms * raw_new.rms * (double)raw_new.n;
+        real_ref.n += raw_ref.n;
+        real_new.n += raw_new.n;
       }
       // The scalar sums are not the DPAS ones, so the two differ in the last bits: the fork's rms is within twice the
-      // upstream's on every shape (2.3x lower over the 14 products together) and its worst value stays far under 1e-4.
-      if (!(en.rms <= 2.0 * er.rms && en.max < 1e-4)) {
+      // upstream's on every shape (1.9x lower over the 14 products together) and its worst value stays far under 1e-4.
+      if (!(raw_new.rms <= 2.0 * raw_ref.rms && raw_new.max < 1e-4)) {
         std::printf("FAIL bf16_hpg %s %ux%u T=%u: rms %.3e against upstream's %.3e, max %.3e\n", cs.name, rows, K, ntok,
-                    en.rms, er.rms, en.max);
+                    raw_new.rms, raw_ref.rms, raw_new.max);
+        failures++;
+      }
+      // Post is scale and a monotone activation on the same sums, so its error tracks the sum's. The worst single
+      // value of a shape whose K is 64 sits at machine epsilon, where the two orders' maxima differ by chance.
+      if (!(post_new.rms <= 2.0 * post_ref.rms && post_new.max <= 3.0 * post_ref.max)) {
+        std::printf("FAIL bf16_hpg %s %ux%u T=%u: posted rms %.3e against upstream's %.3e, max %.3e against %.3e\n",
+                    cs.name, rows, K, ntok, post_new.rms, post_ref.rms, post_new.max, post_ref.max);
+        failures++;
+      }
+      if (yb_more != 0) {
+        std::printf("FAIL bf16_hpg %s %ux%u T=%u: %zu of %zu yb values moved more than the last bit\n", cs.name, rows, K,
+                    ntok, yb_more, nyb);
+        failures++;
+      }
+      if (pad_bad != 0) {
+        std::printf("FAIL bf16_hpg %s %ux%u T=%u: %zu values past each row's %u written\n", cs.name, rows, K, ntok,
+                    pad_bad, rows);
         failures++;
       }
       // hc_down at one row is the upstream kernel's recorded bytes: a change to that kernel or to the branch's
@@ -309,25 +378,47 @@ int main() {
       L.copy(a1.data(), dA1, na);
       L.synchronize();
 
-      size_t dx = 0, db = 0, da = 0;
-      double rms = 0.0, max = 0.0;
+      // Both against the FP64 mix of 64 of the values, every row: the four streams' sums, each with its n and sigmoid.
+      // xb is x rounded to bf16 and may move by that round's last bit; xa8's codes follow x.
+      Err e0, e1;
+      size_t dx = 0, db = 0, db_more = 0, da = 0;
+      for (uint32_t v = 0; v < 64; v++) {
+        const uint32_t i = (uint32_t)((uint64_t)v * Q_EMBD / 64);
+        for (uint32_t m = 0; m < ntok; m++) {
+          long double mix = 0.0L;
+          for (uint32_t st = 0; st < Q_HC; st++) {
+            long double a = 0.0L;
+            const uint16_t *wr = W.data() + ((size_t)i * Q_HC + st) * Q_HC_LR;
+            for (uint32_t k = 0; k < Q_HC_LR; k++)
+              a += (long double)from_bf16(wr[k]) * (long double)from_bf16(lrb[(size_t)m * Q_HC_LR + k]);
+            mix += (long double)nf[(size_t)m * Q_HC_DIM + (size_t)st * Q_EMBD + i] / (1.0L + expl(-a));
+          }
+          mix *= (long double)Q_HC_MEAN;
+          const size_t j = (size_t)m * Q_EMBD + i;
+          add_err(e0, (double)mix, x0[j]);
+          add_err(e1, (double)mix, x1[j]);
+        }
+      }
+      finish(e0);
+      finish(e1);
       for (size_t i = 0; i < n; i++) {
         dx += std::memcmp(&x0[i], &x1[i], 4) != 0;
-        db += b0[i] != b1[i];
-        const double d = (double)x1[i] - (double)x0[i];
-        rms += d * d;
-        if (std::fabs(d) > max) max = std::fabs(d);
+        const double a = from_bf16(b1[i]), b = from_bf16(b0[i]);
+        const double d = std::fabs(a - b), mag = std::max(std::fabs(a), std::fabs(b));
+        if (d == 0.0) continue;
+        db++;
+        if (d > mag / 128.0 * 1.5) db_more++;
       }
       for (size_t i = 0; i < na; i++) da += a0[i] != a1[i];
-      rms = std::sqrt(rms / (double)n);
-      std::printf("hc_up_mix        T=%-2u x %zu/%zu differ, rms %.3e max %.3e | xb %zu/%zu, xa8 %zu/%zu bytes\n", ntok,
-                  dx, n, rms, max, db, n, da, na);
-      // The up projection's scalar sum differs from the DPAS one in its last bits; the mix's own sum is the same
-      // order. A tenth of the values' scale is the bound that holds for both.
-      // The scalar up projection's sums differ from the DPAS ones in the last bits: a tenth of the values' scale
-      // bounds x, and the quantised forms may only follow it (a layout error would move thousands of bytes).
-      if (!(max < 2e-2 && db <= 4 && da <= na / 50)) {
-        std::printf("FAIL hc_up_mix T=%u: max %.3e, xb %zu differ, xa8 %zu/%zu bytes\n", ntok, max, db, da, na);
+      std::printf("hc_up_mix        T=%-2u x %zu/%zu differ | fp64 rms %.3e -> %.3e max %.3e -> %.3e | xb %zu/%zu (%zu "
+                  "past the last bit), xa8 %zu/%zu bytes\n",
+                  ntok, dx, n, e0.rms, e1.rms, e0.max, e1.max, db, n, db_more, da, na);
+      // The scalar up projection's sums are not the DPAS ones: x moves by the mix's last bits, and never by more than
+      // the upstream's own distance from the FP64 mix. A wrong sum or stream order would stand orders of magnitude out.
+      if (!(e1.rms <= 2.0 * e0.rms && e1.max <= 3.0 * e0.max && e1.max < 1e-5 && db_more == 0 && da <= na / 50)) {
+        std::printf("FAIL hc_up_mix T=%u: fp64 rms %.3e against upstream's %.3e, max %.3e against %.3e; xb %zu past "
+                    "the last bit, xa8 %zu/%zu bytes\n",
+                    ntok, e1.rms, e0.rms, e1.max, e0.max, db_more, da, na);
         failures++;
       }
       if (!pref && (dx != 0 || db != 0 || da != 0)) {
