@@ -511,8 +511,11 @@ estimates. The protocol's
 
 `Options::trace` in the core times every kernel of a prompt chunk's or a decode step's lists, for tests and tools.
 
-`tools/attach.py` reads a shared timing region that no backend provides yet, so it cannot attach to a running engine
-([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 10).
+The runtime profiler ([PROFILING.md](PROFILING.md)) is the detailed path: it is always on and writes JSONL files
+of spans for every plan, with host scopes, a span per kernel launch, sampled C++ stacks and the
+request ids the scheduler tags. `tools/profile.py` derives the summary, folded stacks and a Perfetto trace.
+`tools/attach.py` reads a shared timing region that no backend provides; the profiler's file replaces it (ADR-0027,
+item 10).
 
 In a container, `gdb` can debug the engine only when it starts it, unless the container has `CAP_SYS_PTRACE` or
 `ptrace_scope` is 0. Debugging kernels on the card, with Intel's GDB through Level Zero's debug API, needs the

@@ -26,6 +26,7 @@
 #include "models/qwen4exp/alchemist/split_single.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/split_decode.h"
+#include "prof/prof.h"
 #include "quant.h"
 #include "util/cache_dir.h"
 
@@ -1334,6 +1335,8 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   if (opt_.trace) {
     card.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(card.trace[key], 8192);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 8192);
   }
   L.copy(card.plan, plan_, sizeof(StepPlan));
   // The BF16 products, on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), as the reference rounds a
@@ -1441,6 +1444,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   while (mi < miss_layers_.size() && miss_layers_[mi] < card.l0) mi++;
   size_t part = 0;
   for (uint32_t l = card.l0; l < card.l1; l++) {
+    L.profile_layer(l);
     Layer &Ly = card.layers[l];
     if (l == 1) {  // the PLE module (MODEL_IO.md, 1.3), after the host has read the rows (ADR-0015)
       L.wait({(*events_)[ngram_ev()]});
@@ -1630,8 +1634,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
 void Model::record_commit(Card &card) {
   card.commit = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *card.commit;
+  if (opt_.profile_gpu) L.enable_gpu_profile(opt_.profile_gpu, 8192);
   auto q4 = [&](const char *name) { return kernel(card.dev, layer_module_, name); };
   for (uint32_t l = card.l0; l < card.l1; l++) {
+    L.profile_layer(l);
     auto &Ly = card.layers[l];
     if (Ly.attn) continue;
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
@@ -1650,6 +1656,7 @@ void Model::commit(uint32_t slot, uint32_t pos0, uint32_t n) {
 }
 
 void Model::commit_runs(const CommitRun *runs, uint32_t n) {
+  PROF_SCOPE_ARGS("decode.commit", kDecode, n, 0);
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("commit out of range");
   for (uint32_t k = 0; k < n; k++)
     if (runs[k].slot >= opt_.slots || runs[k].n == 0 || runs[k].row0 + runs[k].n > STEP_MAX_ROWS)
@@ -1663,6 +1670,7 @@ void Model::commit_runs(const CommitRun *runs, uint32_t n) {
 
 void Model::wait_commit() {
   if (!commit_pending_) return;
+  PROF_SCOPE("decode.commit.wait", kDecode);
   for (auto &card : cards_) card->commit->synchronize();
   commit_pending_ = false;
 }
@@ -1716,6 +1724,7 @@ std::vector<float> Model::logits(uint32_t row) {
 }
 
 void Model::reset_slot(uint32_t slot) {
+  PROF_SCOPE_ARGS("io.reset", kIo, slot, 0);
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   images_[slot].clear();
@@ -1792,12 +1801,15 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
-  for (uint32_t r = 0; r < n; r++) {
-    plan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0};
-    to_float(te.data + (uint64_t)rows[r].token * te.row_bytes(), embed_ + (size_t)r * E, E);
-    bool first = true;  // the slot's first row of the step sets its rotation
-    for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
-    if (first) set_rope(rows[r].slot, rows[r].pos, true);
+  {
+    PROF_SCOPE_ARGS("decode.embed", kDecode, n, 0);
+    for (uint32_t r = 0; r < n; r++) {
+      plan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0};
+      to_float(te.data + (uint64_t)rows[r].token * te.row_bytes(), embed_ + (size_t)r * E, E);
+      bool first = true;  // the slot's first row of the step sets its rotation
+      for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
+      if (first) set_rope(rows[r].slot, rows[r].pos, true);
+    }
   }
   for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
   stats_ = {};
@@ -1805,6 +1817,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   std::vector<float> xs((size_t)n * E);
   const uint32_t step = plan_->step;
   auto gather_ngram = [&] {
+    PROF_SCOPE_ARGS("ngram", kNgram, n, 0);
     // The n-gram rows, all read at once while the cards run layer 0 (ADR-0015); they wait for the event before layer 1.
     int32_t t[STEP_MAX_ROWS], p1[STEP_MAX_ROWS], p2[STEP_MAX_ROWS];
     for (uint32_t r = 0; r < n; r++) t[r] = rows[r].token, p1[r] = rows[r].p1, p2[r] = rows[r].p2;
@@ -1822,6 +1835,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
         if (miss_layers_[mi] >= grp.l0 && miss_layers_[mi] < grp.l1) gmiss.push_back(mi);
       const bool holds_ple = grp.l0 <= 1 && 1 < grp.l1;
       if (gmiss.empty()) {
+        PROF_SCOPE_ARGS("decode.gpu", kDecode, grp.w, g);
         for (uint32_t c = grp.w; c-- > 0;) group_card(g, c).lists.at(key)->execute();
         if (holds_ple && !ngram_done) {
           gather_ngram();
@@ -1879,6 +1893,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
             },
             []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
       } else {
+        PROF_SCOPE_ARGS("decode.split", kDecode, gmiss.size(), grp.w);
         run_split_decode(
             grp.w, gmiss.size(),
             [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->execute_part(part); },
@@ -1907,6 +1922,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
+                PROF_SCOPE_ARGS("cpu.expert", kCpuExpert, jobs.size(), n);
                 cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
               }
@@ -1919,7 +1935,10 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       }
     }
   } else {
-    for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
+    {
+      PROF_SCOPE_ARGS("decode.gpu.submit", kDecode, ncards_, 0);
+      for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
+    }
     gather_ngram();
     for (uint32_t l = 0; l < shape_.layers; l++) {
       // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
@@ -1930,10 +1949,13 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
         MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
         std::atomic_ref<uint32_t> seq(J.seq);
         auto t0 = std::chrono::steady_clock::now();
-        for (uint32_t k = 0; seq.load(std::memory_order_acquire) != step; k++) {
-          _mm_pause();
-          if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10))
-            throw std::runtime_error("card 0 did not publish layer " + std::to_string(l) + "'s experts");
+        {
+          PROF_SCOPE_ARGS("sync.layer", kSync, l, r);
+          for (uint32_t k = 0; seq.load(std::memory_order_acquire) != step; k++) {
+            _mm_pause();
+            if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10))
+              throw std::runtime_error("card 0 did not publish layer " + std::to_string(l) + "'s experts");
+          }
         }
         const uint32_t nm = J.nmiss;
         if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
@@ -1944,13 +1966,20 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       if (jobs.empty()) continue;
       stats_.misses += (uint32_t)jobs.size();
       stats_.layers_missed++;
-      cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+      {
+        PROF_SCOPE_ARGS("cpu.expert", kCpuExpert, jobs.size(), n);
+        cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+      }
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     }
-    for (auto &card : cards_) card->lists.at(key)->synchronize();
+    {
+      PROF_SCOPE_ARGS("decode.gpu.sync", kDecode, ncards_, 0);
+      for (auto &card : cards_) card->lists.at(key)->synchronize();
+    }
   }
   if (*stuck_) throw std::runtime_error("card 0 gave up waiting for the CPU's experts");
   if (kvs) {
+    PROF_SCOPE("decode.kvs", kDecode);
     // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
     // position and kKvsAhead pages past it (one past the indexer's width claimed only the cells it chose).
     std::fill(kvs_to_.begin(), kvs_to_.end(), 0);
@@ -1962,6 +1991,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   }
 
   std::vector<std::vector<Candidate>> out(n);
+  PROF_SCOPE_ARGS("decode.readback", kDecode, n, 0);
   const uint32_t h0 = n - plan_->nhead, last_w = last_width();  // the head's first row
   for (uint32_t r = h0; r < n; r++) {
     auto &o = out[r];

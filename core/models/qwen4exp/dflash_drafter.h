@@ -6,6 +6,7 @@
 #include "api/drafter.h"
 #include "models/qwen4exp/alchemist/dflash_drafts.h"
 #include "models/qwen4exp/alchemist/pref.h"
+#include "prof/prof.h"
 
 namespace engine::qwen4exp {
 
@@ -22,15 +23,30 @@ uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const Confi
 // Each card's block list waits on its context list. Submit every card before the first host wait.
 template <class ContextList, class BlockList>
 void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList context, BlockList block) {
+  const uint64_t parent = prof::current_span();
+  const prof::Context ctx = prof::context();
   for (uint32_t c = cards; c-- > 0;) {
-    if (nctx) context(c).execute();
-    if (nblockrows) block(c).execute();
+    if (nctx) {
+      const uint64_t t = prof::now_ns();
+      context(c).execute();
+      static const uint32_t name = prof::intern("df.context.submit");
+      prof::emit_child(parent, name, prof::Cat::kDraft, t, prof::now_ns() - t, c, 0, ctx.trace, ctx.slot, ctx.plan);
+    }
+    if (nblockrows) {
+      const uint64_t t = prof::now_ns();
+      block(c).execute();
+      static const uint32_t name = prof::intern("df.blocks.submit");
+      prof::emit_child(parent, name, prof::Cat::kDraft, t, prof::now_ns() - t, c, 0, ctx.trace, ctx.slot, ctx.plan);
+    }
   }
-  for (uint32_t c = 0; c < cards; c++) {
-    if (nblockrows)
-      block(c).synchronize();
-    else if (nctx)
-      context(c).synchronize();
+  {
+    PROF_SCOPE_ARGS("df.wait", kDraft, nblockrows, cards);
+    for (uint32_t c = 0; c < cards; c++) {
+      if (nblockrows)
+        block(c).synchronize();
+      else if (nctx)
+        context(c).synchronize();
+    }
   }
 }
 

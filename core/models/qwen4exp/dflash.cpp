@@ -16,6 +16,7 @@
 
 #include "ggml-cpu.h"
 #include "models/qwen4exp/model_impl.h"
+#include "prof/prof.h"
 #include "util/json.h"
 
 namespace engine::qwen4exp {
@@ -297,7 +298,9 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     const float *no_q = nullptr;
     float *no_qout = nullptr;
     const uint32_t kvd = 2 * kd;
+    if (opt_.profile_gpu) L.enable_gpu_profile(opt_.profile_gpu, 8192);
     for (uint32_t l = 0; l < DF_LAYERS; l++) {
+      L.profile_layer(l);
       DfCard::Layer &Ly = D.layers[l];
       bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
       L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
@@ -312,6 +315,8 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   if (opt_.trace) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
+  } else if (opt_.profile_gpu) {
+    L.enable_gpu_profile(opt_.profile_gpu, 8192);
   }
   L.wait({(*devents_)[2 * DF_LAYERS * C + c]});  // the ring holds the context's keys and values
   L.copy(D.h, dfembed_, (size_t)W * E * 4);
@@ -340,6 +345,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   constexpr uint32_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const uint32_t qkvd = qd + 2 * kd;
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
+    L.profile_layer(l);
     DfCard::Layer &Ly = D.layers[l];
     // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
     // keys and values into the ring, attention over the ring, o; then the convolution after it.
@@ -391,23 +397,28 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
+  PROF_SCOPE_ARGS("df.plan", kDraft, runs.size(), blocks.size());
   std::array<DfUpload, PROMPT_MAX_RUNS> uploads;
   const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
-  for (uint32_t i = 0; i < n; i++) {
-    const auto [src, dst, count] = uploads[i];
-    for (auto &card : cards_)
-      if (card->df)
-        card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
-                       (size_t)count * DF_FEAT * 2);
+  {
+    PROF_SCOPE_ARGS("df.upload", kIo, n, 0);
+    for (uint32_t i = 0; i < n; i++) {
+      const auto [src, dst, count] = uploads[i];
+      for (auto &card : cards_)
+        if (card->df)
+          card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
+                         (size_t)count * DF_FEAT * 2);
+    }
+    if (n)
+      for (auto &card : cards_)
+        if (card->df) card->up->synchronize();
   }
-  if (n)
-    for (auto &card : cards_)
-      if (card->df) card->up->synchronize();
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
 DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const uint32_t nctx = dfcplan_->nrows;
+  PROF_SCOPE_ARGS("df.submit", kDraft, nctx, nblocks);
   uint32_t nb = 0;
   for (uint32_t b = 0; b < nblocks; b++) {
     if (blocks[b].n == 0 || blocks[b].slot >= opt_.slots) throw std::runtime_error("a block is empty or past the slots");
@@ -454,6 +465,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   };
   df_execute(C, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
+  PROF_SCOPE_ARGS("df.readback", kDraft, nblocks, 0);
   uint32_t r = 0;  // the head's rows
   for (uint32_t b = 0; b < nblocks; b++) {
     out[b].resize(blocks[b].n - 1);
@@ -474,6 +486,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
 }
 
 void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
+  PROF_SCOPE_ARGS("df.context_prompt", kDraft, n, end);
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
   if (n == 0 || n > STEP_MAX_RUN) throw std::runtime_error("a prompt context takes 1 to STEP_MAX_RUN rows");
   // The run that ends at row end: p_df_feat kept its last rows' features.

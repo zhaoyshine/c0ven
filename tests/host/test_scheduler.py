@@ -269,8 +269,17 @@ class ResetFails(SpyEngine):
         super().__init__()
         self.failing = False
 
-    def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
-        super().admit(slot, settings, prompt, images)
+    def admit(
+        self,
+        slot: int,
+        settings: SlotSettings,
+        prompt: tuple[int, ...],
+        images: tuple[Image, ...] = (),
+        *,
+        trace_id: int = 0,
+        received_ns: int = 0,
+    ) -> None:
+        super().admit(slot, settings, prompt, images, trace_id=trace_id, received_ns=received_ns)
         self.failing = True
 
     def wait(self, timeout_s: float, max_events: int = 256) -> list[Event]:

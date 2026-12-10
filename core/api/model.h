@@ -39,6 +39,7 @@ struct Options {
   uint32_t prompt_chunk = 4352;             // tokens per prompt pass at most, a multiple of 64; 0: one token per
                                             // step
   bool trace = false;                       // the model times every kernel of its lists
+  uint32_t profile_gpu = 0;                 // 0 off, 1 a span per layer, 2 one per launch (docs/PROFILING.md)
   bool profile_routing = false;             // the prompt path counts each expert's rows
   bool adapt_swaps = false;                 // count the routing, for Model::swap_round
   // On one card, the CPU computes a short chunk's rarest uncached experts (ADR-0072). Its rows round differently from

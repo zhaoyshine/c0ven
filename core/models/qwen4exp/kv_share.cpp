@@ -15,6 +15,7 @@
 #include <string>
 
 #include "models/qwen4exp/model_impl.h"
+#include "prof/prof.h"
 
 namespace engine::qwen4exp {
 
@@ -259,6 +260,7 @@ void Model::shrink_kv(uint32_t pages, uint32_t ring) {
 // The blocks to back the pages [0, pages): the spare ones, then each next block from the layer whose experts it
 // would put out are the coldest, by the routing counts, per group.
 void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
+  PROF_SCOPE_ARGS("swap.evict.plan", kSwap, pages, ring);
   pages = std::min(pages, kv_pages_);
   ring = std::min(ring, kv_res_);
   const uint32_t ng = ngroups();
@@ -331,6 +333,7 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
 }
 
 void Model::fill_evict(Pool &pool) {
+  PROF_SCOPE_ARGS("swap.evict.fill", kIo, 0, 0);
   std::vector<std::pair<const Evict *, uint32_t>> v;
   for (const Evict &ev : evict_next_)
     for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
@@ -346,6 +349,7 @@ void Model::fill_evict(Pool &pool) {
 // its victims or nothing hold, the victims join the staging, the blocks go to the pool. The copies and the maps are
 // waited for once; then no list reads the blocks given up, and beside: they move beside the steps.
 void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
+  PROF_SCOPE_ARGS("swap.evict.apply", kSwap, beside ? 1 : 0, 0);
   std::vector<size_t> keep;  // each eviction's layer's blocks after it
   for (const Evict &ev : evict_next_) {
     HostLayer &hl = *host_layers_[ev.l];
@@ -404,6 +408,7 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
 // Up to max experts back into the caches, the hottest left out first: into a layer's empty slots, or the slots of a
 // spare block. apply_round maps the blocks and copies them in, as for swaps.
 void Model::plan_refills(uint32_t max) {
+  PROF_SCOPE_ARGS("swap.refill.plan", kSwap, max, 0);
   std::vector<size_t> spare(ngroups());
   for (uint32_t g = 0; g < ngroups(); g++) spare[g] = group_card(g, 0).spare.size();
   struct Side {
@@ -495,6 +500,7 @@ Model::Staging Model::staging_after() const {
 
 // After a round that changed the staging: the copy list recorded behind it in place of the one before.
 void Model::install_copies() {
+  PROF_SCOPE("swap.copies", kSwap);
   if (next_copies_.empty()) return;
   for (size_t c = 0; copies_dirty_ && c < cards_.size(); c++)
     if (next_copies_[c]) std::swap(cards_[c]->pc->copy, next_copies_[c]);
@@ -506,6 +512,7 @@ void Model::install_copies() {
 }
 
 void Model::kv_need(uint32_t in_use, uint32_t resident) {
+  PROF_SCOPE_ARGS("decode.kv_need", kDecode, in_use, resident);
   if (!share_) return;
   kv_want_ = std::min(in_use, kv_pages_);
   ring_want_ = std::min(resident, kv_res_);
@@ -530,6 +537,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
 }
 
 void Model::kv_ahead() {
+  PROF_SCOPE("decode.kv_ahead", kDecode);
   if (!share_) return;
   reap_remap();
   ring_sync();
@@ -546,6 +554,7 @@ void Model::kv_ahead() {
 // The ring's size on the cards (kst[4]) set to R: shrinking, kvs_trim frees the slots from R up first, and the steps
 // claim again (kvs_to_). Between steps.
 void Model::ring_resize(uint32_t R) {
+  PROF_SCOPE_ARGS("io.ring.resize", kIo, R, ring_level_);
   if (!kv_res_ || R == ring_level_) return;
   for (auto &card : cards_) {
     for (uint32_t l = card->l0; l < card->l1; l++) {
@@ -561,10 +570,12 @@ void Model::ring_resize(uint32_t R) {
 
 // The ring's size on the cards follows the pages backed now.
 void Model::ring_sync() {
+  PROF_SCOPE("io.ring.sync", kIo);
   if (kv_res_ && share_) ring_resize(ring_mapped_);
 }
 
 void Model::kvs_drop(uint32_t slot, uint32_t pages) {
+  PROF_SCOPE_ARGS("io.kvs_drop", kIo, slot, pages);
   if (!kv_res_ || slot >= opt_.slots || pages == 0) return;
   wait_commit();
   for (auto &card : cards_) {
@@ -588,6 +599,7 @@ uint32_t Model::experts_cached() const {
 // The queued maps in order, after the last batch: now, or beside the steps on their own thread. Pages leaving the
 // pool are not backed from now; pages joining it once the batch ends.
 void Model::run_vm(bool beside) {
+  PROF_SCOPE_ARGS("io.vm", kIo, beside ? 1 : 0, 0);
   finish_remap();
   kv_mapped_ = std::min(kv_mapped_, kv_own_);
   ring_mapped_ = std::min(ring_mapped_, ring_own_);

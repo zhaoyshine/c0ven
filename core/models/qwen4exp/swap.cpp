@@ -10,6 +10,7 @@
 
 #include "load/runs.h"
 #include "models/qwen4exp/model_impl.h"
+#include "prof/prof.h"
 
 namespace engine::qwen4exp {
 
@@ -49,6 +50,7 @@ void Model::note_prompt_routing(bool add) {
 // With Options::share_kv the round first moves memory between the KV pool and the cache (kv_share.cpp): while the KV
 // needs memory or the cache can refill, that is the round's choice instead of swaps, made on the engine thread.
 uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
+  PROF_SCOPE_ARGS("swap.plan", kSwap, max_swaps, decay ? 1 : 0);
   if (!share_) {
     bool any = false;
     for (const auto &hl : host_layers_)
@@ -120,6 +122,7 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
 // The last round's choice: its halves are in swap_buf_, its outgoing experts in their pieces, its victims in theirs.
 // After joining the swap thread.
 uint32_t Model::apply_round() {
+  PROF_SCOPE("swap.apply", kSwap);
   settle_moves();
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t slot_max = 0;
@@ -215,6 +218,7 @@ uint32_t Model::apply_round() {
 // Behind the next steps: with max_swaps, the choice of swaps from the counts use; the outgoing experts into their
 // pieces, the incoming experts' halves, and the victims of a planned eviction into their pieces.
 void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
+  PROF_SCOPE_ARGS("swap.start", kSwap, max_swaps, 0);
   if (swap_next_.empty() && evict_next_.empty() && max_swaps == 0) return;
   uint64_t slot_max = 0;
   for (const auto &card : cards_)
@@ -234,14 +238,29 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
   bool restage = !evict_next_.empty() && has_copy;
   for (const SwapPlan &w : swap_next_) restage |= w.out == kNoExpert && has_copy;
   swap_busy_++;
+  const uint64_t prof_parent = prof::current_span();
+  const prof::Context prof_ctx = prof::context();
+  const uint64_t bg0 = prof::now_ns();
   swap_bg_ = std::thread([this, slot_max, max_w, restage, use = std::move(use), max_swaps,
-                          old = std::move(retired_)]() mutable {
+                          old = std::move(retired_), prof_parent, prof_ctx, bg0]() mutable {
+    prof::no_sample();
+    static const uint32_t kChoose = prof::intern("swap.choose");
+    static const uint32_t kFill = prof::intern("swap.fill");
+    static const uint32_t kRelease = prof::intern("swap.release");
+    static const uint32_t kStage = prof::intern("swap.stage");
+    static const uint32_t kBg = prof::intern("swap.bg");
     old.clear();
-    if (max_swaps) choose_swaps(use, max_swaps);
+    if (max_swaps) {
+      const uint64_t t = prof::now_ns();
+      choose_swaps(use, max_swaps);
+      prof::emit_child(prof_parent, kChoose, prof::Cat::kSwap, t, prof::now_ns() - t, swap_next_.size(), 0,
+                       prof_ctx.trace, prof_ctx.slot, prof_ctx.plan);
+    }
     std::vector<std::pair<uint32_t, uint32_t>> victims;  // (eviction, victim)
     for (uint32_t v = 0; v < evict_next_.size(); v++)
       for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
     const uint64_t nw = swap_next_.size() * (max_w + 1);
+    const uint64_t t_fill = prof::now_ns();
     swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
       if (i >= nw) {
         const Evict &ev = evict_next_[victims[i - nw].first];
@@ -274,6 +293,9 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       to_runs(dt.type, {{x.down + card.c * part, dt.row_bytes() / x.down_parts, 0, shape_.embd, 0, card.ff / dqk}},
               buf + L.down_off);
     });
+    prof::emit_child(prof_parent, kFill, prof::Cat::kIo, t_fill, prof::now_ns() - t_fill, nw + victims.size(), 0,
+                     prof_ctx.trace, prof_ctx.slot, prof_ctx.plan);
+    const uint64_t t_rel = prof::now_ns();
     // The file's pages the round read, back to the host: a long session's swaps would otherwise refill the page
     // cache that load gave back, and a host that reclaims it moves the engine's buffers
     // (docs/measurements/MEASUREMENTS.md#2026-10-17-decode-stalls-eviction).
@@ -281,17 +303,25 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       if (w.out != kNoExpert) release_expert(w.l, w.out);
     for (const Evict &ev : evict_next_)
       for (uint32_t e : ev.victims) release_expert(ev.l, e);
+    prof::emit_child(prof_parent, kRelease, prof::Cat::kIo, t_rel, prof::now_ns() - t_rel, swap_next_.size(), 0,
+                     prof_ctx.trace, prof_ctx.slot, prof_ctx.plan);
     if (restage) {
+      const uint64_t t_stage = prof::now_ns();
       const Staging st = staging_after();
       for (auto &card : cards_)
         next_copies_.push_back(card->pc && card->pc->copy ? prompt_copies(*card, st, next_copy_count_) : nullptr);
+      prof::emit_child(prof_parent, kStage, prof::Cat::kIo, t_stage, prof::now_ns() - t_stage, 0, 0,
+                       prof_ctx.trace, prof_ctx.slot, prof_ctx.plan);
     }
+    prof::emit_child(prof_parent, kBg, prof::Cat::kSwap, bg0, prof::now_ns() - bg0, 0, 0, prof_ctx.trace, prof_ctx.slot,
+                     prof_ctx.plan);
     swap_busy_--;
   });
   retired_.clear();
 }
 
 void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
+  PROF_SCOPE_ARGS("swap.file", kIo, l, e);
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
   const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
@@ -312,6 +342,7 @@ void Model::release_expert(uint32_t l, uint32_t e) {
 // The last round's moves done: each outgoing expert read from the arena piece its incoming one left, and the pieces
 // the swap thread filled spare again. After joining the swap thread, which takes spare pieces.
 void Model::settle_moves() {
+  PROF_SCOPE("swap.settle", kSwap);
   if (move_bg_.joinable()) move_bg_.join();
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];

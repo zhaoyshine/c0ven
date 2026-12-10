@@ -271,6 +271,7 @@ For developers:
 - [DEVELOPING.md](docs/DEVELOPING.md): building, running and the tests.
 - [TESTING.md](docs/TESTING.md): the test levels, their references and tolerances.
 - [DESIGN.md](docs/DESIGN.md): the architecture.
+- [PROFILING.md](docs/PROFILING.md): the runtime profile, its file and the tools that read it.
 - [MEMORY_BUDGET.md](docs/measurements/MEMORY_BUDGET.md): what the model and its state take on each card and in RAM.
 - [docs/spec/](docs/spec/): what the model computes, its quant formats, and Strata's design.
 - [LEVEL_ZERO.md](docs/measurements/LEVEL_ZERO.md): Level Zero on the B60s, need by need.
