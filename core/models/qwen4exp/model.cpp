@@ -21,6 +21,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/bf16_hpg.h"
 #include "models/qwen4exp/alchemist/mv_maxt1.h"
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/alchemist/split_single.h"
@@ -1343,8 +1344,13 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
     const uint32_t ks = rows < 128 ? 16 : 4;
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, (rows + 15) / 16, 1,
-             1, 16 * ks);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, alchemist::bf16_hpg_module(W), name); }, W_, rows,
+                                 K, xb, nrows, y, rows, zero, one, rows, no_yb);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb},
+               (rows + 15) / 16, 1, 1, 16 * ks);
+    }
   };
   auto quant = [&](const float *x, uint32_t K, uint32_t ntok, uint8_t *out) {
     uint32_t units = K / 32 * ntok;
@@ -1361,10 +1367,20 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, 128);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, alchemist::bf16_hpg_module(W), name); }, down, lw,
+                                 shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu, quarter, post, card.lrb16);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                       quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+    }
+    if (alchemist_pref_on()) {
+      alchemist::launch_hc_up_mix_hpg(L, [&](const char *name) { return kernel(dev, "qwen4exp_hc_up_hpg", name); }, up,
+                                      card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16, shape_.hc_dim());
+    } else {
+      L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+               shape_.hc_dim() / 128, 1, 1, 128);
+    }
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
