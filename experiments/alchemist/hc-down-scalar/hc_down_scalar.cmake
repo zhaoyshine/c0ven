@@ -16,3 +16,7 @@ engine_add_kernel_module(hc_down_v4_8x8 SOURCE experiments/alchemist/hc-down-sca
 engine_add_kernel_module(hc_down_v5 SOURCE experiments/alchemist/hc-down-scalar/hc_down_scalar.cl)
 engine_add_kernel_module(hc_down_reduce SOURCE experiments/alchemist/hc-down-scalar/hc_down_scalar.cl)
 engine_add_kernel_module(hc_down_ks SOURCE experiments/alchemist/hc-down-scalar/hc_down_ks.cl)
+# The fork's BF16 products and hc_up_mix (kernels/models/qwen4exp/alchemist), under this experiment's names.
+engine_add_kernel_module(hc_hpg_probe SOURCE kernels/models/qwen4exp/alchemist/bf16_hpg.cl)
+engine_add_kernel_module(hc_up_hpg_probe SOURCE kernels/models/qwen4exp/alchemist/hc_up_mix_hpg.cl
+                         OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)

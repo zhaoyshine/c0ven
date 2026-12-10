@@ -84,6 +84,39 @@ V4 的四种归约顺序：`seq` 为 0..15 串行；`tree` 为 `xor 1/2/4/8` 的
 `experiments/alchemist/dpas-order/` 的 85 种候选求和结构最高命中 59.44%，不是简单 fp32 顺序、正确舍入和或 24–32 位定点累加。标量路径不能逐位复现 DPAS。
 
 
+## 其余 14 个 BF16 乘积与 hc_up_mix
+
+`hc_hpg_shapes_test.cpp` 把同一对内核推到 decode 步、DFlash 与 MTP 的 14 个乘积上，加上 hc_up_mix：`mv_bf16_ks_hpg`（rows ≤ 1024）与 `mv_bf16_hpg`（rows > 1024，两行一个子组、整个 K 在 lane 上），源码是 `kernels/models/qwen4exp/alchemist/bf16_hpg.cl` 与 `hc_up_mix_hpg.cl`，在本实验里以 `hc_hpg_probe`、`hc_up_hpg_probe` 两个模块编译。
+
+计时为 regular list 20 次一组、5 轮 ABBA 取中位（暖），以及每次启动前一次 64 MB 拷贝（冷）后 5 次取最小；双 A770 单卡，`ENGINE_NO_P2P=1`，12.55.8。加速比相对 `mv_xmx_bf16`（`hc_up_mix` 相对 `hc_up_mix_xmx`）。
+
+| 形状 | rows × K | 暖 T=1 | 暖 T=8 | 冷 T=1 | 冷 T=8 | 生产 RMS | 标量 RMS |
+|---|---|---|---|---|---|---|---|
+| hc_down | 324×10240 | 13.07x | 9.11x | 6.07x | 7.22x | 1.82e-6 | 4.62e-7 |
+| router | 513×2560 | 6.87x | 4.64x | 5.07x | 4.70x | 3.52e-7 | 1.62e-7 |
+| ab | 48×2560 | 3.26x | 2.66x | 5.53x | 3.97x | 1.77e-7 | 2.22e-7 |
+| idx_w | 640×2560 | 6.53x | 4.49x | 4.69x | 4.28x | 4.51e-7 | 2.04e-7 |
+| df_akp | 640×2560 | 6.53x | 4.47x | 4.79x | 4.50x | 5.64e-7 | 1.66e-7 |
+| df_mkp | 640×2560 | 6.27x | 4.47x | 4.80x | 4.46x | 5.12e-7 | 2.11e-7 |
+| df_kv | 1024×2560 | 4.51x | 4.19x | 3.76x | 4.15x | 3.91e-7 | 1.88e-7 |
+| ple_k | 10240×2560 | 1.02x | 1.28x | 1.28x | 1.74x | 3.77e-7 | 1.91e-7 |
+| ple_v | 2560×2560 | 3.97x | 2.47x | 2.46x | 1.80x | 2.94e-7 | 2.06e-7 |
+| df_fc | 2560×12800 | 1.94x | 1.96x | 2.18x | 2.00x | 1.89e-6 | 1.37e-6 |
+| df_qkv | 3072×2560 | 3.83x | 2.44x | 2.09x | 1.72x | 4.23e-7 | 2.36e-7 |
+| df_o | 2560×2048 | 3.72x | 2.41x | 2.64x | 1.99x | 2.95e-7 | 1.75e-7 |
+| df_gu | 7680×2560 | 1.02x | 1.55x | 1.44x | 2.32x | 3.43e-7 | 2.47e-7 |
+| df_down | 2560×3840 | 1.60x | 1.09x | 2.15x | 1.65x | 5.08e-7 | 2.74e-7 |
+| hc_up_mix | 2560×1280 | 1.46x | 0.88x | 2.37x | 2.10x | — | — |
+
+误差为 16 行 × ntok 个值与 long double 精确和之比（RMS，T=1）；14 个乘积合起来 32 行 × 5 个 ntok 共 12,992 个值，生产 9.578e-7、标量 4.176e-7。`ab` 在 T=1/2 上标量略差（1.77e-7 → 2.22e-7），其余 13 个都更低；`yb` 逐位或 1–2 个值之差，`xa8` 每行约 8 个字节的量化码不同。
+
+结论：
+
+- 权重放得进 L2 的形状（≤ 1024 行，2.6–6.6 MB）是延迟受限，DPAS 链的 80 步是瓶颈，标量路径 2.6–13x。
+- `ple_k` 与 `df_gu` 是带宽受限：39–52 MB 的权重各读一遍，生产的 119.9 µs 与 155.3 µs 已是 330 GB/s 上下（卡 455 GB/s），标量路径 111.8 µs（351 GB/s）与 152.1 µs（345 GB/s）贴着同一上限，暖态只有 1.02x。冷态 1.28–2.32x 的差距来自 B tile 的跨行读取：`xmx_load_b` 每步取 16 行 × 32 字节，标量块读一次 256 字节连续。
+- `hc_up_mix` 在 T=6/8 暖态慢于 XMX（0.94x/0.88x）：XMX 每读一次权重摊到更多 token，标量的代价随 token 线性增长。冷态 2.1–2.4x，因为 6.5 MB 的 up 权重在步间被挤出 L2。
+- 因此任务书里"−17 ~ −19 ms/步"的估计前提（每个乘积都像 hc_down 一样快 5–9x）不成立：`ple_k`、`df_gu` 合计占 `mv_xmx_bf16` 的大头，它们只给 1.0–1.6x。端到端 tok/s 未测（本机无模型文件）。
+
 ## 端到端
 
 生产 `common` 模块的 ksplit=16 检查在 `hc_ks16_prod_test.cpp`（`hc_ks16.h` 是 worktree 的门开关；启动从 `8u`/local 128 改为 `16u`/local 256）：ntok=1 54.88 → 29.83 µs（1.84x），ntok=8 95.94 → 61.13 µs（1.57x）；`yb` 逐位相同，`y` 最大差 769/3386 ULP。
@@ -99,17 +132,18 @@ decode 下（双 A770，`ENGINE_NO_P2P=1`，deterministic）同一次启动的�
 
 ## 接入
 
-实验文件不加入构建目标。集成需要两处：
+实验文件不加入构建目标。集成需要三处：
 
 ```cmake
 include(${CMAKE_SOURCE_DIR}/experiments/alchemist/hc-down-scalar/hc_down_scalar.cmake)
 engine_test(hc_down_scalar_test GPU SOURCES ${CMAKE_SOURCE_DIR}/experiments/alchemist/hc-down-scalar/hc_down_scalar_test.cpp)
+engine_test(hc_hpg_shapes_test GPU SOURCES ${CMAKE_SOURCE_DIR}/experiments/alchemist/hc-down-scalar/hc_hpg_shapes_test.cpp)
 ```
 
-第一行放在 `kernels/CMakeLists.txt` 中 `engine_add_kernel_module` 已定义之后，第二行放在 `core/tests/CMakeLists.txt`。运行：
+第一行放在 `kernels/CMakeLists.txt` 中 `engine_add_kernel_module` 已定义之后，后两行放在 `core/tests/CMakeLists.txt`。运行：
 
 ```sh
-ENGINE_NO_P2P=1 ctest -R hc_down_scalar_test --output-on-failure
+ENGINE_NO_P2P=1 ctest -R "hc_down_scalar_test|hc_hpg_shapes_test" --output-on-failure
 ```
 
-测试输出每个 ntok（1、8）的变体表：逐位结果、中位耗时（immediate list，64 次 × 7 组取中位）、相对 production 的加速比。
+`hc_down_scalar_test` 输出每个 ntok（1、8）的变体表：逐位结果、中位耗时（immediate list，64 次 × 7 组取中位）、相对 production 的加速比。`hc_hpg_shapes_test` 输出上面那张表：14 个乘积加 hc_up_mix 在 ntok 1/2/6/8 上的暖、冷耗时与对 long double 的 RMS、最大误差。

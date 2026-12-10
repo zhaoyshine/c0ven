@@ -93,6 +93,10 @@
 
 路径：`experiments/alchemist/hc-down-scalar/`、`experiments/alchemist/dpas-order/`。文件名：`hc_down_ks.cl`；`dpas_probe.cl`。方法或行数：`mv_bf16_ks_hpg` 为 main-alchemist `kernels/common.cl:231` 的原样拷贝，每行一个 256 线程工作组，K 切 8 给 8 个 16-lane 子组；`dpas_probe` 每子组一条 k16 DPAS，共 85 种候选求和结构。优化前行为：`mv_xmx_bf16`，8 个 8-lane 子组按 K 切片，DPAS k16 链。优化后行为：标量 GEMV；down 行约 78% 值不同、注入行 88% 不同、yb 每 2560 值约 1 个翻转；对 long double 精确和（16 批 × 324 列）标量 RMS 4.87e-7、最大 2.55e-6、正确舍入 1304/5184，production 为 1.28e-6、5.41e-6、593/5184；真实权重（层 0/1/24/47）与层 0 真激活上标量 RMS 低 2.7–3.9x、正确舍入多 1.9–2.5x；XMX 只算 4 个注入行仍要 51.1 µs（N=324 为 50.5 µs），hybrid 0.85–0.88x；DPAS 探针最高命中 59.44%，不能逐位复现。优化前耗时：ntok=1/2/8/16 为 50.52/57.05/95.84/177.82 µs。优化后耗时：5.49/7.42/18.45/35.22 µs（9.20/7.69/5.20/5.05x）。
 
+**其余 14 个 BF16 乘积与 `hc_up_mix_hpg`**
+
+路径：`experiments/alchemist/hc-down-scalar/`。文件名：`bf16_hpg.cl`；`hc_up_mix_hpg.cl`（生产路径在 `kernels/models/qwen4exp/alchemist/`）；`hc_hpg_shapes_test.cpp`。方法或行数：`mv_bf16_ks_hpg`（rows ≤ 1024，每行一个工作组，K 切 4 或 8）与 `mv_bf16_hpg`（rows > 1024，两行一个 16-lane 子组、整个 K 在 lane 上，4 个子组一工作组），移植 main-alchemist `kernels/common.cl:231` 与 `:262`；`hc_up_mix_hpg` 移植 main-alchemist `kernels/models/qwen4exp/layer.cl:113-205`，local 256（16 子组），每子组 2 个值。优化前行为：`mv_xmx_bf16`（DPAS k16 链）与 `hc_up_mix_xmx`。优化后行为：标量块读；14 个乘积合起来对 long double 的 RMS 9.578e-7 → 4.176e-7（32 行 × 5 个 ntok × 14 个乘积，12,992 个值），`ab` 在 T=1/2 略差、其余 13 个更低；`yb` 逐位或 1–2 个值之差，`xa8` 每行约 8 个字节的量化码不同。优化前耗时（暖，T=1）：hc_down 100.45、router 30.14、ab 12.29、idx_w 30.08、df_akp 30.15、df_mkp 29.39、df_kv 29.66、ple_k 155.30、ple_v 56.78、df_fc 325.66、df_qkv 56.74、df_o 46.50、df_gu 122.50、df_down 87.20、hc_up_mix 17.11 µs。优化后耗时：7.68（13.07x）、4.39（6.87x）、3.78（3.26x）、4.61（6.53x）、4.62（6.53x）、4.69（6.27x）、6.58（4.51x）、151.66（1.02x）、14.29（3.97x）、167.86（1.94x）、14.83（3.83x）、12.49（3.72x）、120.20（1.02x）、54.38（1.60x）、11.73（1.46x）µs；`ple_k` 与 `df_gu` 的权重 39–52 MB 各读一遍，两者都贴着 330–350 GB/s 的带宽上限，暖态只 1.02x，冷态 1.28–2.32x。`hc_up_mix` 在 T=6/8 暖态 0.94x/0.88x（标量代价随 token 线性增长），冷态 2.10–2.37x。端到端 tok/s 未测。
+
 ## 正优化但目前无用
 
 **MTP expert 两项子组 launch**

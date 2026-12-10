@@ -1,0 +1,320 @@
+// The BF16 products and hc_up_mix on sub-group block reads (bf16_hpg.cl, hc_up_mix_hpg.cl) against the XMX kernels
+// they stand in for: the shapes the decode step, the draft layer and the MTP pass launch, the rows and K that bound
+// each kernel's two paths, and the accuracy of both against an FP64 sum.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "models/qwen4exp/alchemist/bf16_hpg.h"
+#include "models/qwen4exp/alchemist/pref.h"
+#include "models/qwen4exp/kernel_sizes.h"
+#include "models/qwen4exp/layout.h"
+#include "step.h"
+#include "tests/test_util.h"
+#include "ze/library.h"
+
+using namespace engine;
+
+namespace {
+
+uint16_t to_bf16(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  return (uint16_t)((u + (0x7fffu + ((u >> 16) & 1))) >> 16);
+}
+
+float from_bf16(uint16_t x) {
+  const uint32_t u = (uint32_t)x << 16;
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+// A product the decode step, the draft layer or the MTP pass launches.
+struct Case {
+  const char *name;
+  uint32_t rows, K;
+  uint32_t post_rows;  // the rows post applies to; rows for a plain product
+  uint32_t mode;
+  float scale;
+  bool yb;
+  uint32_t y_stride;  // 0: rows
+  bool real;          // one of the model's 14 products, not a bound
+};
+
+// A shape's error against the FP64 sum: the root mean square, and the largest absolute error.
+struct Err {
+  double rms = 0.0, max = 0.0;
+  size_t n = 0;
+};
+
+void add_err(Err &e, double want, float got) {
+  const double d = (double)got - want;
+  e.rms += d * d;
+  if (std::fabs(d) > e.max) e.max = std::fabs(d);
+  e.n++;
+}
+
+void finish(Err &e) { e.rms = std::sqrt(e.rms / (double)e.n); }
+
+}  // namespace
+
+int main() {
+  if (test::gpus() == 0) return test::no_gpu();
+  ze::Runtime rt;
+  ze::Library lib(rt);
+  const uint32_t card = 0;
+  ze::List L(rt, card, ze::List::immediate);
+  int failures = 0;
+
+  const bool pref = alchemist_pref_on();
+  if (pref != alchemist_pref_parse(std::getenv("ALCHEMIST_PREF_ON"))) {
+    std::printf("FAIL alchemist_pref_on\n");
+    return 1;
+  }
+  std::printf("bf16_hpg: ALCHEMIST_PREF_ON %d\n", (int)pref);
+
+  // The 14 products: hc_down's 324 rows and the other seven of 1024 or fewer take mv_bf16_ks_hpg, the seven past 1024
+  // mv_bf16_hpg. The row counts and K are the model's (core/models/qwen4exp).
+  const Case cases[] = {
+      {"hc_down", Q_HC_LR + Q_HC, Q_HC * Q_EMBD, Q_HC_LR, 1u, 0.25f, true, 0, true},
+      {"router", 513, Q_EMBD, 513, 0u, 1.0f, false, 0, true},
+      {"ab", 48, Q_EMBD, 48, 0u, 1.0f, false, 0, true},
+      {"idx_w", 640, Q_EMBD, 640, 0u, 1.0f, false, 0, true},
+      {"df_akp", 640, Q_EMBD, 640, 0u, 1.0f, false, 0, true},
+      {"df_mkp", 640, Q_EMBD, 640, 0u, 1.0f, false, 0, true},
+      {"df_kv", 1024, Q_EMBD, 1024, 0u, 1.0f, false, 0, true},
+      {"ple_k", Q_HC * Q_EMBD, Q_EMBD, Q_HC * Q_EMBD, 0u, 1.0f, false, 0, true},
+      {"ple_v", Q_EMBD, Q_EMBD, Q_EMBD, 0u, 1.0f, false, 0, true},
+      {"df_fc", Q_EMBD, DF_FEAT, Q_EMBD, 0u, 1.0f, false, 0, true},
+      {"df_qkv", 3072, Q_EMBD, 3072, 0u, 1.0f, false, 0, true},
+      {"df_o", Q_EMBD, 2048, Q_EMBD, 0u, 1.0f, false, 0, true},
+      {"df_gu", 7680, Q_EMBD, 7680, 0u, 1.0f, false, 0, true},
+      {"df_down", Q_EMBD, 3840, Q_EMBD, 0u, 1.0f, false, 0, true},
+      // The rows either side of each kernel's bounds, and the MTP pass's mix (320 of W's rows into rows 324 apart).
+      {"rows_1", 1, 2560, 1, 0u, 1.0f, false, 0, false},
+      {"rows_7", 7, 2560, 7, 2u, 0.5f, true, 0, false},
+      {"rows_8", 8, 2560, 8, 1u, 0.5f, true, 0, false},
+      {"rows_9", 9, 2560, 9, 0u, 1.0f, false, 0, false},
+      {"rows_1024", 1024, 2560, 1024, 0u, 1.0f, false, 0, false},
+      {"rows_1025", 1025, 2560, 1025, 0u, 1.0f, false, 0, false},
+      {"rows_1025_k64", 1025, 64, 1025, 0u, 1.0f, false, 0, false},
+      {"rows_320_stride", Q_HC_LR, Q_HC * Q_EMBD, Q_HC_LR, 1u, 0.25f, true, Q_HC_LR + Q_HC, false},
+      {"k320", 300, Q_HC_LR, 300, 0u, 1.0f, false, 0, false},
+      {"k64", 300, 64, 300, 0u, 1.0f, false, 0, false},
+  };
+
+  auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+  std::memset(plan, 0, sizeof(StepPlan));
+  auto *dPlan = static_cast<StepPlan *>(rt.alloc_device(card, sizeof(StepPlan)));
+  const uint32_t *nrows = &dPlan->nrows;
+  std::mt19937 rng(20261210);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  // The 14 products' samples together: the sum of squares each path's error made over them.
+  Err real_ref, real_new;
+
+  for (const Case &cs : cases) {
+    const uint32_t rows = cs.rows, K = cs.K, stride = cs.y_stride ? cs.y_stride : rows;
+    std::vector<uint16_t> W((size_t)rows * K);
+    std::vector<float> xf((size_t)STEP_MAX_ROWS * K);
+    std::vector<uint16_t> xb(xf.size());
+    for (auto &v : W) v = to_bf16(normal(rng) * 0.05f);
+    for (auto &v : xf) v = normal(rng);
+    for (size_t i = 0; i < xf.size(); i++) xb[i] = to_bf16(xf[i]);
+
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
+    auto *dXb = static_cast<uint16_t *>(rt.alloc_device(card, xb.size() * 2));
+    auto *dRef = static_cast<float *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * stride * 4));
+    auto *dNew = static_cast<float *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * stride * 4));
+    auto *dRaw = static_cast<float *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * stride * 4));
+    auto *dRefYb = static_cast<uint16_t *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * cs.post_rows * 2));
+    auto *dNewYb = static_cast<uint16_t *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * cs.post_rows * 2));
+    auto *dRawNew = static_cast<float *>(rt.alloc_device(card, (size_t)STEP_MAX_ROWS * stride * 4));
+    L.copy(dW, W.data(), W.size() * 2);
+    L.copy(dXb, xb.data(), xb.size() * 2);
+    L.synchronize();
+
+    auto upstream = [&](float *y, uint32_t y_stride, uint32_t mode, float scale, uint32_t post, uint16_t *yb) {
+      const uint32_t ks = rows < 128 ? 16 : 4;
+      L.launch(lib.get(card, "common", "mv_xmx_bf16"), {dW, rows, K, K, dXb, nrows, y, y_stride, mode, scale, post, ks, yb},
+               (rows + 15) / 16, 1, 1, 16 * ks);
+    };
+    // The call site's choice (model.cpp's bf16mv): the fork's kernel with the switch on, the upstream one otherwise.
+    auto product = [&](float *y, uint32_t y_stride, uint32_t mode, float scale, uint32_t post, uint16_t *yb) {
+      if (pref) {
+        alchemist::launch_bf16_hpg(L, [&](const char *name) { return lib.get(card, "qwen4exp_bf16_hpg", name); }, dW, rows,
+                                   K, dXb, nrows, y, y_stride, mode, scale, post, yb);
+      } else {
+        upstream(y, y_stride, mode, scale, post, yb);
+      }
+    };
+
+    for (uint32_t ntok : {1u, 2u, 6u, 8u, 12u}) {
+      plan->nrows = ntok;
+      L.copy(dPlan, plan, sizeof(StepPlan));
+      const size_t ny = (size_t)ntok * stride, nyb = cs.yb ? (size_t)ntok * cs.post_rows : 0;
+      std::vector<float> ref(ny), got(ny), raw(ny);
+      std::vector<uint16_t> refb(nyb, 0xffff), gotb(nyb, 0xffff);
+
+      L.launch(lib.get(card, "common", "mv_xmx_bf16"),
+               {dW, rows, K, K, dXb, nrows, dRef, stride, cs.mode, cs.scale, cs.post_rows, rows < 128 ? 16u : 4u,
+                cs.yb ? dRefYb : nullptr},
+               (rows + 15) / 16, 1, 1, 16 * (rows < 128 ? 16u : 4u));
+      product(dNew, stride, cs.mode, cs.scale, cs.post_rows, cs.yb ? dNewYb : nullptr);
+      // The same shapes with no post, for the FP64 sum.
+      L.launch(lib.get(card, "common", "mv_xmx_bf16"),
+               {dW, rows, K, K, dXb, nrows, dRaw, stride, 0u, 1.0f, 0u, rows < 128 ? 16u : 4u, (uint16_t *)nullptr},
+               (rows + 15) / 16, 1, 1, 16 * (rows < 128 ? 16u : 4u));
+      product(dRawNew, stride, 0u, 1.0f, 0u, nullptr);
+      L.copy(ref.data(), dRef, ny * 4);
+      L.copy(got.data(), dNew, ny * 4);
+      L.copy(raw.data(), dRaw, ny * 4);
+      std::vector<float> raw_new(ny);
+      L.copy(raw_new.data(), dRawNew, ny * 4);
+      if (cs.yb) {
+        L.copy(refb.data(), dRefYb, nyb * 2);
+        L.copy(gotb.data(), dNewYb, nyb * 2);
+      }
+      L.synchronize();
+
+      // The FP64 sum of the same weights and activations, over 32 rows of the shape.
+      Err er, en;
+      const uint32_t sampled = std::min(32u, rows);
+      for (uint32_t s = 0; s < sampled; s++) {
+        const uint32_t r = sampled == rows ? s : (uint32_t)((uint64_t)s * rows / sampled);
+        for (uint32_t t = 0; t < ntok; t++) {
+          long double sum = 0.0L;
+          for (uint32_t k = 0; k < K; k++)
+            sum += (long double)from_bf16(W[(size_t)r * K + k]) * (long double)from_bf16(xb[(size_t)t * K + k]);
+          add_err(er, (double)sum, raw[(size_t)t * stride + r]);
+          add_err(en, (double)sum, raw_new[(size_t)t * stride + r]);
+        }
+      }
+      finish(er);
+      finish(en);
+
+      size_t diff = 0, yb_diff = 0;
+      for (size_t i = 0; i < ny; i++) diff += std::memcmp(&ref[i], &got[i], 4) != 0;
+      for (size_t i = 0; i < nyb; i++) yb_diff += refb[i] != gotb[i];
+      std::printf("%-16s %5ux%-6u T=%-2u fp64 rms %.3e -> %.3e max %.3e -> %.3e | y %zu/%zu differ, yb %zu/%zu\n",
+                  cs.name, rows, K, ntok, er.rms, en.rms, er.max, en.max, diff, ny, yb_diff, nyb);
+      if (cs.real) {
+        real_ref.rms += er.rms * er.rms * (double)er.n;
+        real_new.rms += en.rms * en.rms * (double)en.n;
+        real_ref.n += er.n;
+        real_new.n += en.n;
+      }
+      // The scalar sums are not the DPAS ones, so the two differ in the last bits: the fork's rms is within twice the
+      // upstream's on every shape (2.3x lower over the 14 products together) and its worst value stays far under 1e-4.
+      if (!(en.rms <= 2.0 * er.rms && en.max < 1e-4)) {
+        std::printf("FAIL bf16_hpg %s %ux%u T=%u: rms %.3e against upstream's %.3e, max %.3e\n", cs.name, rows, K, ntok,
+                    en.rms, er.rms, en.max);
+        failures++;
+      }
+      if (!pref && diff != 0) {
+        std::printf("FAIL bf16_hpg %s %ux%u T=%u: the gate-off path is not the upstream kernel\n", cs.name, rows, K,
+                    ntok);
+        failures++;
+      }
+    }
+    for (void *p : {(void *)dW, (void *)dXb, (void *)dRef, (void *)dNew, (void *)dRaw, (void *)dRefYb,
+                    (void *)dNewYb, (void *)dRawNew})
+      rt.free(p);
+  }
+
+  finish(real_ref);
+  finish(real_new);
+  std::printf("the 14 products: fp64 rms %.3e -> %.3e over %zu values\n", real_ref.rms, real_new.rms, real_new.n);
+  if (!(real_new.rms <= real_ref.rms)) {
+    std::printf("FAIL bf16_hpg: the 14 products' rms %.3e above upstream's %.3e\n", real_new.rms, real_ref.rms);
+    failures++;
+  }
+
+  // hc_up_mix_hpg against hc_up_mix_xmx: x, its bf16 and its a8 forms.
+  {
+    const uint32_t up_rows = Q_EMBD, up_K = Q_HC * Q_HC_LR;
+    std::vector<uint16_t> W((size_t)up_rows * up_K), lrb((size_t)STEP_MAX_ROWS * Q_HC_LR);
+    std::vector<float> nf((size_t)STEP_MAX_ROWS * Q_HC_DIM);
+    for (auto &v : W) v = to_bf16(normal(rng) * 0.05f);
+    for (auto &v : lrb) v = to_bf16(normal(rng));
+    for (auto &v : nf) v = normal(rng);
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
+    auto *dLrb = static_cast<uint16_t *>(rt.alloc_device(card, lrb.size() * 2));
+    auto *dN = static_cast<float *>(rt.alloc_device(card, nf.size() * 4));
+    const size_t nx = (size_t)STEP_MAX_ROWS * Q_EMBD, na8 = (size_t)STEP_MAX_ROWS * (Q_EMBD + Q_EMBD / 8);
+    auto *dX0 = static_cast<float *>(rt.alloc_device(card, nx * 4));
+    auto *dX1 = static_cast<float *>(rt.alloc_device(card, nx * 4));
+    auto *dA0 = static_cast<uint8_t *>(rt.alloc_device(card, na8));
+    auto *dA1 = static_cast<uint8_t *>(rt.alloc_device(card, na8));
+    auto *dB0 = static_cast<uint16_t *>(rt.alloc_device(card, nx * 2));
+    auto *dB1 = static_cast<uint16_t *>(rt.alloc_device(card, nx * 2));
+    L.copy(dW, W.data(), W.size() * 2);
+    L.copy(dLrb, lrb.data(), lrb.size() * 2);
+    L.copy(dN, nf.data(), nf.size() * 4);
+    L.synchronize();
+
+    for (uint32_t ntok : {1u, 2u, 6u, 8u, 12u}) {
+      plan->nrows = ntok;
+      L.copy(dPlan, plan, sizeof(StepPlan));
+      const size_t n = (size_t)ntok * Q_EMBD, na = (size_t)ntok * (Q_EMBD + Q_EMBD / 8);
+      std::vector<float> x0(n), x1(n);
+      std::vector<uint16_t> b0(n), b1(n);
+      std::vector<uint8_t> a0(na), a1(na);
+      L.launch(lib.get(card, ntok <= STEP_NARROW_ROWS ? "qwen4exp_r8" : "qwen4exp", "hc_up_mix_xmx"),
+               {dW, dLrb, dN, dPlan, dX0, dA0, dB0}, Q_EMBD / 32, 1, 1, 128);
+      if (pref) {
+        alchemist::launch_hc_up_mix_hpg(L, [&](const char *name) { return lib.get(card, "qwen4exp_hc_up_hpg", name); },
+                                        dW, dLrb, dN, dPlan, dX1, dA1, dB1, Q_HC * Q_EMBD);
+      } else {
+        L.launch(lib.get(card, ntok <= STEP_NARROW_ROWS ? "qwen4exp_r8" : "qwen4exp", "hc_up_mix_xmx"),
+                 {dW, dLrb, dN, dPlan, dX1, dA1, dB1}, Q_EMBD / 32, 1, 1, 128);
+      }
+      L.copy(x0.data(), dX0, n * 4);
+      L.copy(x1.data(), dX1, n * 4);
+      L.copy(b0.data(), dB0, n * 2);
+      L.copy(b1.data(), dB1, n * 2);
+      L.copy(a0.data(), dA0, na);
+      L.copy(a1.data(), dA1, na);
+      L.synchronize();
+
+      size_t dx = 0, db = 0, da = 0;
+      double rms = 0.0, max = 0.0;
+      for (size_t i = 0; i < n; i++) {
+        dx += std::memcmp(&x0[i], &x1[i], 4) != 0;
+        db += b0[i] != b1[i];
+        const double d = (double)x1[i] - (double)x0[i];
+        rms += d * d;
+        if (std::fabs(d) > max) max = std::fabs(d);
+      }
+      for (size_t i = 0; i < na; i++) da += a0[i] != a1[i];
+      rms = std::sqrt(rms / (double)n);
+      std::printf("hc_up_mix        T=%-2u x %zu/%zu differ, rms %.3e max %.3e | xb %zu/%zu, xa8 %zu/%zu bytes\n", ntok,
+                  dx, n, rms, max, db, n, da, na);
+      // The up projection's scalar sum differs from the DPAS one in its last bits; the mix's own sum is the same
+      // order. A tenth of the values' scale is the bound that holds for both.
+      if (!(max < 2e-2)) {
+        std::printf("FAIL hc_up_mix T=%u: max %.3e\n", ntok, max);
+        failures++;
+      }
+      if (!pref && (dx != 0 || db != 0 || da != 0)) {
+        std::printf("FAIL hc_up_mix T=%u: the gate-off path is not the upstream kernel\n", ntok);
+        failures++;
+      }
+    }
+    for (void *p : {(void *)dW, (void *)dLrb, (void *)dN, (void *)dX0, (void *)dX1, (void *)dA0, (void *)dA1,
+                    (void *)dB0, (void *)dB1})
+      rt.free(p);
+  }
+
+  rt.free(plan);
+  rt.free(dPlan);
+  if (failures) return 1;
+  std::printf("bf16_hpg_test: ok\n");
+  return 0;
+}

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ggml-cpu.h"
+#include "models/qwen4exp/alchemist/bf16_hpg.h"
 #include "models/qwen4exp/model_impl.h"
 #include "util/json.h"
 
@@ -285,8 +286,13 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
                     ze_event_handle_t signal = nullptr) {
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, "qwen4exp_bf16_hpg", name); }, Wt,
+                                 rows, K, xb, nrows, y, rows, zero, one, rows, no_yb, signal);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
+               (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+    }
   };
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
