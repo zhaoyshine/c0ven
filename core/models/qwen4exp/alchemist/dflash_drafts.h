@@ -1,4 +1,3 @@
-// The fork's DFlash 2 drafts five a round: five beats seven on the A770 pair (experiments/alchemist/dflash-drafts/).
 #pragma once
 
 #include <cstdint>

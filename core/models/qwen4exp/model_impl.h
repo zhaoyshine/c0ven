@@ -267,6 +267,8 @@ struct Model::Card {
   std::unique_ptr<ze::List> up;
   std::unique_ptr<ze::Queue> step_queue;                  // shared queue for split decode lists (!host_poll_)
   std::unique_ptr<ze::List> page_copy;                    // regular copy-engine list for whole-page disk tier transfers (state.cpp)
+  // The single-submission step's part events, per list key; they outlive the lists so a list never holds freed events.
+  std::map<uint32_t, std::unique_ptr<ze::EventPool>> split_events;
   std::map<uint32_t, std::unique_ptr<ze::List>> lists;    // the decode step, per width (kStepWidths)
   std::map<uint32_t, uint64_t *> trace;                 // their timestamps, with Options::trace
   std::unique_ptr<ze::List> commit;                     // a window's commit (CommitPlan)

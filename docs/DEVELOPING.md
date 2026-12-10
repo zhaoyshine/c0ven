@@ -59,7 +59,11 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `quant_test` | 1 | every quantised type's block size and fields against ggml's, the runs layout on random blocks, those blocks' values within the size of the files' weights, and ggml's CPU dot product against its dequantisation; no card |
 | `cpu_experts_test` | 1 | the CPU's expert path keeps its one pool job for every down type of the deepseek41 and Flash-Next files, and its results for several tokens at once equal one token's bit for bit, on random blocks. On ggml's own blocks of the types in its second list, against ggml's dots row by row, bit for bit: the one-job path, seen in the pool jobs a run starts, the three-job path at a K that is no whole number of h's tasks, down read through unequal parts against the whole row, equal parts against one dot per part, a run repeated; no card, no model |
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
+| `split_decode_test` | 1 | the upstream split-decode runner's host cleanup: a mid-step failure signals the pending events and drains or marks queues stuck; no card |
+| `split_decode_gate_off_test` | 1 | `split_decode_test` with `ALCHEMIST_PREF_ON=0`, the gate-off path; no card |
+| `split_single_test` | 1 | the single-submission runner's host cleanup: part counts other than misses + 1, 0 and 1 misses, a reset or execute failure, and failed signals or drains; no card |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
+| `list_shared_test` | 2 | one list with a signal event at each part against a split list: the same bytes over repeated part waits and a whole-list wait |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
 | `step_rows_test` | 3 | the decode kernels that take more than 8 of a step's rows, and their builds for steps of up to 8 (`_r8`): `moe_group`'s groups at 1 and 8 rows in both builds and 9, 12 and 16 in the wide one against the host's, an expert more than 8 rows route to split in order; `mv_xmx_bf16` at 8 rows in both builds and 12 and 16 in the wide one within 2e-3 of the reference, rows 0 to 7 the same bits in every run; no model |
@@ -75,6 +79,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `moe_grf_test` | 3 | the 256-GRF decode expert modules against the upstream modules: the same h, s and y bit for bit, the module names, and faster on Xe-HPG |
 | `mv_maxt1_test` | 3 | `matvec` and `matvec_ks` with `-DMAXT=1` against the upstream `-DMAXT=8` modules at the dense shapes of the IQ3_S file: the module names the switch gives, the same y bits, the CPU's values within 1e-5, and faster on Xe-HPG |
 | `big_tile_test` | 3 | the Alchemist big tile against `gemm_f16`/`gemm_bf16`: `pack_b` and `pack_a` fill every group and no word past the buffer, `gemm_big_p` keeps the plain product's bits in every output form and banded order, `dequant_f16_p` gives `dequant_f16`'s values, and the tile is faster |
+| `list_shared_perf_test` | 7 | the decode step's parts in one submission against one submission a part: 2 submits a step against 98, every output equal, and faster in ABBA order |
 | `encoder_test` | 4 | the image encoder against llama.cpp's rows for the same images and video frame pairs ([images](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference), [pairs](measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)): mean cosine at least 0.999, least at least 0.95. Needs `$FLASH_REF_DIR/vision` and the `mmproj` file |
 | `batch_test` | 6 | a decode step of several rows (several sequences, a window of one, or windows of several in one step, each committed alone) gives each row exactly its single-row result |
 | `pack_test` | 6 | a prompt chunk of several sequences' runs, one of them from the middle of its prompt, gives each sequence exactly the candidates and the greedy tokens of its prompt read alone, with the CPU's part in a short chunk off; so do runs after a chunk's first that hold an image's block or start past the indexer's 2,051 cells and past 12,288 positions |
@@ -144,8 +149,9 @@ copies ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 - Card 0 publishes each layer's routed experts and misses in host memory (`MissJob`). On Battlemage the host thread
   spins on them, computes the layer's misses with ggml ([`core/cpu/experts.cpp`](../core/cpu/experts.cpp)), writes the
   sum and raises a flag in host memory while card 0's `cpu_wait` kernel spins on it ([ADR-0011](adr/0011-cpu-gpu-signalling.md)).
-  On Alchemist each list splits around miss layers and waits on a Level Zero host event instead
-  ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
+  On Alchemist each list signals a Level Zero host event at each miss layer and is submitted once a step; the host
+  waits each part's event and computes the misses as it arrives. `ALCHEMIST_PREF_ON=0` splits the list at those
+  layers instead ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 - Each card returns its share of the vocabulary's 64 largest logits; the host merges them and samples.
 
 ## How a prompt chunk runs

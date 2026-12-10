@@ -8,44 +8,143 @@
 
 - 每个实验一个文件夹，放源码、模块构建文件和测试；这些文件是测量件，不加入构建目标。
 - 测量条件：双 A770，`ENGINE_NO_P2P=1`，运行时 12.55.8 内核二进制。
-- 正确性以与旧逻辑逐位一致为准
-- 精确记录的性能测试的新旧耗时与比值
-- 结果分三类：已完成（已落地）、负优化（实测不更快或收益不抵改动，不落地）、有加速但未落地（机制已验证，需端到端确认）。
-
-## 已完成优化
-
-- **256-GRF decode expert kernels**：decode 专家内核按每线程 256 GRF 编译，替代上游模块。`moe_grf_test`：gate A=8 923.6 → 62.3 µs（14.82x），down 0.98x（5% 内）。
-- **Alchemist big-tile prompt products**：prompt 产品改走 128×128 工作组的 big tile，操作数用 DPAS 布局。`big_tile_test`：fp16/bf16 3.14–4.33x（T512–4352）。
-- **hc_down banded big tile**：big tile 路径内，336 宽行距的 hc_down 同位。加速计入上项 3.13–4.32x。
-- **Hyper-connection combine split**：`hc_combine_norm` 拆成 combine 与 norm 两次启动。`hc_split_test`：W=1/2/8 14.1–15.0 → 6.1–6.6 µs（2.29–2.31x）。
-- **bf16 out product 每工作组 4 行**：out product 的 `matvec_bf16` 从每工作组 16 行降到 4 行（一个 16-lane 子组）；上游目标 `mv_bf16_hpg` 本分支没有，改在 `matvec_bf16` 上。`bf16_row_tile_test`：T=1/2/8/16 11.27→8.55、14.47→11.16、36.16→29.72、65.16→54.89 µs（1.19–1.32x）。
-- **`MAXT=1` 量化乘积**（`matvec-maxt1/`）：`ALCHEMIST_PREF_ON` 且步宽为 1 时，dense 乘积换用 `-DMAXT=1` 编译的模块（Q4_K/Q5_K/Q6_K/IQ4_XS 的 l8，IQ4_NL/Q8_0 的 l4；其余组合回退原模块）。`mv_maxt1_test`：输出逐位相同；head Q6_K 124,160×2,560 1.00x；冷缓存 gate/up 1.12–1.58x，down 1.09–1.15x；warm 1.19–1.54x。
-- **DFlash 2 默认草稿 7 → 5**（`dflash-drafts/`）：`ALCHEMIST_PREF_ON` 开时 `default_tokens()` 返回 5，上限仍为 7。`dflash_drafts_perf_test`：输出逐 token 相同；三次 ABBA 默认 5 中位 47.40–47.93 tok/s，显式 7 为 45.46–46.29（1.035–1.043x）；5 的 6、7 号草稿计数为 0。
+- 正确性以与旧逻辑逐位一致为准；不逐位的条目在行为项注明。
+- 每条只记七项：路径、文件名、方法或行数、优化前行为、优化后行为、优化前耗时、优化后耗时。
+- 分类：
+  - 负优化：实测不更快，或收益不抵改动，不落地。
+  - 正优化但是不bit for bit：更快，但输出与旧逻辑不逐位一致，不落地。
+  - 正优化但目前无用：更快且逐位一致，当前部署路径用不到。
+  - 待确认优化：机制有依据，收益尚未在真实 decode 上证实。
+  - 已确认待实施：更快且逐位一致，等待接线落地。
 
 ## 负优化
 
-- **swap 批量拷贝**：一轮的 cache 与 map 拷贝放在每卡一个普通列表上，替代逐条立即拷贝。6.09 ms → 12.54 ms（普通列表）/12.02 ms（copy engine）。
-- **matvec `WG_SG=2`**：量化产品每工作组两个 sub-group（32 线程）。输出逐位相同，rows 16–4096 为 0.83–0.88x。
-- **moe `MOE_WG_ROWS=16`**：256-GRF 专家模块每工作组 16 行。输出逐位相同，A=1–8 为 0.95–1.02x。
-- **layer 256-GRF**：layer 模块每线程 256 GRF。`hc_up_mix_xmx` 1/2/8/16 rows 为 1.00/1.01/1.01/1.00x。
-- **`hc_up_mix_xmx16`**：`hc_up_mix_xmx` 改为每工作组 64 线程（16 个值），xa 交给 `quantize_a8`；与旧输出逐位相同。1/2/8/16 行 0.89/0.92/0.97/1.01x；单内核在 8/16 行略快，多出的启动约 1.6 µs。
-- **HPG 8-lane 子组重写**（`hpg-subgroup/`）：`matvec` Q6_K 124,160×2,560 651.2 → 632.4 µs（1.03x），`matvec_ks` IQ4_XS 320×2,560 5.06 → 4.78 µs（1.06x），输出逐位相同。仅这两个产品内核，layer 内核未验证。
-- **hc_down 打包 DPAS + K-split**（`hc-down-pack/`）：打包输出逐位相同，50.16 → 48.04 µs/次（1.04x，ntok=1；ntok=2/8 为 1.03x/1.03x）。SoA 打包（每 lane 用 `intel_sub_group_block_read8` 读 32 字节）也逐位相同，ntok=1/2/8 为 47.34/54.80/94.48 µs（对旧 1.06x/1.03x/1.01x，对 AoS 1.01x/1.00x/0.98x）。对照 `matvec_bf16_ks` 同维度 13.11 µs（old/ref 3.83x），但其 FP 顺序不同且 act 为 float，不能逐位落地。声称的 107 → 23–28 µs 未复现。
-- **小行 BF16 打包**（`bf16-small-pack/`）：输出逐位相同。冷缓存每步 2.129 → 2.062 ms（1.03x）；router/idx_w 1.01x（启动受限），ab 1.13x、ple_k 1.07x、ple_v 1.06x。声称的 2.28 → 1.2–1.4 ms 未复现。
-- **路由前移**（`router-early/`）：profile 同设备时间戳显示 router 主导组 1、router_group 主导组 2；前移量 0.004–0.013 ms/步（together 重叠）到 1.40–1.41 ms/步（串行上界），低于声称的 2.0–2.4 ms。主机是瓶颈，前移不等于 tok/s 增益。
-- **host arena 全落 hugepages**（`arena-hugepages/`）：本机 `HugePages_Total=0`，hugetlb 不可测。THP `MADV_HUGEPAGE+COLLAPSE` 使 4 GiB 区间 100% 落大页，读 31.22 GB/s 对默认 30.48、`MADV_NOHUGEPAGE` 28.73（+2.4%/−5.8%），未复现 28.5 → 31.4（9%）。
-- **`router_group` 剥离 PCIe 写**（`router-group-pcie/`）：真实 `router_group` W=1，host jobs 8.23 µs 对 device jobs 8.22 µs（1.00x），48 次 0.395 vs 0.394 ms，差 0.001 ms；单独的 10 KB store host 1.95 vs device 2.14 µs。声称的单次 33.6 µs / 1.61 ms 未复现。
-- **`hc_up_mix_xmx` 权重打包**（`hc-up-mix-pack/`）：输出逐位相同。冷缓存 W=1 23.27 → 20.66 µs（1.13x），W=2/8/16 为 1.13x/1.06x/1.03x；声称的 33.7 → 21 µs 未复现。
-- **`hc_norm_next` / `gdn_recur` 提占用率**（`gdn-occupancy/`）：输出逐位相同（o、state、oa8）。`hc_norm_next` 0.81–0.84x；`gdn_recur` rows=1 gy=1 10.93 → 11.80 µs（0.93x），rows=16 122.6 → 125.2 µs（0.98x）。
-- **去掉 49 个 part 的 split/fence**（`split-removal/`）：4.03 ms 的差额是每层的主机往返，不是 split 本身。内核写 host 内存的 seq 在 list 内对主机不可见（`host_flag_test`：单独 publish 0.12 ms 可见，后接 9 ms 内核则 9.26 ms 可见）；改用 GPU 事件通知可见（123 µs），但 48 part 单 list + 事件 5.69 ms 对 split 5.92 ms，只省 0.23 ms。端到端 `ENGINE_NO_HOST_POLL=0` 的请求全部 completion=0；步时的主项是等 CPU 专家（`router-early/README.md`：moe_down_g 后 gap 490.7 µs/层）。
+**swap 批量拷贝**
 
-## 有加速但未落地
+路径：`experiments/alchemist/swap-copies/`。文件名：`swap_copy.h`。方法或行数：`SwapCopyLists`（第 12 行），一轮的 cache 与 map 拷贝录到每卡一个普通列表，`flush()` 一次提交。优化前行为：拷贝逐条立即提交。优化后行为：每卡一个普通列表批量提交，可选 copy engine。优化前耗时：6.09 ms。优化后耗时：12.54 ms（普通列表）、12.02 ms（copy engine）。
 
-- **MTP expert 两项子组 launch**：`matvec.cl` 的 IQ4_NL 专家模块按每工作组 2 个子组（32 线程）编译，MTP 的 gate/up 与 down 换用该模块。`mtp_wg2_test`：gate/up 37.09 → 33.90 µs（1.09x），down 17.72 → 17.46 µs（1.02x），输出逐位相同。DFlash 路径没有 MTP 专家块，当前部署用不到，暂不落地。
+**matvec `WG_SG=2`**
 
-## 待优化
+路径：`experiments/alchemist/matvec-wg2/`。文件名：`matvec_wg2.cmake`；`kernels/quant/matvec.cl`。方法或行数：`matvec_wg2.cmake:5` 的 `-DWG_SG=2`；`matvec.cl:14-15` 为默认值。优化前行为：默认 `WG_SG=4`，每工作组 4 个 sub-group（64 线程）。优化后行为：每工作组 2 个 sub-group（32 线程），输出逐位相同。优化前耗时：rows 16/80/300/1024/4096 为 5.435/5.641/5.868/6.116/11.219 µs。优化后耗时：6.506/6.812/6.906/7.159/12.794 µs（0.83–0.88x）。
 
-- **part 提交与 fence 等待串行**（`submit-overlap/`）：prof 分支的 profile（128 token，decode 窗口 18.87 s）里 `card.submit` 占 10.88 s（57.6%），其中 477 次 ≥1 ms、均值 22.6 ms，其间设备空闲 9.99 s（92%）、执行内核 73 ms（1%）。`split_decode.h` 的顺序是先 `synchronize_part(mi)` 再 `execute_part(mi+2)`，提交不覆盖执行。本分支最小验证 `submit_overlap_test`（单卡，4 个 part，同一 list 反复提交）：2400/9600/24000 launches per part 下两序比值 0.959/1.000/1.003x，无 ≥1 ms 提交，提交合计 20.4–132.6 µs。合成条件复现不出 13.5–22.6 ms 的提交尖峰，重排收益未证实，需在真实 decode 上以 `ALCHEMIST_PREF_ON` 开关实测。
-- **hc_down（`mv_xmx_bf16` gx=21，324×10240 bf16）**：decode profile（103 步，双卡 93 ms/步）里 192 次/步，p50 134.8 µs，26.7 ms/步，占 decode GPU 的 28.7%。llama.cpp 的 M=1 bf16 GEMV 不走 XMX，用标量 DMMV（每 16-lane 子组一行，`ggml-sycl/dmmv.cpp:53`）；inferzero 的 `hc_down1` 同样每子组一行、K 切 8（`ops_flashnext.cl:877`）。本机同形状标量 `matvec_bf16_ks` 为 13.11 µs（`hc-down-pack/`），比 DPAS 快 3.8x，但求和顺序不同；能否逐位复现 DPAS 的 16 项求和未验证。
-- **`matvec`（稠密量化乘积）**：362 次/步，均值 36 µs，13.1 ms/步，占 14.1%。llama.cpp 的 mmvq 每 16-lane 子组默认一行，rows > 6272 且 3–4 列时改两行，快 8–15%（`ggml-sycl/mmvq.cpp:52`）；现实现 Q6_K 用 8 lanes（每子组两行）。inferzero 的 `gemv_v` 另有窗口与寄存器预读（`decode.cl:2152`）。本机真实 rows 下 lanes 16 与 8 的取舍、预读的收益未测。
-- **`hc_up_mix_xmx`（N=10240，K=320 bf16）**：192 次/步，43.7 µs/次，8.4 ms/步，占 9.0%。inferzero 的 `hc_up1` 每子组算一列、4 流复用一次读，并把 down partial 求和、silu、mix、量化融进同一 kernel（`ops_flashnext.cl:976`）；llama.cpp 无对应融合。每列一子组与现 16 值/子组的耗时、以及 DPAS 的 20 次 k16 求和能否在标量路径逐位复现，未测。
+**moe `MOE_WG_ROWS=16`**
+
+路径：`experiments/alchemist/moe-wg16/`。文件名：`moe_wg16.cmake`；`kernels/quant/moe.cl`。方法或行数：`moe_wg16.cmake:5` 的 `-DMOE_WG_ROWS=16 -cl-intel-256-GRF-per-thread`。优化前行为：原有每工作组行数。优化后行为：每工作组 16 行，输出逐位相同。优化前耗时：gate A=1/2/4/8 为 21.895/35.208/42.766/62.031 µs，down A=1/2/4/8 为 19.434/28.160/34.584/43.946 µs。优化后耗时：gate 22.906/36.700/42.535/62.991 µs，down 18.836/27.361/33.907/44.394 µs（0.96–1.03x）。
+
+**layer 256-GRF**
+
+路径：`experiments/alchemist/layer-grf/`。文件名：`layer_grf.cmake`；`kernels/models/qwen4exp/layer.cl`。方法或行数：`layer_grf.cmake:9` 的 `-cl-intel-256-GRF-per-thread`。优化前行为：默认 GRF/线程。优化后行为：每线程 256 GRF。优化前耗时：`hc_up_mix_xmx` 1/2/8/16 行为 15.377/17.368/29.115/51.878 µs。优化后耗时：15.380/17.218/29.058/51.703 µs（1.00–1.01x）。
+
+**`hc_up_mix_xmx16`**
+
+路径：`experiments/alchemist/hc-up-mix16/`。文件名：`hc_up_mix.cl`。方法或行数：`hc_up_mix_xmx16`（第 8 行），每工作组 64 线程（16 个值），xa 交给 `quantize_a8`。优化前行为：每工作组 128 线程（32 个值），内核内写 xa。优化后行为：每工作组 64 线程，输出逐位相同。优化前耗时：W=1/2/8/16 为 13.824/15.988/27.822/51.510 µs。优化后耗时：15.524/17.321/28.714/51.240 µs（0.89–1.01x）；单内核 8/16 行略快，多出的启动约 1.6 µs。
+
+**HPG 8-lane 子组重写**
+
+路径：`experiments/alchemist/hpg-subgroup/`。文件名：`hpg_subgroup.cl`。方法或行数：第 1–6 行的 `SG_SIZE 8`、`WG_SG 8`；内核 `matvec`（第 47 行）、`matvec_ks`（第 65 行）。优化前行为：16-wide sub-group，LANES 8/16。优化后行为：8-lane sub-group，输出逐位相同。优化前耗时：Q6_K 124,160×2,560 650.633 µs；IQ4_XS 320×2,560 5.056 µs。优化后耗时：633.426 µs（1.03x）；4.765 µs（1.06x）。仅这两个产品内核，layer 内核未验证。
+
+**hc_down 打包 DPAS + K-split**
+
+路径：`experiments/alchemist/hc-down-pack/`。文件名：`hc_down_pack.cl`。方法或行数：`hc_down_pack_partial`（第 14 行）、`hc_down_pack_partial_soa`（第 42 行）；B tile 预打包成 DPAS 布局，K split 8，SoA 版每 lane 用 `intel_sub_group_block_read8` 读 32 字节。优化前行为：每 lane 从原布局读 B tile。优化后行为：从打包布局读，输出逐位相同。优化前耗时：ntok=1/2/8 为 54.221/56.661/95.086 µs。优化后耗时：AoS 48.041/54.816/93.562 µs（1.02–1.15x），SoA 47.331/54.807/94.390 µs（1.01–1.15x）；对照 `matvec_bf16_ks` 同维度 13.100 µs。声称的 107 → 23–28 µs 未复现。
+
+**小行 BF16 打包**
+
+路径：`experiments/alchemist/bf16-small-pack/`。文件名：`bf16_small_pack.cl`。方法或行数：`mv_xmx_bf16_pack`（第 17 行），W 预打包成 `[ceil(N/8)][K/16][8][16]`，8 lane 的 32 B 为一段 256 B。优化前行为：按原布局读 W。优化后行为：按打包布局读，输出逐位相同。优化前耗时：每步 warm 2059.295 µs、cold 2129.521 µs；router 25.697、ab 8.706、idx_w 25.713、ple_k 152.179、ple_v 51.666 µs。优化后耗时：每步 warm 2033.278 µs（1.01x）、cold 2062.219 µs（1.03x）；router 25.561、ab 8.557、idx_w 25.587、ple_k 141.440、ple_v 49.792 µs。声称的 2.28 → 1.2–1.4 ms 未复现。
+
+**路由前移**
+
+路径：`experiments/alchemist/router-early/`。文件名：`router_early_analysis.py`。方法或行数：profile 设备时间戳按层算组区间；提议顺序 router → router_group → split，共享专家移到 split 后。优化前行为：router、sh_gate、sh_up 在组 1，router_group、swiglu 在组 2，split 在组 2 barrier 后。优化后行为：共享专家移到 split 后。优化前耗时：每层 router 25.65、router_group 33.61、sh_gate 9.82、sh_up 9.17、swiglu 7.88 µs；组 1/组 2 区间 45.78/42.06 µs。优化后耗时：前移量 0.004–0.013 ms/步（together 重叠）、1.40–1.41 ms/步（串行上界）；主机是瓶颈，前移不等于 tok/s 增益，声称的 2.0–2.4 ms 不成立。
+
+**host arena 全落 hugepages**
+
+路径：`experiments/alchemist/arena-hugepages/`。文件名：`arena_hugepages_test.cpp`。方法或行数：`MADV_HUGEPAGE + MADV_COLLAPSE` 覆盖 2×1 GiB host arena；本机 `HugePages_Total=0`，hugetlb 不可测。优化前行为：默认 THP，读 35.02 GB/s。优化后行为：79.9% 的 2 MiB 区间落大页。优化前耗时：35.02 GB/s（`MADV_NOHUGEPAGE` 22.87 GB/s）。优化后耗时：22.78 GB/s（对默认 −35.0%）。声称的 28.5 → 31.4（9%）未复现。
+
+**`router_group` 剥离 PCIe 写**
+
+路径：`experiments/alchemist/router-group-pcie/`。文件名：`pcie_store.cl`。方法或行数：`pcie_store_host`（第 5 行）、`pcie_store_dev`（第 11 行）、`pcie_store_spread`（第 16 行）；10 KB `jobs->x` store 从 PCIe host 写改为 device 写，另测按 group 分散写。优化前行为：host store。优化后行为：device store。优化前耗时：host jobs W=1 10.417 µs，48 次 0.500 ms；10 KB store lx=256 1.841 µs。优化后耗时：device jobs 10.417 µs（1.00x），48 次 0.500 ms；10 KB store lx=256 2.002 µs。声称的单次 33.6 µs / 1.61 ms 未复现。
+
+**`hc_up_mix_xmx` 权重打包**
+
+路径：`experiments/alchemist/hc-up-mix-pack/`。文件名：`hc_up_mix_pack.cl`。方法或行数：`hc_up_mix_xmx_pack`（第 16 行），W 预打包成 `[N/8][K/16][8][16]`。优化前行为：按原布局读 W。优化后行为：按打包布局读，输出逐位相同。优化前耗时：冷缓存 W=1/2/8/16 为 23.218/24.765/35.749/57.824 µs；warm W=1 15.188 µs。优化后耗时：冷缓存 20.755/21.893/33.719/56.019 µs（1.03–1.13x）；warm W=1 14.133 µs（1.07x）。声称的 33.7 → 21 µs 未复现。
+
+**`hc_norm_next` / `gdn_recur` 提占用率**
+
+路径：`experiments/alchemist/gdn-occupancy/`。文件名：`gdn_occupancy.cl`。方法或行数：`hc_norm_next_seg`（第 43 行）+ `hc_norm_next_merge`（第 59 行）拆两段；`gdn_recur_split`（第 80 行）+ `gdn_recur_finish`（第 138 行）拆四段；归约顺序不变。优化前行为：`hc_norm_next`、`gdn_recur` 各单内核。优化后行为：按段拆成多次启动，输出逐位相同（o、state、oa8）。优化前耗时：`hc_norm_next` W=1/2/8/16 为 3.834/3.835/4.083/4.373 µs；`gdn_recur` rows=1 gy=1、rows=1 gy=16、rows=2、rows=8、rows=16 为 10.935/11.023/18.315/63.047/122.597 µs。优化后耗时：`hc_norm_next` 4.567/4.636/5.020/5.349 µs（0.81–0.84x）；`gdn_recur` 11.792/11.946/19.501/64.769/125.237 µs（0.92–0.98x）。
+
+**去掉 49 个 part 的 split/fence**
+
+路径：`experiments/alchemist/split-removal/`。文件名：`split_bench.cl`；`host_flag.cl`。方法或行数：`part_kernel`、`seq_kernel`（`split_bench.cl:14,20`）；`publish`、`wait_flag`（`host_flag.cl:5,20`）；48 个 part 录进一个 list，主机轮询可见 seq 或等 GPU 事件。优化前行为：49 个 part，每个 split/fence。优化后行为：48 个 part 单 list + 事件通知。优化前耗时：48 part 5,912.96 µs，折合 49 part 6.036 ms/步。优化后耗时：单 list + 事件 5,681.84 µs（省 231.12 µs）；无通知的 seq 轮询 1,896.73 µs，折合 49 part 1.936 ms/步。内核写 host 内存的 seq 在 list 内对主机不可见：单独 publish 122.81 µs 可见，后接 9 ms 内核则 9,257.53 µs 可见；事件通知 123.78 µs。`ENGINE_NO_HOST_POLL=0` 的请求全部 completion=0；步时主项是等 CPU 专家（`router-early/`：moe_down_g 后 gap 490.7 µs/层）。
+
+**gate+up 融合**
+
+路径：`experiments/alchemist/matvec-mlp/`。文件名：`matvec_gu.cl`；`matvec_gu.h`。方法或行数：`matvec_gu_ks`（`matvec_gu.cl:43`），一次启动同时算共享专家的 gate/up，共享同一 unit 的 activation 读取。优化前行为：`sh_gate`/`sh_up` 两次启动放在同一 `together` 区。优化后行为：单次启动。优化前耗时：串行两次 31.82/33.13/29.43/32.19 µs；together 20.52/21.09/18.59/27.14 µs（Q4_K/Q5_K/Q6_K/IQ4_XS，ntok=6）。优化后耗时：融合 33.02/34.48/30.21/45.00 µs；ntok=8 为 together 的 1.63–1.67x。端到端 22.4 → 21.6 tok/s 为噪声，~0.1 ms/步的预测无收益。
+
+## 正优化但是不bit for bit
+
+**hc_down ksplit 8 → 16**
+
+路径：`experiments/alchemist/hc-down-scalar/`。文件名：`hc_ks16.h`；`hc_ks16_prod_test.cpp`。方法或行数：`hc_down_ks16`（`hc_ks16.h:9-13`）；`mv_xmx_bf16` 的 hc_down 启动改为 ksplit=16/local=256。优化前行为：ksplit=8，local=128。优化后行为：ksplit=16，local=256；`yb` 逐位相同，`y` 最大差 769/3386 ULP。优化前耗时：ntok=1/8 54.88/95.94 µs；decode 记录窗口 101.3 µs。优化后耗时：ntok=1/8 29.83/61.13 µs（1.84x/1.57x）；decode 记录窗口 80.1 µs（1.26x），hc_down 约占步时 22%，净 ~4.5%，低于 ±5% 噪声：两次 decode 22.4 → 23.3/22.2 tok/s，无稳定增益；e2e 5/5 轮文本不同（1–2 ULP 经 MoE 路由放大）。
+
+## 正优化但目前无用
+
+**MTP expert 两项子组 launch**
+
+路径：`experiments/alchemist/mtp-wg2/`。文件名：`mtp_wg2.cmake`；`kernels/quant/matvec.cl`。方法或行数：`mtp_wg2.cmake:2-6` 的 `-DWG_SG=2`，IQ4_NL 专家模块每工作组 32 线程；MTP 的 gate/up 与 down 换用该模块。优化前行为：默认 `WG_SG=4`，每工作组 64 线程。优化后行为：每工作组 32 线程，输出逐位相同；DFlash 路径没有 MTP 专家块，当前部署用不到。优化前耗时：gate/up 45.026 µs；down 17.731 µs。优化后耗时：gate/up 33.875 µs（1.33x）；down 17.415 µs（1.02x）。
+
+## 待确认优化
+
+**part 提交与 fence 等待串行**
+
+路径：`experiments/alchemist/submit-overlap/`。文件名：`submit_overlap_test.cpp`。方法或行数：`split_decode.h` 先 `synchronize_part(mi)` 再 `execute_part(mi+2)`；提议先提交、后同步。优化前行为：同步 part mi 之后才提交 part mi+2，提交不覆盖执行。优化后行为：先提交 part mi+2，再同步 part mi。优化前耗时：profile（128 token，decode 窗口 18.87 s）`card.submit` 10.88 s（57.6%），477 次 ≥1 ms、均值 22.6 ms；设备空闲 9.99 s（92%），执行内核 73 ms（1%）。优化后耗时：单卡 4 part 合成测试 2400/9600/24000 launches/part 两序比值 0.959/1.000/1.003x，提交合计 20.4–132.6 µs，无 ≥1 ms 提交；合成条件复现不出 13.5–22.6 ms 提交尖峰，重排收益未证实，需真实 decode 实测。
+
+**`mv_bf16_ks_hpg`（hc_down 标量 GEMV）**
+
+路径：`experiments/alchemist/hc-down-scalar/`。文件名：`kernels/common.cl`。方法或行数：`mv_xmx_bf16`（第 126 行）与 `matvec_bf16_ks`（第 72 行）；main-alchemist 的 `mv_bf16_ks_hpg`（`kernels/common.cl:231`，行数不超过 1024 的 bf16 乘积，每行按 K 切 8 或 4 给子组）即此实现，提议改走每 16-lane 子组一行、K 切 8 的标量 GEMV（llama.cpp `ggml-sycl/dmmv.cpp:53`；inferzero `ops_flashnext.cl:877`）。优化前行为：DPAS XMX 路径。优化后行为：标量路径，每子组一行。优化前耗时：p50 134.8 µs/次，192 次/步 26.7 ms/步，占 decode GPU 28.7%。优化后耗时：同形状 `matvec_bf16_ks` 13.11 µs（3.8x），但求和顺序不同；`mv_bf16_ks_hpg` 本身未测。
+
+**matvec 稠密量化乘积**
+
+路径：`experiments/alchemist/matvec-mlp/`。文件名：`kernels/quant/matvec.cl`。方法或行数：llama.cpp mmvq 每 16-lane 子组默认一行，rows > 6272 且 3–4 列时改两行（`ggml-sycl/mmvq.cpp:52`）；inferzero `gemv_v` 有窗口与寄存器预读（`decode.cl:2152`）。优化前行为：Q6_K 用 8 lanes，每子组两行。优化后行为：16 lanes 每行，加预读窗口。优化前耗时：362 次/步，均值 36 µs，13.1 ms/步，占 14.1%。优化后耗时：真实 rows 下 lanes 16 与 8 的取舍、预读收益未测。
+
+**`hc_up_mix_xmx`（N=10240，K=320 bf16）**
+
+路径：`experiments/alchemist/hc-up-mix16/`。文件名：`kernels/models/qwen4exp/layer.cl`。方法或行数：`hc_up_mix_xmx`（第 110 行）；inferzero `hc_up1` 每子组算一列、4 流复用一次读，并把 down partial 求和、silu、mix、量化融进同一 kernel（`ops_flashnext.cl:976`）。优化前行为：每 16 值一个子组，四段分开启动。优化后行为：每列一子组，四段融合。优化前耗时：192 次/步，43.7 µs/次，8.4 ms/步，占 9.0%。优化后耗时：耗时与 DPAS 的 20 次 k16 求和能否逐位复现未测。
+
+**`mv_bf16_hpg`**
+
+路径：main-alchemist 的 `kernels/common.cl`（本分支无实验）。文件名：`common.cl`。方法或行数：`mv_bf16_hpg`（第 262 行）、`bf16_row_accum`（第 134 行）、`bf16_post`（第 125 行）；行数大于 1024 的 bf16 乘积，行数不超过 1024 时用 `mv_bf16_ks_hpg`（第 231 行）。优化前行为：`mv_xmx_bf16`（第 198 行），每工作组 16 行，K 切 4/16。优化后行为：每子组 2 行、每工作组 4 行（32 线程）。优化前耗时：未测。优化后耗时：未测。
+
+**`hc_up_mix_xmx` 的 HPG 标量版**
+
+路径：main-alchemist 的 `kernels/models/qwen4exp/layer.cl`（本分支无实验）。文件名：`layer.cl`。方法或行数：第 113 行的 `ENGINE_HPG` 分支；每工作组 32 个值，`per_sg = 32 / nsg`，`lru` 暂存 lrb，`ns[8][Q_HC][32]` 协作暂存 `n`，`xs[8][32]` 汇总后写 x/xa/xb。优化前行为：XMX 版 `hc_up_mix_xmx`（`REQD_XMX_SG`），dpas 做 up 投影。优化后行为：标量 up 与 mix。优化前耗时：未测。优化后耗时：未测。
+
+**`hc_combine_norm` 的 float4 改写**
+
+路径：main-alchemist 的 `kernels/models/qwen4exp/layer.cl`（本分支无实验）。文件名：`layer.cl`。方法或行数：`hc_combine_norm`（第 358 行），`REQD_SG`；按 `lid`、`lid + 256`、`lid + 512` 三带 `vload4`/`vstore4`。优化前行为：每 256 个值一轮的标量循环，先把 `v`/`y`/`y1` 全部读入。优化后行为：三带 float4 读写，`dot(v, v)` 求和。优化前耗时：未测。优化后耗时：未测。
+
+**`decode.h` 的向量化解码**
+
+路径：main-alchemist 的 `kernels/quant/decode.h`（本分支无实验）。文件名：`decode.h`。方法或行数：`iq4_unpack`（第 107 行）、`decode_unit`（第 143 行）、`mins_term`（第 497 行）的 `#ifndef LAYOUT_FILE` 分支；`vload2`/`vload4`/`vload8` 一次读整块，覆盖 IQ4_NL/IQ4_XS、Q8_0、Q4_0/Q5_0、Q5_1、Q3_K、Q2_0、Q4_K/Q5_K、Q6_K、IQ2_S、IQ3_XXS、IQ3_S。优化前行为：逐字节 `dec_u32`/`dec_u16`。优化后行为：整块读，位运算全展开。优化前耗时：未测。优化后耗时：未测。
+
+**matvec/moe 行循环提前退出**
+
+路径：main-alchemist 的 `kernels/quant/matvec.cl`（本分支无实验）。文件名：`matvec.cl`。方法或行数：`row_dot`（第 31 行）的 `if (t >= ntok) break;`，`row_dot_g`（第 100 行）的 `if (t >= na) break;`。优化前行为：`if (t < ntok)`/`if (t < na)` 包住循环体，剩余迭代仍判断。优化后行为：越过行数即退出循环。优化前耗时：未测。优化后耗时：未测。
+
+**`attn_split` 的 q 布局与 4 路点积**
+
+路径：main-alchemist 的 `kernels/models/qwen4exp/layer.cl`（本分支无实验）。文件名：`layer.cl`。方法或行数：`attn_split`（第 903 行）；`q[ATT_GQA][16][17]` 的 padding 布局，16 项点积按 4 个部分和 `(p0 + p1) + (p2 + p3)` 合并。优化前行为：`q[ATT_GQA][Q_ATT_D]`，16 项串行累加。优化后行为：padded 布局，4 路 fma。优化前耗时：未测。优化后耗时：未测。
+
+**route 的单遍 softmax**
+
+路径：main-alchemist 的 `kernels/models/qwen4exp/layer.cl`（本分支无实验）。文件名：`layer.cl`。方法或行数：`route`（第 1062 行）；在 topk 读 logits 的循环里同时求 `mx` 与 `sum`，`sub_group_reduce_max`/`sub_group_reduce_add`，不再调 `rt_softmax`。优化前行为：`rt_softmax(logits)` 单独扫一遍 logits。优化后行为：与 topk 同一遍。优化前耗时：未测。优化后耗时：未测。
+
+**`gdn_recur`(W=1)、`attn_split`、`router_group` 的 256-GRF 变体**
+
+路径：main-alchemist 的 `core/models/qwen4exp/model.cpp` 与 `kernels/models/qwen4exp/CMakeLists.txt`（本分支无实验）。文件名：`model.cpp`。方法或行数：`q4_256` 用于 `gdn_recur`（第 1552 行，仅 `W == 1`）、`attn_split`（第 1595 行）、`router_group`（第 1620 行）；模块 `qwen4exp_256`/`_256_r8`。优化前行为：`q4`，默认 GRF。优化后行为：这三个入口用每线程 256 GRF 的模块。优化前耗时：未测。优化后耗时：未测；`layer-grf/` 只测了 `hc_up_mix_xmx`（1.00–1.01x）。
+
+**`df_attn` 每子组打分**
+
+路径：main-alchemist 的 `kernels/models/qwen4exp/dflash.cl`（本分支无实验）。文件名：`dflash.cl`。方法或行数：`df_attn`（第 162 行）；`for (i = sg; i < m; i += nsg)`，每子组算一个 cell，`intel_sub_group_block_read8` 读 kv，`sub_group_reduce_add` 归约。优化前行为：每个工作项算 `DF_PAIRS / 2` 个 cell 的分数，无子组归约。优化后行为：每子组一个 cell，子组内点积后归约。优化前耗时：未测。优化后耗时：未测。
+
+## 已确认待实施
+
+无。
