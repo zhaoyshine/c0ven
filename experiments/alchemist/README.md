@@ -89,14 +89,6 @@
 
 路径：`experiments/alchemist/hc-down-scalar/`。文件名：`hc_ks16.h`；`hc_ks16_prod_test.cpp`。方法或行数：`hc_down_ks16`（`hc_ks16.h:9-13`）；`mv_xmx_bf16` 的 hc_down 启动改为 ksplit=16/local=256。优化前行为：ksplit=8，local=128。优化后行为：ksplit=16，local=256；`yb` 逐位相同，`y` 最大差 769/3386 ULP。优化前耗时：ntok=1/8 54.88/95.94 µs；decode 记录窗口 101.3 µs。优化后耗时：ntok=1/8 29.83/61.13 µs（1.84x/1.57x）；decode 记录窗口 80.1 µs（1.26x），hc_down 约占步时 22%，净 ~4.5%，低于 ±5% 噪声：两次 decode 22.4 → 23.3/22.2 tok/s，无稳定增益；e2e 5/5 轮文本不同（1–2 ULP 经 MoE 路由放大）。
 
-**`mv_bf16_ks_hpg`（hc_down 标量 GEMV）**
-
-路径：`experiments/alchemist/hc-down-scalar/`、`experiments/alchemist/dpas-order/`。文件名：`hc_down_ks.cl`；`dpas_probe.cl`。方法或行数：`mv_bf16_ks_hpg` 为 main-alchemist `kernels/common.cl:231` 的原样拷贝，每行一个 256 线程工作组，K 切 8 给 8 个 16-lane 子组；`dpas_probe` 每子组一条 k16 DPAS，共 85 种候选求和结构。优化前行为：`mv_xmx_bf16`，8 个 8-lane 子组按 K 切片，DPAS k16 链。优化后行为：标量 GEMV；down 行约 78% 值不同、注入行 88% 不同、yb 每 2560 值约 1 个翻转；对 long double 精确和（16 批 × 324 列）标量 RMS 4.87e-7、最大 2.55e-6、正确舍入 1304/5184，production 为 1.28e-6、5.41e-6、593/5184；真实权重（层 0/1/24/47）与层 0 真激活上标量 RMS 低 2.7–3.9x、正确舍入多 1.9–2.5x；XMX 只算 4 个注入行仍要 51.1 µs（N=324 为 50.5 µs），hybrid 0.85–0.88x；DPAS 探针最高命中 59.44%，不能逐位复现。优化前耗时：ntok=1/2/8/16 为 50.52/57.05/95.84/177.82 µs。优化后耗时：5.49/7.42/18.45/35.22 µs（9.20/7.69/5.20/5.05x）。
-
-**其余 14 个 BF16 乘积与 `hc_up_mix_hpg`**
-
-路径：`experiments/alchemist/hc-down-scalar/`。文件名：`bf16_hpg.cl`；`hc_up_mix_hpg.cl`（生产路径在 `kernels/models/qwen4exp/alchemist/`）；`hc_hpg_shapes_test.cpp`；`hc_hpg_r8_test.cpp`。方法或行数：`mv_bf16_ks_hpg`（rows ≤ 1024，每行一个工作组，K 切 4 或 8）与 `mv_bf16_hpg`（rows > 1024，两行一个 16-lane 子组、整个 K 在 lane 上，4 个子组一工作组），移植 main-alchemist `kernels/common.cl:231` 与 `:262`，K 对一步的所有行只扫一遍，按 `-DSTEP_ROWS=8` 与 16 各编一个模块；`hc_up_mix_hpg` 移植 main-alchemist `kernels/models/qwen4exp/layer.cl:113-205`，local 256（16 子组），每子组 2 个值，8 行一片。优化前行为：`mv_xmx_bf16`（DPAS k16 链）与 `hc_up_mix_xmx`。优化后行为：标量块读；14 个乘积合起来对 long double 的 RMS 8.533e-7 → 4.176e-7（32 行 × 5 个 ntok × 14 个乘积，12,992 个值），`ab` 在 T=1/2 略差、其余 13 个更低；`yb` 逐位或每 2560 个值 1 个末位之差，`xa8` 每行约 8 个字节的量化码不同。优化前耗时（暖，T=1）：hc_down 112.34、router 29.72、ab 12.11、idx_w 29.51、df_akp 29.51、df_mkp 29.63、df_kv 29.82、ple_k 155.20、ple_v 56.78、df_fc 327.35、df_qkv 56.98、df_o 46.79、df_gu 121.29、df_down 91.00、hc_up_mix 17.52 µs。优化后耗时：9.24（12.16x）、4.95（6.00x）、4.31（2.81x）、5.19（5.69x）、5.21（5.67x）、5.23（5.67x）、6.95（4.29x）、152.42（1.02x）、12.71（4.47x）、173.46（1.89x）、14.57（3.91x）、11.04（4.24x）、118.50（1.02x）、55.98（1.63x）、11.88（1.47x）µs；`ple_k` 与 `df_gu` 的权重 39–52 MB 各读一遍，两者都贴着 330 GB/s 的带宽上限，暖态只 1.02x，冷态 1.27–2.29x；T=16 时 ple_k 1.21x、df_gu 1.53x。`hc_up_mix` 暖态随 token 数下降（T=8 0.88x、T=16 0.82x），冷态 1.78–2.16x；改成 16 行一次扫完更差（T=1 1.39x）。y 在 host 内存时（`ENGINE_NO_P2P=1` 下 DFlash 的 `o`/`down`）df_o 5.32x、df_down 1.60x，窄写没有拖慢。8 行构建对 16 行构建 0.98–1.06x。端到端 tok/s 未测。
-
 ## 正优化但目前无用
 
 **MTP expert 两项子组 launch**
@@ -108,6 +100,10 @@
 **part 提交与 fence 等待串行**
 
 路径：`experiments/alchemist/submit-overlap/`。文件名：`submit_overlap_test.cpp`。方法或行数：`split_decode.h` 先 `synchronize_part(mi)` 再 `execute_part(mi+2)`；提议先提交、后同步。优化前行为：同步 part mi 之后才提交 part mi+2，提交不覆盖执行。优化后行为：先提交 part mi+2，再同步 part mi。优化前耗时：profile（128 token，decode 窗口 18.87 s）`card.submit` 10.88 s（57.6%），477 次 ≥1 ms、均值 22.6 ms；设备空闲 9.99 s（92%），执行内核 73 ms（1%）。优化后耗时：单卡 4 part 合成测试 2400/9600/24000 launches/part 两序比值 0.959/1.000/1.003x，提交合计 20.4–132.6 µs，无 ≥1 ms 提交；合成条件复现不出 13.5–22.6 ms 提交尖峰，重排收益未证实，需真实 decode 实测。
+
+**`mv_bf16_ks_hpg`（hc_down 标量 GEMV）**
+
+路径：`experiments/alchemist/hc-down-scalar/`。文件名：`kernels/common.cl`。方法或行数：`mv_xmx_bf16`（第 126 行）与 `matvec_bf16_ks`（第 72 行）；main-alchemist 的 `mv_bf16_ks_hpg`（`kernels/common.cl:231`，行数不超过 1024 的 bf16 乘积，每行按 K 切 8 或 4 给子组）即此实现，提议改走每 16-lane 子组一行、K 切 8 的标量 GEMV（llama.cpp `ggml-sycl/dmmv.cpp:53`；inferzero `ops_flashnext.cl:877`）。优化前行为：DPAS XMX 路径。优化后行为：标量路径，每子组一行。优化前耗时：p50 134.8 µs/次，192 次/步 26.7 ms/步，占 decode GPU 28.7%。优化后耗时：同形状 `matvec_bf16_ks` 13.11 µs（3.8x），但求和顺序不同；`mv_bf16_ks_hpg` 本身未测。
 
 **matvec 稠密量化乘积**
 
