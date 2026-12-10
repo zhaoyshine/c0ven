@@ -125,12 +125,14 @@ int main() {
       l.launch(lp->get(card, "common", "mv_xmx_bf16"),
                {dW, rows, K, K, dXb, nrows, y, rows, mode, scale, post, ks, yb}, (rows + 15) / 16, 1, 1, 16 * ks);
     };
+    std::string mod;  // the build for the step's rows, as the model's rows_module picks common's
     auto hpg_k = [&](ze::List &l, float *y, uint16_t *yb) {
-      alchemist::launch_bf16_hpg(l, [&](const char *name) { return lp->get(card, "hc_hpg_probe", name); }, dW, rows, K,
+      alchemist::launch_bf16_hpg(l, [&](const char *name) { return lp->get(card, mod, name); }, dW, rows, K,
                                  dXb, nrows, y, rows, mode, scale, post, yb);
     };
 
     for (uint32_t ntok : {1u, 2u, 6u, 8u, 12u, 16u}) {
+      mod = alchemist::bf16_hpg_module(ntok);
       plan->nrows = ntok;
       ze::List plan_copy(rt, card, ze::List::immediate);
       plan_copy.copy(dPlan, plan, sizeof(StepPlan));
@@ -194,7 +196,7 @@ int main() {
         raw.launch(lp->get(card, "common", "mv_xmx_bf16"),
                    {dW, rows, K, K, dXb, nrows, dY0, rows, 0u, 1.0f, 0u, ks, (uint16_t *)nullptr}, (rows + 15) / 16, 1,
                    1, 16 * ks);
-        alchemist::launch_bf16_hpg(raw, [&](const char *name) { return lp->get(card, "hc_hpg_probe", name); }, dW, rows,
+        alchemist::launch_bf16_hpg(raw, [&](const char *name) { return lp->get(card, mod, name); }, dW, rows,
                                    K, dXb, nrows, dY1, rows, 0u, 1.0f, 0u, nullptr);
         raw.copy(a.data(), dY0, a.size() * 4);
         raw.copy(b.data(), dY1, b.size() * 4);
@@ -211,8 +213,8 @@ int main() {
           }
         }
       }
-      std::printf("%-9s %5u %6u %3u | %9.2f %9.2f %6.2fx | %9.2f %9.2f %6.2fx | %9.3e %9.3e\n", s.name, rows, K, ntok,
-                  p_warm, h_warm, p_warm / h_warm, p_c, h_c, p_c / h_c, std::sqrt(ep.sq / ep.n),
+      std::printf("%-9s %5u %6u %3u | %9.2f %9.2f %6.2fx | %9.2f %9.2f %6.2fx | %9.3e %9.3e\n", s.name, rows, K,
+                  ntok, p_warm, h_warm, p_warm / h_warm, p_c, h_c, p_c / h_c, std::sqrt(ep.sq / ep.n),
                   std::sqrt(eh.sq / eh.n));
       std::printf("%-9s %5s %6s %3s | %9s %9s %7s | %9s %9s %7s | prod max %.3e hpg max %.3e\n", "", "", "", "", "",
                   "", "", "", "", "", ep.max, eh.max);

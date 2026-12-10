@@ -341,7 +341,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, const uint32_t *ntok, float *y,
                     ze_event_handle_t signal = nullptr) {
     if (alchemist_pref_on()) {
-      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, "qwen4exp_bf16_hpg", name); }, Wt,
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, Wt,
                                  rows, K, xb, ntok, y, rows, zero, one, rows, no_yb, signal);
     } else {
       L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb},
@@ -357,7 +357,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
                     const StepPlan *p, uint32_t w) {
     L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, s.target.hc, w, 1, 256);
     if (alchemist_pref_on()) {
-      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, "qwen4exp_bf16_hpg", name); }, down,
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, down,
                                  down_rows, s.hc_dim(), card.xb16, &p->nrows, lri, lw, mode_silu, quarter, post,
                                  card.lrb16);
     } else {

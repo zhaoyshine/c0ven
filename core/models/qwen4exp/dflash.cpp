@@ -287,7 +287,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
                     ze_event_handle_t signal = nullptr) {
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
     if (alchemist_pref_on()) {
-      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, "qwen4exp_bf16_hpg", name); }, Wt,
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, Wt,
                                  rows, K, xb, nrows, y, rows, zero, one, rows, no_yb, signal);
     } else {
       L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},

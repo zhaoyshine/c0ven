@@ -1345,7 +1345,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     const uint32_t ks = rows < 128 ? 16 : 4;
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
     if (alchemist_pref_on()) {
-      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, "qwen4exp_bf16_hpg", name); }, W_, rows,
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, alchemist::bf16_hpg_module(W), name); }, W_, rows,
                                  K, xb, nrows, y, rows, zero, one, rows, no_yb);
     } else {
       L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb},
@@ -1368,7 +1368,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
     if (alchemist_pref_on()) {
-      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, "qwen4exp_bf16_hpg", name); }, down, lw,
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(dev, alchemist::bf16_hpg_module(W), name); }, down, lw,
                                  shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu, quarter, post, card.lrb16);
     } else {
       L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,

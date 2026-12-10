@@ -8,6 +8,17 @@
 #if Q_HC_LR != 320
 #error "hc_up_mix_hpg reads a row's 320 values at 0, 128 and 256"
 #endif
+#if Q_HC != 4
+#error "hc_up_mix_hpg sums four streams a value (Q_HC_MEAN is 1 / 4)"
+#endif
+#if Q_EMBD % 32 != 0
+#error "hc_up_mix_hpg's work-group covers 32 of the Q_EMBD values"
+#endif
+
+// A tile of 8 rows: their 320 values, n and xs take 10 KB of local memory, which leaves the card room for several
+// work-groups. One pass over a step's 16 rows would take 20 KB and cost 5% at one row, for the 1% a second read of the
+// weights costs at 16 (experiments/alchemist/hc-down-scalar/README.md).
+#define UP_TILE 8
 
 // W is read with block reads, where lane i of a 16-lane sub-group holds p[16 j + i] (builtins.h); the row's bf16 values
 // are read the same way out of local memory, so the 16-value groups pair up.
@@ -17,13 +28,13 @@
 REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ushort *lrb, __global const float *n,
                                     __global const StepPlan *plan, __global float *x, __global uchar *xa,
                                     __global ushort *xb) {
-  __local uint lru[8][Q_HC_LR / 2];
-  __local float ns[8][Q_HC][32];
-  __local float xs[8][32];
+  __local uint lru[UP_TILE][Q_HC_LR / 2];
+  __local float ns[UP_TILE][Q_HC][32];
+  __local float xs[UP_TILE][32];
   const uint g = get_group_id(0), sg = sg_id(), nsg = get_num_sub_groups(), lane = sg_lane();
   const uint lid = get_local_id(0), lsz = get_local_size(0), ntok = plan->nrows, per_sg = 32u / nsg;
-  for (uint t0 = 0; t0 < ntok; t0 += 8) {
-    const uint tm = min(8u, ntok - t0);
+  for (uint t0 = 0; t0 < ntok; t0 += UP_TILE) {
+    const uint tm = min((uint)UP_TILE, ntok - t0);
     const uint total = tm * (Q_HC_LR / 2);
     __global const uint *src = (__global const uint *)(lrb + (ulong)t0 * Q_HC_LR);
     for (uint idx = lid; idx < total; idx += lsz) lru[idx / (Q_HC_LR / 2)][idx % (Q_HC_LR / 2)] = src[idx];
@@ -38,14 +49,14 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
       const uint i = g * 32u + local_i;
       for (uint s = 0; s < Q_HC; s++) {
         __global const ushort *wrow = W + ((ulong)i * Q_HC + s) * Q_HC_LR;
-        float a[8];
+        float a[UP_TILE];
         {
           const uint4 w0 = intel_sub_group_block_read4((__global const uint *)wrow);
           const float f0 = as_float(w0.s0 << 16), f1 = as_float(w0.s0 & 0xffff0000u);
           const float f2 = as_float(w0.s1 << 16), f3 = as_float(w0.s1 & 0xffff0000u);
           const float f4 = as_float(w0.s2 << 16), f5 = as_float(w0.s2 & 0xffff0000u);
           const float f6 = as_float(w0.s3 << 16), f7 = as_float(w0.s3 & 0xffff0000u);
-          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < UP_TILE; m++) {
             if (m >= tm) break;
             __local const uint *lm = lru[m];
             const uint u0 = lm[lane], u1 = lm[16 + lane], u2 = lm[32 + lane], u3 = lm[48 + lane];
@@ -62,7 +73,7 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
           const float f2 = as_float(w1.s1 << 16), f3 = as_float(w1.s1 & 0xffff0000u);
           const float f4 = as_float(w1.s2 << 16), f5 = as_float(w1.s2 & 0xffff0000u);
           const float f6 = as_float(w1.s3 << 16), f7 = as_float(w1.s3 & 0xffff0000u);
-          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < UP_TILE; m++) {
             if (m >= tm) break;
             __local const uint *lm = lru[m];
             const uint u0 = lm[64 + lane], u1 = lm[80 + lane], u2 = lm[96 + lane], u3 = lm[112 + lane];
@@ -77,7 +88,7 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
           const uint2 w2 = intel_sub_group_block_read2((__global const uint *)(wrow + 256));
           const float f0 = as_float(w2.s0 << 16), f1 = as_float(w2.s0 & 0xffff0000u);
           const float f2 = as_float(w2.s1 << 16), f3 = as_float(w2.s1 & 0xffff0000u);
-          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < UP_TILE; m++) {
             if (m >= tm) break;
             __local const uint *lm = lru[m];
             const uint u0 = lm[128 + lane], u1 = lm[144 + lane];
@@ -92,7 +103,7 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
         }
       }
       if (lane == 0) {
-        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < UP_TILE; m++) {
           if (m >= tm) break;
           const float out_v = xs[m][local_i] * Q_HC_MEAN;
           const uint row = t0 + m;
@@ -105,6 +116,6 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
     barrier(CLK_LOCAL_MEM_FENCE);
     for (uint m = sg; m < tm; m += nsg)
       a8_store(vload2(lane, xs[m]), xa + (ulong)(t0 + m) * (Q_EMBD + Q_EMBD / 8), Q_EMBD, g);
-    if (t0 + 8 < ntok) barrier(CLK_LOCAL_MEM_FENCE);
+    if (t0 + UP_TILE < ntok) barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
