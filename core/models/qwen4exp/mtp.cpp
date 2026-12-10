@@ -13,6 +13,8 @@
 
 #include "ggml-cpu.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/bf16_hpg.h"
+#include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
 #include "util/cache_dir.h"
 
@@ -338,8 +340,13 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, const uint32_t *ntok, float *y,
                     ze_event_handle_t signal = nullptr) {
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1,
-             1, 16 * 4, 1, 1, signal);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, Wt,
+                                 rows, K, xb, ntok, y, rows, zero, one, rows, no_yb, signal);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb},
+               (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+    }
   };
   auto to_bf16 = [&](const float *x, uint32_t K, const uint32_t *ntok, uint16_t *xb, uint32_t width) {
     L.launch(common("to_bf16_rows"), {x, K, K, ntok, xb}, K / 64, width, 1, 64);
@@ -349,10 +356,22 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, uint32_t down_rows,
                     const StepPlan *p, uint32_t w) {
     L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, s.target.hc, w, 1, 256);
-    L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
-                                     lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, s.hc_dim() / 128, 1, 1,
-             128);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, down,
+                                 down_rows, s.hc_dim(), card.xb16, &p->nrows, lri, lw, mode_silu, quarter, post,
+                                 card.lrb16);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
+                                       lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1,
+               16 * 8);
+    }
+    if (alchemist_pref_on()) {
+      alchemist::launch_hc_up_mix_hpg(L, [&](const char *name) { return kernel(card.dev, "qwen4exp_hc_up_hpg", name); },
+                                      up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16, s.hc_dim());
+    } else {
+      L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, s.hc_dim() / 128, 1, 1,
+               128);
+    }
   };
   const uint32_t rows_apart = STEP_MAX_ROWS;
   auto exchange = [&](uint32_t which, float *partials, const float *inj) {
