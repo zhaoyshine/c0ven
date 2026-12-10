@@ -19,7 +19,8 @@ inline uint32_t bf16_ks_hpg(uint32_t rows, uint32_t K) {
 // y[t * y_stride + r] = post(scale * W[r] . xb[t]) for W's rows x K bf16 and xb's *nrows bf16 rows of K, post over
 // the rows below post_rows (bf16 copies into yb, rows post_rows apart, when it is set). Rows up to 1024 take a
 // work-group each and split K across bf16_ks_hpg(rows, K) sub-groups; more rows take two a sub-group with the whole K.
-// K a multiple of 16. kern maps a kernel name in the bf16_hpg module to its handle.
+// K a multiple of 16; *nrows <= STEP_MAX_ROWS (16), the rows a kernel holds in registers. kern maps a kernel name in
+// the bf16_hpg module to its handle.
 template <class KernelFn>
 void launch_bf16_hpg(ze::List &L, KernelFn &&kern, const uint16_t *W, uint32_t rows, uint32_t K, const uint16_t *xb,
                      const uint32_t *nrows, float *y, uint32_t y_stride, uint32_t mode, float scale,
@@ -35,7 +36,8 @@ void launch_bf16_hpg(ze::List &L, KernelFn &&kern, const uint16_t *W, uint32_t r
 }
 
 // hc_up_mix_hpg: the up projection of lrb's bf16 rows of Q_HC_LR and the mix into x, xa8 and xbf16. hc_dim is the
-// hyper-connections' 4 * Q_EMBD; a work-group takes 32 of the Q_EMBD values, its 16 sub-groups 2 each.
+// hyper-connections' Q_HC * Q_EMBD, so that hc_dim / 128 is the Q_EMBD / 32 work-groups the kernel covers; each takes
+// 32 of the Q_EMBD values, its 16 sub-groups 2 each.
 template <class KernelFn>
 void launch_hc_up_mix_hpg(ze::List &L, KernelFn &&kern, const uint16_t *up, const uint16_t *lrb16, const float *n,
                           const StepPlan *plan, float *x, uint8_t *xa8, uint16_t *xbf16, uint32_t hc_dim) {

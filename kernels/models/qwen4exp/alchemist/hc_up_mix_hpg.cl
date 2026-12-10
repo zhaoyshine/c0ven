@@ -8,6 +8,9 @@
 #if Q_HC_LR != 320
 #error "hc_up_mix_hpg reads a row's 320 values at 0, 128 and 256"
 #endif
+
+// W is read with block reads, where lane i of a 16-lane sub-group holds p[16 j + i] (builtins.h); the row's bf16 values
+// are read the same way out of local memory, so the 16-value groups pair up.
 // A work-group's sub-groups write 32 values of x, 32 / sub-groups each: a value's 4 streams in stream order, then
 // hc_mix's sum. Also bf16 into xb (rows Q_EMBD apart) and as a8 into xa (rows Q_EMBD + Q_EMBD / 8 bytes apart).
 // Groups (Q_EMBD / 32), 256.

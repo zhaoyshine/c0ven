@@ -80,6 +80,7 @@ static inline void bf16_row_accum(__global const ushort *wrow, __global const us
 }
 
 // A row a work-group: the sums of the ksplit K slices add in slice order through local memory. Groups N, 16 ksplit.
+// A step's rows fit one pass: ntok <= STEP_MAX_ROWS (16).
 REQD_SG __kernel void mv_bf16_ks_hpg(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                      __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                      float scale, uint post_rows, uint ksplit, __global ushort *yb) {
@@ -107,7 +108,7 @@ REQD_SG __kernel void mv_bf16_ks_hpg(__global const ushort *W, uint N, uint K, u
 }
 
 // Two rows a sub-group, a whole K a lane: for the many rows that make a work-group a row's slice count too low. Groups
-// ceil(N / (2 * sub-groups)), 16.
+// ceil(N / (2 * sub-groups)), 16, four sub-groups a work-group.
 REQD_SG __kernel void mv_bf16_hpg(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                   __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                   float scale, uint post_rows, __global ushort *yb) {
