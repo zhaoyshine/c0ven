@@ -2,6 +2,9 @@
 
 #include <algorithm>
 
+#include "models/qwen4exp/alchemist/pref.h"
+#include "models/qwen4exp/alchemist/swap_tuning.h"
+
 namespace engine {
 
 namespace {
@@ -53,6 +56,7 @@ void SwapCadence::round(double ms) {
 }
 
 bool SwapCadence::due(uint32_t writers) const {
+  if (alchemist_pref_on()) return alchemist::swap_cadence_due(writers, plans_, round_ms_, missed_ms_, fitted_);
   const uint32_t least = writers > 1 ? kMaxPlans : kMinPlans;
   if (round_ms_ <= 0 || !fitted_) return plans_ >= least;
   return plans_ >= kMaxPlans || (plans_ >= least && missed_ms_ >= round_ms_);

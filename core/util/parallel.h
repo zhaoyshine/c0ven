@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include "util/alchemist/spin_pool.h"
+
 namespace engine {
 
 class Pool {
@@ -23,9 +25,15 @@ class Pool {
 
   // Calls f(i) for every i in [0, n), spread over the workers and the caller; returns when all are done.
   void run(uint64_t n, const std::function<void(uint64_t)> &f);
-  unsigned size() const { return (unsigned)threads_.size() + 1; }
+  unsigned size() const {
+    if (spin_) return spin_->size();
+    return (unsigned)threads_.size() + 1;
+  }
   // How many times run has been called. For the thread that calls run, between runs.
-  uint64_t runs_started() const { return generation_; }
+  uint64_t runs_started() const {
+    if (spin_) return spin_->runs_started();
+    return generation_;
+  }
 
  private:
   // next and done on lines of their own: every thread takes from next for each index, and the caller polls done.
@@ -38,6 +46,8 @@ class Pool {
   void work(int cpu);
   static void drain(Job &job);
 
+  // The hot pool's workers under ALCHEMIST_PREF_ON, in place of threads_; null leaves the pool as it is.
+  std::unique_ptr<alchemist::SpinPool> spin_;
   std::vector<std::thread> threads_;
   std::mutex mu_;
   std::condition_variable cv_;

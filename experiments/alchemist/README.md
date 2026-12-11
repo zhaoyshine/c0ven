@@ -145,6 +145,16 @@
 
 路径：main-alchemist 的 `kernels/models/qwen4exp/dflash.cl`（本分支无实验）。文件名：`dflash.cl`。方法或行数：`df_attn`（第 162 行）；`for (i = sg; i < m; i += nsg)`，每子组算一个 cell，`intel_sub_group_block_read8` 读 kv，`sub_group_reduce_add` 归约。优化前行为：每个工作项算 `DF_PAIRS / 2` 个 cell 的分数，无子组归约。优化后行为：每子组一个 cell，子组内点积后归约。优化前耗时：未测。优化后耗时：未测。
 
+## 已接线
+
+**热池自旋等待**
+
+路径：`experiments/alchemist/spin-pool/`。文件名：`core/util/alchemist/spin_pool.h`；`core/tests/alchemist/spin_pool_test.cpp`。方法或行数：`SpinPool`（`spin_pool.h:23`）的 `kSpinUs`（`spin_pool.h:47`）；`Pool` 的开关分支在 `core/util/parallel.cpp:40-47`、`parallel.cpp:90-107`。优化前行为：`Pool::run` 每次 `make_shared<Job>`、加锁换 `job_`、`notify_all`，worker 算完回 `cv_.wait`。优化后行为：绑核的 `Model::pool_` 改由 `SpinPool` 承接，worker 先自旋 500 µs 等下一代，run 不分配、不唤醒仍在自旋的 worker，输出与 `runs_started()` 与上游一致。自旋要求每个 worker 有自己的一核：`cpu_threads` 默认 16 在 12 核上建 15 个 worker，热池仍睡眠，启动时打印一行说明。优化前耗时：48 次 run（每次 12 个 5.8 µs 的任务）间隔 100 µs 时每次 run 17.3–18.4 µs。优化后耗时：同一模式 6.1–6.3 µs（2.8x），间隔 500 µs 以内成立，600 µs 起与上游同档；层间隔未测，端到端 tok/s 未测。
+
+**交换降频与交换池单线程**
+
+路径：`experiments/alchemist/cpu-swap-vram/`。文件名：`bench.py`、`start.sh`。方法或行数：`swap_cadence_due`（`core/models/qwen4exp/alchemist/swap_tuning.h:12`）的 `kSwapMinPlans` 16、`kSwapMaxPlans` 32；`swap_pool_`（`core/models/qwen4exp/swap.cpp:230`）1 个 worker。优化前行为：单写者每 4 个 plan 一轮，至多每 16 个；交换池 3 个 worker。优化后行为：每 16 个 plan 一轮，至多每 32 个；交换池 1 个 worker。优化前耗时：生产构建 512 token decode 45.41 tok/s（6 次，40.98–48.15）。优化后耗时：58.14 tok/s（6 次，53.00–61.96）；profiler 构建 `swap.round` 2.23 → 0.55 ms/步，交换轮数 386 → 103。
+
 ## 已确认待实施
 
 无。

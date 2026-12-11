@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/pref.h"
+#include "models/qwen4exp/alchemist/swap_tuning.h"
 #include "models/qwen4exp/model_impl.h"
 
 namespace engine::qwen4exp {
@@ -225,7 +227,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
     swap_buf_bytes_ = (uint64_t)std::max<size_t>(64, most) * max_w * slot_max;
     swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(swap_buf_bytes_));
   }
-  if (!swap_pool_) swap_pool_ = std::make_unique<Pool>(3);
+  if (!swap_pool_) swap_pool_ = std::make_unique<Pool>(alchemist_pref_on() ? alchemist::kSwapPoolWorkers : 3u);
   // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a
   // list costs a bind per copy to record and an unbind to free (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
   // Swaps leave the staging's pieces where they are.
