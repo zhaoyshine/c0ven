@@ -1,4 +1,5 @@
 # qwen4exp's kernel modules (ADR-0024 item 3), named qwen4exp*.
+set(ENGINE_MODEL_HEADER_FAMILY qwen-family)
 
 # The modules that route experts: one for each count a file can have, which core/models/qwen4exp/shape.cpp picks from
 # (ADR-0063). The draft layer's checkpoint always has 512.

@@ -4,9 +4,10 @@
 #ifndef QWEN4EXP_LAYOUT_H
 #define QWEN4EXP_LAYOUT_H
 
+#include "qwen-family/mtp_rows.h"
 #include "step.h"
 #include "types.h"
-#include "yarn.h"
+#include "qwen-family/rope_scaling.h"
 
 // The kernels see the sizes in kernel_sizes.h. Model code in the core does not, and reads them from Shape (ADR-0064).
 #ifdef __OPENCL_C_VERSION__
@@ -26,11 +27,6 @@
 
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
-
-// MTP's source row for each of the step's 16 rows, stored in StepPlan::pad and pad2[0].
-SHARED_FN u64 q_mtp_pack_row(u32 row, u32 source) { return (u64)source << (4 * row); }
-SHARED_FN u32 q_mtp_source(u32 low, u32 high, u32 row) { return ((row < 8 ? low : high) >> (4 * (row % 8))) & 15; }
-SHARED_ASSERT(STEP_MAX_ROWS <= 16, "the MTP row map holds 16 rows");
 
 // The DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"): Qwen3-shaped layers that read the main
 // model's hidden states at five layers. Its norms take no +1.

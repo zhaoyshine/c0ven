@@ -16,6 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS
+from engine.gguf_files import shard_identity, shard_paths
 
 GIB = 2**30
 MIB = 2**20
@@ -116,6 +117,14 @@ class ModelMemory:
     """Per-card prompt staging per uncached expert when groups differ; empty: all hold `staging_per_uncached`."""
     page_classes: int = 0
     """KV page pool classes (1 or 2 for grouped layouts); 0: equal to `cards`."""
+    min_context: int = 1
+    """The shortest supported context, in tokens."""
+    context_multiple: int = 1
+    """The required context alignment, in tokens."""
+    max_slots: int | None = None
+    """The maximum supported slot count, if the model limits it."""
+    host_kv_only_if_streamed: bool = False
+    """Charge main KV host backing only when the pool exceeds the native resident allocation."""
 
     def __post_init__(self) -> None:
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -439,13 +448,13 @@ class MemoryPlan:
 
 def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
     """Where the core's working memory per card is kept between starts, in `ENGINE_CACHE_DIR`: a file for
-    each model file, engine version, and set of options that changes what the core allocates before its experts.
-    `more` names the rest of those options (the draft layer, the vision encoder, ...)."""
-    st = model.stat()
+    each model's shard identities, engine version, and set of options that changes what the core allocates before its
+    experts. `more` names the rest of those options (the draft layer, the vision encoder, ...).
+    Raise OSError if a shard or VERSION is missing or inaccessible."""
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     key = "\n".join(
         (
-            f"{model.resolve()} {st.st_size} {st.st_mtime_ns}",
+            shard_identity(shard_paths(model)),
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",
@@ -563,7 +572,7 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
             break
     context = o.context
     while context > 4096:
-        context //= 2
+        context = context // (2 * m.context_multiple) * m.context_multiple
         if _fits(m, replace(o, context=context, kv_tokens=0), limit):
             fits.append(f"--context {context} (with --slots {o.slots})")
             break
@@ -627,8 +636,14 @@ def _layer_experts(
 def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if o.slots < 1:
         raise PlanError("at least one slot")
+    if m.max_slots is not None and o.slots > m.max_slots:
+        raise PlanError(f"at most {m.max_slots} slots are supported, got {o.slots}")
+    if m.min_context > 1 and o.context < m.min_context:
+        raise PlanError(f"context must be at least {m.min_context} tokens, got {o.context}")
     if not 0 < o.context <= m.max_context:
         raise PlanError(f"context {o.context} outside 1..{m.max_context}")
+    if o.context % m.context_multiple:
+        raise PlanError(f"context must be a multiple of {m.context_multiple} tokens, got {o.context}")
     vram = o.usable_vram
     if vram is None:
         raise PlanError("no card was read and --card-memory is not set")
@@ -670,8 +685,14 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         )
     if 0 < o.kv_tokens < o.context:
         raise PlanError(f"a KV pool of {o.kv_tokens:,} tokens holds no sequence of {o.context:,}")
-    # The host holds every page's K and V (the core's kv_host), and each slot's draft ring.
-    streamed = pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
+    resident_cells = min(o.context, m.resident_cells)
+    host_pages = pages
+    if m.host_kv_only_if_streamed:
+        # The core rounds the pool up to the card count and sizes each slot's resident share in whole pages.
+        pool_pages = -(-pages // m.cards) * m.cards
+        resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
+        host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
+    streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
     checkpoints = o.checkpoints * m.checkpoint_bytes
     on_cards: tuple[tuple[int, ...], ...] = ()
     tiers: Tiers | None = None
@@ -733,7 +754,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         streamed_kv_bytes=streamed,
         checkpoint_bytes=checkpoints,
         pages=pages,
-        kv_resident_cells=min(o.context, m.resident_cells),
+        kv_resident_cells=resident_cells,
         ngram_bytes=m.ngram_bytes,
         card_weights=weights,
         card_free=card_free,

@@ -54,7 +54,8 @@ class ProposalSampler {
 // The target products the loaded graph borrows. Layer numbers are in feature order and live as long as the provider.
 struct DraftInputs {
   bool final_residual_f32 = false, token_embedding = false, output_projection = false;
-  std::span<const uint32_t> layer_mean_bf16{};
+  std::span<const uint32_t> layer_mean_bf16{};             // mean of the output residual streams
+  std::span<const uint32_t> layer_attention_input_bf16{};  // mixed input consumed by each layer's attention
 };
 
 class Drafter {

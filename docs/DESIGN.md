@@ -234,7 +234,7 @@ layers, whose state has a fixed size.
 | --- | --- | --- |
 | Bookkeeping, in Python | Slots, the page table, reference counts, reservations, the checkpoint pool, finding a shared prefix. It handles only integers | `engine/seqstate/` |
 | Layout, one header | A page is 4 cells (`KV_PAGE_CELLS`, `shared/step.h`), one indexer block. Where each cell's K, V and indexer key sit. The kernels and the C++ code include the same header | `core/models/qwen4exp/layout.h` |
-| Bytes, in the core | Applies a plan's page changes, writes each slot's row of the page table to both cards, copies partial pages, saves and restores the fixed state | `core/models/qwen4exp/state.cpp`, `core/api/engine_api.cpp` |
+| Bytes, in the core | Applies a plan's page changes, writes each slot's row of the page table to both cards, copies partial pages, saves and restores the fixed state | `core/models/shared/qwen-family/state.cpp`, `core/api/engine_api.cpp` |
 
 The rules ([ADR-0033](adr/0033-paged-kv-kept-by-python.md)):
 
@@ -271,7 +271,7 @@ The rules ([ADR-0033](adr/0033-paged-kv-kept-by-python.md)):
 A context above the file's `context_length`, 262,144 tokens, rotates K, Q and the indexer's queries and pooled keys by YaRN, with
 `s = context / context_length` ([MODEL_LAYER.md, section 3.3](spec/MODEL_LAYER.md#33-rope-821-832),
 [ADR-0073](adr/0073-past-the-trained-context-the-rotation-is-scaled-by-yarn.md)). The core takes `s` from `max_ctx` and the file at
-load, in `core/models/qwen4exp/yarn.h`, so it is the same for every request on the server. K in the cache is stored
+load, in `shared/qwen-family/rope_scaling.h`, so it is the same for every request on the server. K in the cache is stored
 rotated, and so holds for that `s` only. The draft layers do not scale: they attend over a short window of positions.
 
 ### The indexer on two cards: split by position
@@ -384,7 +384,8 @@ The core fits as many experts per layer on each card as its physical memory allo
 and some free ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 3). It reports the memory it had left for them
 (`engine_info.expert_budget`). The plan's working memory per card, everything outside the weights, the draft layer,
 the sequences' reserve and the experts, is an estimate from the slots, the context, the KV pool and the drafter until a load shows the core's: with `ENGINE_CACHE_DIR` set, the core's
-figure is kept for each model file, version and set of options, and the next start plans with it.
+figure is kept for each model file, version and set of options, and the next start plans with it. Qwen4’s initial
+allowance uses [its own one- and two-card loads](measurements/MEASUREMENTS.md#2026-12-06-qwen4-fit).
 The plan also takes the prompt path's staging from what the experts have, as the core does, and so gives the count the
 core starts from. The core then lends spare KV blocks to the cache, so its final count is higher.
 
@@ -646,16 +647,18 @@ The scheduler gives it confirmed target rows and a proposal budget through the
 [bound drafter interface](adr/0085-the-target-binds-its-drafter.md).
 
 DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
-layer (card to card with peer access, else through host memory). It reads the main model's hidden states after layers 5,
-15, 25, 35 and 45, which each decode step and prompt chunk keep for their rows. A pass first adds the last step's rows
-to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
+layer (card to card with peer access, else through host memory). On Flash-Next it reads the mean residual after
+layers 5, 15, 25, 35 and 45. [Qwen4's drafter](MODEL_FILES.md#qwen4-35b-a3b) reads the normalized attention
+input of the block after each configured layer. Each decode step and prompt chunk keeps the selected rows.
+A pass first adds the last step's rows to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
 positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
 itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
 slot's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
 [ADR-0050](adr/0050-dflash-2-drafts.md)).
 
-The MTP layer is split across the cards as an attention layer is. All its 512 experts sit on the cards, so a draft
-never waits for the CPU, and each further draft is one more pass (`core/models/qwen4exp/mtp.cpp`).
+The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last
+`STEP_MAX_RUN` residual rows of each run between cards. MTP rejects a prompt row outside that tail before
+copying it. All its experts sit on the cards, so a draft never waits for the CPU. Each further draft takes one pass.
 
 ### Swaps
 
@@ -663,7 +666,7 @@ The core counts which experts the requests route to. Between plans it lets the u
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16
 for four): after a plan that ends a prompt, and otherwise once the time the CPU's misses have cost since the last
 round reaches that round's time, at least 4 plans and at most 16 after it
-(`core/models/qwen4exp/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
+(`core/models/shared/qwen-family/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
 round runs; while any slot writes, rounds keep this cadence beside the prompt, and the prompt's routing stays out of
 the counts ([ADR-0074](adr/0074-swap-rounds-beside-a-prompt.md)). A missed layer's cost is a line through the decode steps'
 times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round follows

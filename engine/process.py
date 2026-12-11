@@ -30,13 +30,11 @@ from enum import Enum
 from pathlib import Path
 from typing import TextIO, cast
 
-import gguf
-
 import protocol
 from engine import fit, host
 from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
-from engine.gguf_files import first_shard
+from engine.gguf_files import shard_paths
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
@@ -48,6 +46,7 @@ from engine.memory_plan import (
     write_working,
 )
 from engine.models import ModelSetup
+from engine.models.select import file_family
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -143,13 +142,8 @@ class State(Enum):
 
 
 def architecture(model: Path) -> str:
-    """The GGUF's `general.architecture`, read from the first shard. `model` is any shard."""
-    first = first_shard(model)
-    reader = gguf.GGUFReader(first)
-    field = reader.get_field("general.architecture")
-    if field is None:
-        raise SystemExit(f"{first} has no general.architecture")
-    return str(field.contents())
+    """The model implementation selected by the first shard's architecture and embedding width. `model` is any shard."""
+    return file_family(model)
 
 
 def model_module(arch: str) -> ModelSetup:
@@ -571,8 +565,6 @@ def card_reserve(reported: list[int], limit_gib: float | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=args.log_level, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
-    arch = args.arch or architecture(args.model)  # the front end passes --arch, so the GGUF is read once
-    model = model_module(arch)
     native = args.backend == "native"
     # Only the native backend reads the host and the cards; the mock and the reference plan for the test machine with
     # no host limit.
@@ -589,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
     if len(cards) > abi.MAX_CARDS:
         print(protocol.Error(None, abi.too_many_cards_error(len(cards))).encode(), flush=True)
         return 1
+    arch = args.arch if args.model is None else file_family(args.model, args.arch, args.table_cache)
+    model = model_module(arch)
     used = cards
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
@@ -717,14 +711,21 @@ def write_all(scheduler: Scheduler) -> None:
 
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
-    """The disk tier's subfolder for a load: its files hold the KV and state of this model file, engine version,
-    card layout and context length only."""
+    """The disk tier's subfolder for any shard of a model, engine version, card layout and context length.
+    With no model file, only those engine facts name it. Raise OSError if a model shard cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first = first_shard(model)
-    st = first.stat()
-    key = f"{first.resolve()}|{st.st_size}|{st.st_mtime_ns}|{layout}"
+    first, *rest = shard_paths(model)
+    stamps: list[str] = []
+    for p in (first, *rest):
+        st = p.stat()
+        stamp = f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+        if rest:
+            # A replacement PLE shard can have the old table's size and modification time.
+            stamp += f"|{st.st_ino}|{st.st_ctime_ns}"
+        stamps.append(stamp)
+    key = "|".join([*stamps, layout])
     return f"{first.stem}-{hashlib.blake2b(key.encode(), digest_size=8).hexdigest()}"
 
 
@@ -753,14 +754,15 @@ def report(
     if working is not None and working_core is not None and working_core > 0:
         write_working(working, working_core)
     rows = (
-        fit.card_rows(cards, plan, facts.experts_cached, working_core)
+        fit.card_rows(cards, plan, facts.experts_cached, working_core, experts_floor=facts.experts_floor)
         + fit.host_rows(the_host, plan, facts.host_pinned, fit.rss())
         + fit.cpu_rows(the_host, workers, facts.host_read_bytes_per_s)
         + fit.storage_rows(plan, facts)
         + fit.tier_rows(plan, facts.experts_cached, fit.anon_huge_pages() if plan.tiers is not None else None)
     )
+    comparable = facts.experts_floor if facts.experts_floor is not None else facts.experts_cached
     notes = (
-        fit.card_notes(plan, facts.experts_cached, working_core)
+        fit.card_notes(plan, comparable, working_core)
         + fit.notes(the_host, bool(os.environ.get("ENGINE_UNLOCKED_ARENA")))
         + fit.storage_notes(facts)
     )

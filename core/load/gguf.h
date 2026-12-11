@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -69,9 +70,15 @@ class GgufModel {
   std::map<std::string, GgufTensor> tensors_;
 };
 
-// general.architecture from the header of the file at path (a split file's first shard holds it), read without
-// opening the other shards or the tensor table.
-std::string gguf_architecture(const std::string &path);
+struct GgufIdentity {
+  std::string architecture;
+  std::optional<int64_t> embedding_length;
+};
+
+// Read general.architecture from this shard only. For width_family also read its embedding_length if present;
+// a non-integer is an error. Neither the tensor table nor the other shards are opened.
+GgufIdentity gguf_identity(const std::string &path, const std::string &width_family = {});
+inline std::string gguf_architecture(const std::string &path) { return gguf_identity(path).architecture; }
 
 // Bytes a tensor of this type and element count takes; throws for a type the engine does not read.
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements);

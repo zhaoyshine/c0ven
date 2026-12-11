@@ -21,14 +21,14 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
-#include "models/qwen4exp/dflash_drafter.h"
 #include "models/qwen4exp/groups.h"
 #include "models/qwen4exp/layout.h"
-#include "models/qwen4exp/mrope.h"
-#include "models/qwen4exp/mtp_drafter.h"
 #include "models/qwen4exp/mtp_shape.h"
-#include "models/qwen4exp/ngram.h"
 #include "models/qwen4exp/shape.h"
+#include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/qwen-family/mrope.h"
+#include "models/shared/qwen-family/mtp_drafter.h"
+#include "models/shared/qwen-family/ngram.h"
 #include "quant.h"
 #include "step.h"
 #include "util/parallel.h"
@@ -36,6 +36,13 @@
 #include "ze/ze.h"
 
 namespace engine::qwen4exp {
+
+using qwen_family::DfBlock;
+using qwen_family::DfCandidates;
+using qwen_family::DflashPasses;
+using qwen_family::ImageBlock;
+using qwen_family::MtpPasses;
+using qwen_family::MtpScores;
 
 using engine::Candidate;
 using engine::Image;
@@ -388,7 +395,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<ze::EventPool> events_;
   std::unique_ptr<Pool> pool_;
   std::unique_ptr<CpuExperts> cpu_;
-  std::unique_ptr<Ngram> ngram_;
+  std::unique_ptr<qwen_family::Ngram> ngram_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
   uint32_t ncards_ = 1;
@@ -429,8 +436,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   StepPlan *head_plan_ = nullptr;  // one row: the prompt path's head
   CommitPlan *cplan_ = nullptr;    // a window's commit
   SlotRope *rope_ = nullptr;       // [slot] the decode step's rotation (layout.h)
-  float yarn_fs_ = 1.0f;           // 1 / s past the trained context, else 1 (yarn.h); K in the cache is rotated by it
-  uint32_t yarn_low_ = 0, yarn_high_ = 0;  // the pairs that scale, from the file (yarn.h)
+  float yarn_fs_ = 1.0f;           // 1 / s past the trained context, else 1 (rope_scaling.h); K in the cache is rotated by it
+  uint32_t yarn_low_ = 0, yarn_high_ = 0;  // the pairs that scale, from the file (rope_scaling.h)
   std::vector<std::vector<Image>> images_;        // [slot]
   std::vector<std::vector<ImageBlock>> blocks_;  // [slot] their blocks
   bool commit_pending_ = false;    // the last commit was executed and not yet waited for

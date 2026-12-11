@@ -26,7 +26,7 @@
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/alchemist/split_single.h"
 #include "models/qwen4exp/layout.h"
-#include "models/qwen4exp/split_decode.h"
+#include "models/shared/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
 
@@ -233,7 +233,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
   info_.loader_threads = loader_threads();
-  ngram_ = std::make_unique<Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
+  ngram_ = std::make_unique<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
                                    opt_.ngram_huge_bytes);
   info_.ngram_in_ram = ngram_->in_ram();
   info_.ngram_cache_rows = ngram_->cache_rows();
@@ -319,10 +319,11 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
   if (df_on_)
-    drafter_ = std::make_unique<DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx,
-                                               shape_.vocab, dfc_.targets);
+    drafter_ = std::make_unique<qwen_family::DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots,
+                                                           opt_.max_ctx, shape_.vocab, dfc_.targets);
   else if (mtp_shape_)
-    drafter_ = std::make_unique<MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab);
+    drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
+                                                        opt_.max_ctx, shape_.vocab);
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -991,7 +992,6 @@ void Model::load_card(Card &card) {
   card.ab = fbuf(2 * card.nvh);
   card.gb = fbuf(2 * card.nvh);
   card.u = fbuf(card.nch);
-  card.Sw = upload<float>(card, nullptr, (size_t)card.nvh * shape_.gdn_d * shape_.gdn_d * 4);
   card.o = fbuf(std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key));
   card.Q = fbuf(card.nq * 2 * shape_.att_key);
   card.Kt = fbuf(card.nkv * shape_.att_key);
@@ -1481,7 +1481,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
       L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
+                                 card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
                4 * shape_.gdn_d);
       out_product(Ly.out, p1, l);
     } else {
@@ -1895,7 +1895,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
             },
             []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
       } else {
-        run_split_decode(
+        model_ops::run_split_decode(
             grp.w, gmiss.size(),
             [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->execute_part(part); },
             [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->synchronize_part(part); },

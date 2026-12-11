@@ -1,5 +1,7 @@
 #include "models/qwen4exp/shape.h"
 
+#include "models/qwen4exp/mtp_shape.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -193,6 +195,14 @@ bool experts_built(uint32_t experts) { return experts == kBuiltExperts || expert
 
 std::string expert_module(const std::string &base, uint32_t experts) {
   return experts == kBuiltExperts ? base : base + "_e" + std::to_string(experts);
+}
+
+MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::map<std::string, GgufTensor> &tensors) {
+  return qwen_family::bind_mtp_shape(dir, target, tensors, [](uint32_t n) {
+    if (!experts_built(n))
+      throw std::runtime_error("the MTP router has no kernel module for " + std::to_string(n) + " experts");
+    return expert_module("qwen4exp", n);
+  });
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {

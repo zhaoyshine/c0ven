@@ -9,6 +9,7 @@
 
 #include "api/model.h"
 #include "models/qwen4exp/model.h"
+#include "models/shared/qwen-family/mtp_drafter.h"
 #include "test_util.h"
 
 using engine::image_block_tokens;
@@ -29,8 +30,8 @@ int main() {
 
   // Flash-Next's file: <|image_pad|> 248,056 and <|video_pad|> 248,057.
   const ImageShape q{248056, 248057, f.patch_bytes, f.merge};
-  EXPECT(engine::qwen4exp::kDraftMaxLayer == 3, "the draft layer's default drafts a round");
-  EXPECT(engine::qwen4exp::kDraftMaxCap == 7, "the most drafts a round: a window's rows but one");
+  EXPECT(engine::qwen_family::kDraftMaxLayer == 3, "the draft layer's default drafts a round");
+  EXPECT(engine::qwen_family::kDraftMaxCap == 7, "the most drafts a round: a window's rows but one");
 
   // Flash-Next's image of 32 x 48 patches: 16 x 24 tokens, each 2 x 2 patches of 768 bytes, once a frame.
   EXPECT(image_block_tokens(q, 1, 32, 48) == 384, "an image's tokens");

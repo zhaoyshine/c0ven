@@ -55,7 +55,7 @@ struct Options {
   bool hugetlb_arena = false;
   bool ngram_in_ram = false;                // the whole n-gram table in RAM
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
-  // cache (models/qwen4exp/ngram.h). A multiple of the huge page size; 0: none.
+  // cache (models/shared/qwen-family/ngram.h). A multiple of the huge page size; 0: none.
   uint64_t ngram_huge_bytes = 0;
   // A profile to choose the cached experts by (tools/route_profile.cpp); empty: the first experts of each layer;
   // none: the model's own.

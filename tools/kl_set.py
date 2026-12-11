@@ -46,9 +46,10 @@ def agent_window(tk: Tokenizer, prompts: Path, n: int) -> tuple[list[int], int]:
 
 def build(tk: Tokenizer) -> list[dict[str, Any]]:
     text_dir = ROOT / "reference" / "kl-text"
+    swap = "core/models/shared/qwen-family/swap.cpp"
     agent, first = agent_window(tk, ROOT / "reference" / "prompts.jsonl", N)
     segments = [
-        ("code", "core/models/qwen4exp/swap.cpp", head(tk, ROOT / "core/models/qwen4exp/swap.cpp", N)),
+        ("code", swap, head(tk, ROOT / swap, N)),
         ("docs", "docs/CACHING.md", head(tk, ROOT / "docs/CACHING.md", N)),
         ("english", "reference/kl-text/english.txt", head(tk, text_dir / "english.txt", N)),
         (

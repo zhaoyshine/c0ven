@@ -76,20 +76,16 @@ else()
 endif()
 
 if(NOT ENGINE_PREBUILT_KERNELS)
-  file(GLOB_RECURSE ENGINE_KERNEL_HEADERS CONFIGURE_DEPENDS
-       ${CMAKE_SOURCE_DIR}/kernels/*.h
-       ${CMAKE_SOURCE_DIR}/shared/*.h
-       ${CMAKE_SOURCE_DIR}/core/models/*/kernel_sizes.h
-       ${CMAKE_SOURCE_DIR}/core/models/*/layout.h
-       ${CMAKE_SOURCE_DIR}/core/models/*/vision_sizes.h
-       ${CMAKE_SOURCE_DIR}/core/models/*/yarn.h)
+  file(GLOB ENGINE_KERNEL_HEADERS CONFIGURE_DEPENDS
+       ${CMAKE_SOURCE_DIR}/kernels/include/*.h
+       ${CMAKE_SOURCE_DIR}/kernels/shared/*.h
+       ${CMAKE_SOURCE_DIR}/kernels/quant/*.h
+       ${CMAKE_SOURCE_DIR}/shared/*.h)
 endif()
 
 # engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...])
 # Writes <ip>/<name>.spv once per chip family, <ip>/<name>.bin for each device, and <name>.options: the -cl- options a
-# build from the SPIR-V needs. A variant is another module of the same source with other -D options. Every header under
-# kernels/, shared/ and the model size headers is a dependency, and kernels/include,
-# kernels/shared and shared are on the include path.
+# build from the SPIR-V needs. A model module also depends on its private and family headers.
 function(engine_add_kernel_module name)
   cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS" ${ARGN})
   set(native "-cl-fp32-correctly-rounded-divide-sqrt")
@@ -117,6 +113,22 @@ function(engine_add_kernel_module name)
     return()
   endif()
 
+  set(headers ${ENGINE_KERNEL_HEADERS})
+  if(K_SOURCE MATCHES "^kernels/models/([^/]+)/")
+    set(model ${CMAKE_MATCH_1})
+    file(GLOB_RECURSE private_headers CONFIGURE_DEPENDS
+         ${CMAKE_SOURCE_DIR}/kernels/models/${model}/*.h
+         ${CMAKE_SOURCE_DIR}/core/models/${model}/kernel_sizes.h
+         ${CMAKE_SOURCE_DIR}/core/models/${model}/layout.h
+         ${CMAKE_SOURCE_DIR}/core/models/${model}/vision_sizes.h)
+    list(APPEND headers ${private_headers})
+    if(ENGINE_MODEL_HEADER_FAMILY)
+      file(GLOB family_headers CONFIGURE_DEPENDS
+           ${CMAKE_SOURCE_DIR}/shared/${ENGINE_MODEL_HEADER_FAMILY}/*.h
+           ${CMAKE_SOURCE_DIR}/kernels/shared/${ENGINE_MODEL_HEADER_FAMILY}/*.h)
+      list(APPEND headers ${family_headers})
+    endif()
+  endif()
   list(JOIN K_OPTIONS " " opts)
   file(WRITE ${ENGINE_KERNEL_DIR}/${name}.options "${native}")
   foreach(family ${ENGINE_KERNEL_FAMILIES})
@@ -139,7 +151,7 @@ function(engine_add_kernel_module name)
       COMMAND ${ENGINE_OCLOC} compile -q -spv_only -file ${src} -device ${_spv_dev_${family}}
               -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${CMAKE_SOURCE_DIR}/kernels/include -I${CMAKE_SOURCE_DIR}/kernels/shared -I${CMAKE_SOURCE_DIR}/shared ${dev_opts}"
               -out_dir ${spv_out} -output ${name} -output_no_suffix
-      DEPENDS ${src} ${ENGINE_KERNEL_HEADERS}
+      DEPENDS ${src} ${headers}
       COMMENT "ocloc ${src_rel} -> ${_spv_ip_${family}}/${name}.spv"
       VERBATIM)
   endforeach()

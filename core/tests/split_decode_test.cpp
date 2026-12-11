@@ -3,10 +3,10 @@
 #include <string>
 #include <vector>
 
-#include "models/qwen4exp/split_decode.h"
+#include "models/shared/split_decode.h"
 #include "test_util.h"
 
-using namespace engine::qwen4exp;
+using engine::model_ops::run_split_decode;
 
 namespace {
 

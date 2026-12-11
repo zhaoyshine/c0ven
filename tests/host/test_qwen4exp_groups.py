@@ -11,8 +11,10 @@ from engine import fit, host
 from engine.api.interface import EngineFacts
 from engine.api.mock import MockEngine
 from engine.memory_plan import GIB, plan, working_file
+from engine.models import qwen_family
 from engine.models.qwen4exp.groups import default_group_widths, page_classes_of, parse_group_widths, plan_groups
-from engine.models.qwen4exp.memory import model_memory
+from engine.models.qwen4exp.memory import WORKING_BY_CARDS, model_memory, ple_history_bytes
+from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.scheduler import Scheduler
 from tests.helpers import plan_options
@@ -130,3 +132,19 @@ def test_scheduler_uses_facts_page_classes_for_three_cards() -> None:
     )
     sched = Scheduler(MockEngine(), facts)
     assert sched.state.pool.classes == 2
+
+
+def test_grouped_model_memory_replicates_ple_history_across_groups() -> None:
+    single_ple = qwen_family.model_memory(TABLE, 2, {}, split_of, WORKING_BY_CARDS, widths=(1, 1))
+    replicated_ple = qwen_family.model_memory(
+        TABLE, 2, {}, split_of, WORKING_BY_CARDS, widths=(1, 1), replicate_ple_history=True
+    )
+    ple = ple_history_bytes(TABLE)
+    assert replicated_ple.checkpoint_bytes - single_ple.checkpoint_bytes == ple
+    opts = plan_options(cards=2, context=4096)
+    assert single_ple.card_reserve_of is not None
+    assert replicated_ple.card_reserve_of is not None
+    r_single = single_ple.card_reserve_of(opts)
+    r_rep = replicated_ple.card_reserve_of(opts)
+    assert r_rep[0] == r_single[0]
+    assert r_rep[1] - r_single[1] == ple

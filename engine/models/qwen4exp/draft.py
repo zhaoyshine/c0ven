@@ -1,6 +1,6 @@
 """The drafter's size on each card, from its tensor shapes and the rules the core loads them by.
 
-The MTP layer (core/models/qwen4exp/mtp.cpp, `load_mtp`) keeps its tensors as BF16 files, each listed in the
+The MTP layer (mtp_weights.cpp, `load_mtp`) keeps its tensors as BF16 files, each listed in the
 directory's manifest with its shape; DFlash 2 (dflash.cpp, `load_dflash`) is the published `model.safetensors`, whose
 header lists them (MODEL_FILES.md). The core splits the
 attention and MLP projections over the cards as a main layer's, widens the norms to F32, quantises the MTP layer's

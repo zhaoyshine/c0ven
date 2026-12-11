@@ -75,8 +75,14 @@ WORKING_TOLERANCE = 256 * 2**20
 
 
 def card_rows(
-    cards: list[Card], plan: MemoryPlan, experts_core: int | None = None, working_core: int | None = None
+    cards: list[Card],
+    plan: MemoryPlan,
+    experts_core: int | None = None,
+    working_core: int | None = None,
+    *,
+    experts_floor: int | None = None,
 ) -> list[Row]:
+    """The cards and their load estimates, with the current cache and guaranteed floor when available."""
     rows = [
         Row(
             f"card{i}",
@@ -88,15 +94,18 @@ def card_rows(
         )
         for i, c in enumerate(cards)
     ]
+    comparable = experts_floor if experts_floor is not None else experts_core
     rows.append(
         Row(
             "experts",
-            "experts per layer",
+            "experts per layer (floor)" if experts_floor is not None else "experts per layer",
             "",
             str(plan.experts_per_layer),
-            str(experts_core) if experts_core is not None else "",
+            str(comparable) if comparable is not None else "",
         )
     )
+    if experts_floor is not None and experts_core is not None:
+        rows.append(Row("experts_cached", "experts per layer (cached)", "", "", str(experts_core)))
     rows.append(
         Row(
             "working",
@@ -109,14 +118,14 @@ def card_rows(
     return rows
 
 
-def card_notes(plan: MemoryPlan, experts_core: int, working_core: int | None = None) -> list[str]:
-    """What the core's figures say about the plan's, after the load."""
+def card_notes(plan: MemoryPlan, experts_floor: int, working_core: int | None = None) -> list[str]:
+    """Compare the plan to the load's expert floor (experts per layer) and working memory (bytes per card)."""
     out: list[str] = []
     p = plan.experts_per_layer
-    if abs(experts_core - p) > max(EXPERTS_TOLERANCE_MIN, EXPERTS_TOLERANCE * p):
+    if abs(experts_floor - p) > max(EXPERTS_TOLERANCE_MIN, EXPERTS_TOLERANCE * p):
         out.append(
-            f"the core caches {experts_core} experts a layer and the plan {p}: the plan's figures for the cards, "
-            "and the host memory planned from them, are off by that much"
+            f"the core's expert floor is {experts_floor} per layer and the plan's is {p}: "
+            "the plan's figures for the cards, and the host memory planned from them, are off by that much"
         )
     if working_core is not None and abs(working_core - plan.working_per_card) > WORKING_TOLERANCE:
         out.append(

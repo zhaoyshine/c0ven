@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from frontend.model import Model, load
-from frontend.openai_api import EFFORTS
+from frontend.openai_api import EFFORTS, THINKING_OFF
 from frontend.template import Conversation, Efforts
 from frontend.tokenizer import Detokenizer, encode
 
@@ -63,7 +63,7 @@ def by_id(name: str) -> str:
 def test_template_efforts_map_openai_levels_onto_the_models(model: Model):
     efforts = model.template.efforts
     assert efforts == Efforts(("low", "medium", "xhigh"), integers=False)
-    levels = {level: efforts.nearest(level) for level in EFFORTS if level != "none"}
+    levels = {level: efforts.nearest(level) for level in EFFORTS if level not in THINKING_OFF}
     assert levels == {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
 
 

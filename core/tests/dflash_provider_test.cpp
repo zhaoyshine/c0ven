@@ -2,10 +2,10 @@
 #include <array>
 #include <stdexcept>
 
-#include "models/qwen4exp/dflash_drafter.h"
+#include "models/shared/qwen-family/dflash_drafter.h"
 
 using namespace engine;
-using namespace engine::qwen4exp;
+using namespace engine::qwen_family;
 
 namespace {
 
@@ -89,8 +89,12 @@ int main() {
   DflashDrafter provider(lists, 3, 32, 1024, layers);
   check(provider.proposes_from_history(), "block must accept the anchor after prompt context");
   const auto inputs = provider.inputs();
-  check(inputs.layer_mean_bf16.data() == layers && !inputs.final_residual_f32 &&
+  check(inputs.layer_mean_bf16.data() == layers && inputs.layer_attention_input_bf16.empty() && !inputs.final_residual_f32 &&
         inputs.token_embedding && inputs.output_projection, "wrong target inputs");
+  DflashDrafter mixed(lists, 3, 32, 1024, layers, DfFeature::attention_input);
+  const auto mixed_inputs = mixed.inputs();
+  check(mixed_inputs.layer_attention_input_bf16.data() == layers && mixed_inputs.layer_mean_bf16.empty(),
+        "mixed attention inputs advertised as layer means");
   Picks pick;
   const DraftSequence a{0, 1}, b{1, 1}, z{2, 1};
   const StepIn rows[] = {{0, 0, 5}, {0, 1, 6}, {0, 2, 7}, {0, 3, 8}, {1, 0, 9}, {1, 1, 10}};

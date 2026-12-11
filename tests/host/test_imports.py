@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,3 +47,11 @@ def test_the_engine_outside_models_names_no_model():
 def test_protocol_imports_nothing_of_ours():
     ours = {"engine", "frontend", "tools", "tests"}
     assert {m.split(".")[0] for m in imported_modules(ROOT / "protocol.py")} & ours == set()
+
+
+def test_shared_opencl_headers_do_not_define_kernel_entry_points():
+    headers = [p for name in ("include", "shared") for p in (ROOT / "kernels" / name).rglob("*.h")]
+    assert headers
+    for header in headers:
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", header.read_text(), flags=re.DOTALL)
+        assert not re.search(r"\b(?:__kernel|kernel)\b", source), header.relative_to(ROOT)

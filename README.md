@@ -5,9 +5,9 @@
 
 <p align="center"><a href="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml/badge.svg?branch=main" alt="ci"></a> <a href="VERSION"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Favra-m3%2Fc0ven%2Fmain%2FVERSION&search=%5B0-9.%5D%2B&label=version&color=8b5cf6" alt="version"></a></p>
 
-A fast inference engine for one architecture, [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next),
-designed to run well on Intel Battlemage and Alchemist cards. It runs on one or two cards today, and support for more
-than two is [planned](https://github.com/avra-m3/c0ven/issues/26). It is built for one user running a few threads on one
+An inference engine for [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and
+[Qwen4-35B-A3B](docs/MODEL_FILES.md#qwen4-35b-a3b), designed to run well on Intel Battlemage and Alchemist cards. It runs on one or two
+cards today, and support for more than two is [planned](https://github.com/avra-m3/c0ven/issues/26). It is built for one user running a few threads on one
 machine, and it is fast for that case.
 
 Just like witches, GPUs work better together in a coven. C0ven splits inference between the CPU and one or more Intel
@@ -44,7 +44,7 @@ if you have one, try Strata.
   <img src="docs/images/bench.png" alt="Tokens per second, median of 6 runs, at 4k, 32k and 255k tokens. Two cards, one request, prompt reading: C0ven 2,379, 2,634 and 2,135; Strata 823, 1,561 and 1,114; llama.cpp 358, 357 and about 199. Decode: C0ven 102, 99 and 76; Strata 56, 64 and 42; llama.cpp 17, 14 and about 5.9. One card, prompt reading: C0ven 1,446, 1,496 and 1,102; Strata 1,063, 1,261 and 752; llama.cpp 255, 282 and about 169. Decode: C0ven 49, 53 and 37; Strata 34, 33 and 30; llama.cpp 15, 13 and about 5.8. Two cards, four requests at once, prompt reading: C0ven 1,712, Strata 772, llama.cpp 299. Aggregate rate: C0ven 41, Strata 15, llama.cpp 6.5. vLLM was not run because it does not fit on two cards. llama.cpp at 255k is from two runs" width="800">
 </picture>
 
-[How these were measured](docs/BENCHMARKS.md).
+These figures are for Flash-Next. [How they were measured](docs/BENCHMARKS.md).
 
 ## Features
 
@@ -54,7 +54,7 @@ if you have one, try Strata.
 - Contexts up to 1,048,576 tokens. Past the 262,144 the model was trained on, positions are scaled by YaRN.
 - Gives the cards back on request and takes them again in about 15 s, so llama-swap can run other models on them
   ([Sharing the cards](#sharing-the-cards-with-other-models)).
-- OpenAI and Anthropic APIs, with streaming.
+- OpenAI Chat Completions, OpenAI Responses and Anthropic Messages APIs, with streaming.
 - Output checked against llama.cpp's CPU backend: teacher-forced greedy tokens agree on 98% of positions
   (1,044 of 1,063) for the reference prompts of up to 512 tokens ([record](docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels)).
 

@@ -14,26 +14,49 @@ add_library(engine_core STATIC
   load/gguf.cpp
   load/runs.cpp
   models/open.cpp
+  models/shared/qwen-family/dflash_drafter.cpp
+  models/shared/qwen-family/groups.cpp
+  models/shared/qwen-family/mtp_drafter.cpp
+  models/shared/qwen-family/mtp_shape.cpp
+  models/shared/qwen-family/ngram.cpp
   util/json.cpp
   util/parallel.cpp
   ze/ze.cpp)
-target_include_directories(engine_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared
+add_library(engine_core_build INTERFACE)
+target_include_directories(engine_core_build INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared
                            ${CMAKE_SOURCE_DIR}/include)
-target_include_directories(engine_core SYSTEM PUBLIC ${ENGINE_GGML_INCLUDE_DIR})
+target_include_directories(engine_core_build SYSTEM INTERFACE ${ENGINE_GGML_INCLUDE_DIR})
 target_include_directories(engine_core PRIVATE ${ENGINE_GGML_SRC_DIR})
 # The core links no ggml: each library below links one level's (cmake/ggml.cmake), and the tests the first level's.
-target_link_libraries(engine_core PUBLIC PkgConfig::LEVEL_ZERO Threads::Threads PRIVATE engine_warnings)
-target_compile_definitions(engine_core PUBLIC ENGINE_KERNEL_DIR="${ENGINE_KERNEL_DIR}"
+target_link_libraries(engine_core_build INTERFACE PkgConfig::LEVEL_ZERO Threads::Threads)
+target_link_libraries(engine_core PUBLIC engine_core_build PRIVATE engine_warnings)
+target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="${ENGINE_KERNEL_DIR}"
                            ENGINE_KERNEL_SPIRV_DIR="${ENGINE_KERNEL_SPIRV_DIR}"
                            ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_DIR}")
 # A command list called from a second thread while one is inside it throws (ze/ze.h, List). On in builds without NDEBUG.
 option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command list" OFF)
+
+# The same host methods compile against each model's private class and card layout.
+foreach(model qwen4exp qwen4)
+  add_library(${model}_cache OBJECT
+    models/shared/qwen-family/kv_share.cpp
+    models/shared/qwen-family/mtp_weights.cpp
+    models/shared/qwen-family/state.cpp
+    models/shared/qwen-family/swap.cpp)
+  target_link_libraries(${model}_cache PRIVATE engine_core_build engine_warnings)
+  target_include_directories(${model}_cache PRIVATE models/${model})
+  target_compile_definitions(${model}_cache PRIVATE QWEN_MODEL=${model})
+  target_sources(engine_core PRIVATE $<TARGET_OBJECTS:${model}_cache>)
+endforeach()
 if(ENGINE_CHECK_LISTS)
-  target_compile_definitions(engine_core PRIVATE ENGINE_CHECK_LISTS)
+  foreach(target engine_core qwen4exp_cache qwen4_cache)
+    target_compile_definitions(${target} PRIVATE ENGINE_CHECK_LISTS)
+  endforeach()
 endif()
 
-# Each architecture adds its own sources (ADR-0061); models/open.cpp picks one by the file's general.architecture.
+# Each model adds its own sources; models/open.cpp selects by the GGUF header.
 add_subdirectory(models/qwen4exp)
+add_subdirectory(models/qwen4)
 
 # The multi-row dots copy ggml's AVX2 paths; multirow.cpp checks the CPU before using them.
 set_source_files_properties(cpu/multirow.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")

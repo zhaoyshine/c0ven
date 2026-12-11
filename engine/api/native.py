@@ -490,6 +490,7 @@ class NativeEngine:
             decode_weight=int(info.decode_weight),
             page_classes=int(info.page_classes),
             checkpoint_layout=int(info.checkpoint_layout),
+            experts_floor=int(self._core.read_stats().experts_floor),
         )
 
     def sleep(self) -> None:

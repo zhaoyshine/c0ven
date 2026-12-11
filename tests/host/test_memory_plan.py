@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 from dataclasses import replace
 from pathlib import Path
@@ -346,12 +347,12 @@ DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in ra
 def test_the_working_memory_estimate_is_what_the_core_reported(
     *, cards: int, slots: int, context: int, kv_tokens: int, drafter: str | None, core_gib: float
 ):
-    """The core's figure from a load of each set of options, taken with its reserve at 512 MiB. 0.04 GiB is about 1
-    expert a layer."""
+    """Compare with loads that used a 512 MiB reserve and the file-byte basis for the weights row."""
     model = model_memory(TABLE, cards, DFLASH_SHAPES if drafter == "dflash" else None)
     options = plan_options(cards=cards, slots=slots, context=context, kv_tokens=kv_tokens, draft=drafter is not None)
     planned = plan(model, options).working_per_card - (CORE_RESERVE - MEASURED_RESERVE)
-    assert planned / 2**30 == pytest.approx(core_gib, abs=0.04)
+    weight_delta = {1: -337_633_280, 2: 503_664_640}[cards]
+    assert (planned + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
 
 
 @pytest.mark.parametrize(
@@ -409,6 +410,37 @@ def test_the_working_memory_is_kept_per_model_and_options(tmp_path: Path):
     assert read_working(a) is None
     a.write_text('{"working_per_card": -1}')
     assert read_working(a) is None
+
+
+@pytest.mark.parametrize("shard", [1, 2])
+@pytest.mark.parametrize("replace_file", [True, False])
+def test_working_cache_changes_when_a_shard_changes_with_the_same_size_and_mtime(
+    tmp_path: Path, shard: int, replace_file: bool
+):
+    model = tmp_path / "m-00001-of-00002.gguf"
+    second = tmp_path / "m-00002-of-00002.gguf"
+    for path in (model, second):
+        path.write_bytes(b"x")
+    options = plan_options()
+    previous = working_file(tmp_path, model, options, "draft=None")
+    write_working(previous, 1_700_000_000)
+
+    changed = (model, second)[shard - 1]
+    before = changed.stat()
+    if replace_file:
+        replacement = tmp_path / "replacement.gguf"
+        replacement.write_bytes(b"y")
+        replacement.replace(changed)
+    else:
+        changed.write_bytes(b"y")
+    os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = changed.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert (after.st_ino != before.st_ino) is replace_file
+
+    current = working_file(tmp_path, model, options, "draft=None")
+    assert current != previous
+    assert read_working(current) is None
 
 
 def test_the_arena_in_reserved_huge_pages_leaves_the_host_total():

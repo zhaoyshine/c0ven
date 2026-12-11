@@ -73,6 +73,7 @@ says otherwise.
 | Small vectors (a few KB): wrapper results, hand-made kernel inputs | committed, beside the tests | relative path |
 | The reference prompts and greedy tokens | committed, `reference/` | relative path |
 | The BF16 base dump, `kl-base-bf16.bin` (41 MB) | not in Git; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set) says how to make it and gives its sha256 | `FLASH_REF_DIR` |
+| The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
 | The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/check.py` holds their sha256 | `FLASH_REF_DIR` |
 | The encoder's reference rows | the machine, `$FLASH_REF_DIR/vision` ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | `FLASH_REF_DIR` |
@@ -112,6 +113,16 @@ checkout (A), and stops at the first failure. Both trees are built first. Each r
 ```bash
 python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
 ```
+
+For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model`. The profile runs the shared
+kernel tests, the Qwen4 feature, drafter and `qwen4_kl_test` checks, and the Qwen4 API and encoder edges. It uses
+Qwen4 rows in `matvec_test`, and `--rounding` runs `qwen4_kl_test --ab` against `reference/qwen4-kl-base-bf16.bin`. Set
+`--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR` and `QWEN4_MTP_DIR`. The
+default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5.
+
+Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
+`--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. Leave out
+`--baselines` to run a fresh A arm and neither read nor write stored runs.
 
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
@@ -167,6 +178,9 @@ The prompts are from `reference/messages.jsonl`, each first message tagged with 
 shares a prefix with another. Long and long-two read `$FLASH_REF_DIR/check/long-255k.json` and
 `$FLASH_REF_DIR/check/prompts-2x240k.json`, agent transcripts over this repository whose sha256 the tool holds. A
 scenario whose file is missing does not run, and the check cannot pass.
+
+After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
+scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.
 
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first

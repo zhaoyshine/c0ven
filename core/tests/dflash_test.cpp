@@ -1,4 +1,4 @@
-// The DFlash 2 drafter (core/models/qwen4exp/dflash.cpp) against a float CPU version of the same model, from its
+// The DFlash 2 drafter against a float CPU version of the same model, from its
 // model.safetensors: the main model's features of 2,056 positions (a reference prompt, repeated) as context, then a
 // block of 8 rows, each of which sees the last DF_WINDOW positions. Gate: each row's final hidden state within 2%
 // (relative RMS) of the CPU's; the cards keep activations in bf16. Then two slots' blocks in one pass give each slot
@@ -13,9 +13,16 @@
 
 #include "ggml.h"
 #include "load/gguf.h"
+#ifdef TEST_QWEN4
+#include "models/qwen4/kernel_sizes.h"
+#include "models/qwen4/model.h"
+namespace tested = engine::qwen4;
+#else
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
+namespace tested = engine::qwen4exp;
+#endif
 #include "test_util.h"
 
 using namespace engine;
@@ -47,7 +54,7 @@ float bf16f(uint16_t h) {
 }
 
 std::vector<float> tensor(const std::string &dir, const std::string &name, size_t n) {
-  const std::vector<uint16_t> h = engine::qwen4exp::read_df_tensor(dir, name, n);
+  const std::vector<uint16_t> h = tested::read_df_tensor(dir, name, n);
   std::vector<float> v(n);
   for (size_t i = 0; i < n; i++) v[i] = bf16f(h[i]);
   return v;
@@ -213,7 +220,7 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
   return h;
 }
 
-bool same(const std::vector<qwen4exp::Candidate> &a, const std::vector<qwen4exp::Candidate> &b) {
+bool same(const std::vector<tested::Candidate> &a, const std::vector<tested::Candidate> &b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); i++)
     if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
@@ -224,12 +231,18 @@ bool same(const std::vector<qwen4exp::Candidate> &a, const std::vector<qwen4exp:
 
 int main(int argc, char **argv) {
   if (test::gpus() == 0) return test::no_gpu();
+#ifdef TEST_QWEN4
+  const char *model_file = std::getenv("QWEN4_35B_GGUF"), *dd = std::getenv("QWEN4_DFLASH_DIR");
+  if (!model_file || !dd) return test::skip("set QWEN4_35B_GGUF and QWEN4_DFLASH_DIR");
+  const std::string path = model_file;
+#else
   std::string path = test::model_path();
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
   const char *dd = std::getenv("FLASH_DFLASH_DIR");
+#endif
   const std::string dir = dd ? dd : "/models/dflash";
-  if (!engine::qwen4exp::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
-  const int32_t mask = engine::qwen4exp::read_df_config(dir).mask_token;
+  if (!tested::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
+  const int32_t mask = tested::read_df_config(dir).mask_token;
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
   const uint32_t N = DF_WINDOW + 8, B = 8;
   std::vector<int32_t> toks;
@@ -240,14 +253,14 @@ int main(int argc, char **argv) {
   }
   EXPECT(toks.size() >= 64, "no reference prompt of 64 tokens");
   for (size_t i = toks.size(); i <= N; i++) toks.push_back(toks[i % 64]);
-  qwen4exp::Options opt;
+  tested::Options opt;
   opt.hugetlb_arena = true;
   opt.slots = 2;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 0;
   opt.draft_dir = dir;
-  qwen4exp::Model model(path, opt);
-  EXPECT(model.drafter() && !model.drafter()->inputs().layer_mean_bf16.empty(), "the drafter is not DFlash 2");
+  tested::Model model(path, opt);
+  EXPECT(model.drafter() && model.drafter()->proposes_from_history(), "the drafter is not DFlash 2");
 
   // The prompt in steps of 8 rows, each step's features as the context, for both slots.
   std::vector<std::vector<float>> feat;
@@ -255,9 +268,9 @@ int main(int argc, char **argv) {
     model.reset_slot(s);
     model.df_start(s, 0);
     for (uint32_t i = 0; i < N; i += 8) {
-      std::vector<qwen4exp::StepIn> rows;
+      std::vector<tested::StepIn> rows;
       for (uint32_t k = i; k < i + 8; k++)
-        rows.push_back({s, k, toks[k], k ? toks[k - 1] : qwen4exp::kNoToken, k > 1 ? toks[k - 2] : qwen4exp::kNoToken});
+        rows.push_back({s, k, toks[k], k ? toks[k - 1] : tested::kNoToken, k > 1 ? toks[k - 2] : tested::kNoToken});
       model.step(rows.data(), 8);
       model.df_pass(rows.data(), 8, nullptr, 0);
       for (uint32_t r = 0; s == 0 && r < 8; r++) {
@@ -269,7 +282,7 @@ int main(int argc, char **argv) {
   }
 
   // One block of 8 on slot 0 against the CPU.
-  qwen4exp::DfBlock blk{0, N, toks[N], B};
+  tested::DfBlock blk{0, N, toks[N], B};
   auto alone8 = model.df_pass(nullptr, 0, &blk, 1);
   EXPECT(alone8.size() == 1 && alone8[0].size() == B - 1, "a block of 8 gives 7 drafts' candidates");
   auto hid = model.df_hidden();
@@ -297,9 +310,9 @@ int main(int argc, char **argv) {
   }
 
   // Two slots' blocks of 4 in one pass, against each alone.
-  qwen4exp::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
+  tested::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
   auto a0 = model.df_pass(nullptr, 0, &b0, 1), a1 = model.df_pass(nullptr, 0, &b1, 1);
-  qwen4exp::DfBlock both[2] = {b0, b1};
+  tested::DfBlock both[2] = {b0, b1};
   auto ab = model.df_pass(nullptr, 0, both, 2);
   uint32_t bad = 0;
   for (uint32_t k = 0; k < 3; k++) bad += !same(ab[0][k], a0[0][k]) + !same(ab[1][k], a1[0][k]);

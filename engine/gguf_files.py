@@ -26,3 +26,15 @@ def shard_paths(model: Path) -> tuple[Path, ...]:
         return (model,)
     count = int(m["count"])
     return tuple(model.with_name(f"{m['stem']}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1))
+
+
+def shard_identity(paths: tuple[Path, ...]) -> str:
+    """Resolved paths and file identities of the ordered shards. Raise OSError if metadata is unavailable."""
+    identity: list[str] = []
+    for shard in paths:
+        resolved = shard.resolve()
+        stat = resolved.stat()
+        identity.append(
+            f"{str(resolved)!r} {stat.st_dev} {stat.st_ino} {stat.st_size} {stat.st_mtime_ns} {stat.st_ctime_ns}"
+        )
+    return "\n".join(identity)

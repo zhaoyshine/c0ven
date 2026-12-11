@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import pytest
+
+from tools import check
 from tools.check import (
     QUICK,
+    Client,
     Run,
     against_a,
     apart,
+    draft_acceptance,
     drift,
     far_apart,
     gain,
     past_stored,
     quick_stop,
     reference_body,
+    run_scenario,
     slower,
 )
 
@@ -129,3 +137,135 @@ def test_past_stored_allows_the_scenario_spread_for_drift():
         run("B", {"short": 6.38, "four": 12.0, "mixed": 16.9}),
     ]
     assert past_stored(stored, slow) == ["short"]
+
+
+def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():
+    before = {"layer_drafts": 100, "layer_accepted": 70, "lookup_drafts": 9, "lookup_accepted": 6}
+    after = before | {"layer_drafts": 104, "layer_accepted": 71}
+    snapshots = iter([(200, {"core": before}), (200, {"core": after})])
+    rows: list[dict[str, Any]] = []
+    client = Client(0, run("B", {}), rows.append)
+    with patch.object(client, "get", side_effect=snapshots) as get, patch.object(client, "send") as send:
+        run_scenario("short", client, {"gpqa-1": {"messages": [{"content": "hello"}]}}, ROOT)
+    assert get.call_count == 2
+    send.assert_called_once()
+    assert rows[0]["scenario"] == "short"
+    assert rows[0]["draft_acceptance"] == {
+        "layer": {"verified": 4, "accepted": 1, "rate": 0.25},
+        "lookup": {"verified": 0, "accepted": 0, "rate": None},
+    }
+    assert draft_acceptance(after, before) is None
+    assert draft_acceptance({}, after) is None
+
+
+def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> check.Check:
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(
+        sys, "argv", ["check.py", "--a", str(tmp_path), "--model", "model.gguf", "--out", str(tmp_path / "out"), *args]
+    )
+    with (
+        patch.object(check.Check, "main", autospec=True, return_value=0) as run_check,
+        pytest.raises(SystemExit) as exc,
+    ):
+        check.main()
+    assert exc.value.code == 0
+    return run_check.call_args.args[0]  # type: ignore[reportAny]
+
+
+def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4")
+    with patch.object(runner, "ctest", return_value="passed") as ctest, patch.object(runner, "served"):
+        runner.step2()
+        runner.step5({"same-tokens", "long", "long-two", "one-card"})
+
+    assert [call.args[:2] for call in ctest.call_args_list] == [
+        (
+            "gpu",
+            [
+                "-L",
+                "gpu",
+                "-R",
+                "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
+                "yarn_kernel|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|"
+                "qwen4_kl)_test$",
+            ],
+        ),
+        ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
+        ("edges", ["--no-tests=error", "-R", "^(qwen4_api|qwen4_encoder)_test$"]),
+    ]
+    assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
+
+
+def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path)
+    with patch.object(runner, "ctest", return_value="passed") as ctest, patch.object(runner, "served"):
+        runner.step2()
+        runner.step5({"same-tokens", "long", "long-two", "one-card"})
+
+    assert [call.args[:2] for call in ctest.call_args_list] == [
+        ("gpu", ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]),
+        ("edges", ["-R", "^(api|vision|encoder)_test$"]),
+    ]
+
+
+def test_qwen4_profile_passes_model_and_drafter_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(
+        monkeypatch,
+        tmp_path,
+        "--test-profile",
+        "qwen4",
+        "--qwen4-dflash-dir",
+        "draft-dflash",
+        "--qwen4-mtp-dir",
+        "draft-mtp",
+    )
+    with patch.object(check.subprocess, "run", return_value=check.subprocess.CompletedProcess([], 0)) as spawn:
+        runner.ctest("gpu", ["-L", "gpu"])
+    env = spawn.call_args.kwargs["env"]
+    assert env["ENGINE_EXPECT_GPUS"] == "2"
+    assert env["QWEN4_35B_GGUF"] == str(ROOT / "model.gguf")
+    assert env["QWEN4_DFLASH_DIR"] == str(ROOT / "draft-dflash")
+    assert env["QWEN4_MTP_DIR"] == str(ROOT / "draft-mtp")
+
+
+def test_engine_args_go_to_both_arms_and_separate_their_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--engine-arg=--no-draft", "--engine-arg=--hugepages")
+    default = parse_check(monkeypatch, tmp_path)
+    assert runner.key != default.key
+    assert runner.store is None
+
+    with (
+        patch.object(check.subprocess, "Popen") as spawn,
+        patch.object(check, "client_ready", return_value=None),
+        patch.object(check, "stop_tree"),
+        patch.object(check.time, "sleep"),
+        patch.object(runner, "summary"),
+    ):
+        spawn.return_value.poll.return_value = 1
+        for arm in ("A", "B"):
+            runner.served(arm, "deployed", ())
+    assert spawn.call_count == 2
+    for call in spawn.call_args_list:
+        cmd = call.args[0]
+        assert cmd[-2:] == ["--engine-arg=--no-draft", "--engine-arg=--hugepages"]
+    assert spawn.call_args_list[0].kwargs["cwd"] == tmp_path
+    assert spawn.call_args_list[1].kwargs["cwd"] == ROOT
+
+
+def test_qwen4_profile_runs_qwen4_kl_ab_with_rounding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4", "--rounding")
+    assert runner.args.rounding is True
+    results: list[check.subprocess.CompletedProcess[str]] = [
+        check.subprocess.CompletedProcess[str]([], 0),
+        check.subprocess.CompletedProcess[str]([], 0),
+        check.subprocess.CompletedProcess[str]([], 0, stdout="ab: 0.0\n", stderr=""),
+    ]
+    with patch.object(check.subprocess, "run", side_effect=results) as spawn:
+        step = runner.kl_ab()
+    assert step.verdict == "ab: 0.0"
+    assert [call.args[0][0] for call in spawn.call_args_list] == [
+        str(tmp_path / "build/core/tests/qwen4_kl_test"),
+        str(ROOT / "build/core/tests/qwen4_kl_test"),
+        str(ROOT / "build/core/tests/qwen4_kl_test"),
+    ]
+    assert spawn.call_args_list[0].args[0][2] == str(ROOT / "reference/qwen4-kl-base-bf16.bin")

@@ -397,7 +397,7 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  std::array<DfUpload, PROMPT_MAX_RUNS> uploads;
+  std::array<qwen_family::DfUpload, PROMPT_MAX_RUNS> uploads;
   const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
   for (uint32_t i = 0; i < n; i++) {
     const auto [src, dst, count] = uploads[i];
@@ -458,7 +458,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     d.last = block_key;
     return *d.block_lists.at(d.last);
   };
-  df_execute(C, nctx, nb, ctx_list, block_list);
+  qwen_family::df_execute(C, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
   uint32_t r = 0;  // the head's rows
   for (uint32_t b = 0; b < nblocks; b++) {

@@ -6,10 +6,10 @@
 #include <cstdint>
 #include <vector>
 
-#include "models/qwen4exp/mrope.h"
+#include "models/shared/qwen-family/mrope.h"
 #include "test_util.h"
 
-using engine::qwen4exp::ImageBlock;
+using engine::qwen_family::ImageBlock;
 
 namespace {
 
@@ -40,19 +40,19 @@ void check(const std::vector<Group> &groups) {
   std::vector<ImageBlock> blocks;
   reference(groups, pos, blocks);
   for (uint32_t cell = 0; cell < pos.size(); cell++) {
-    auto p = engine::qwen4exp::mrope_position(blocks, cell);
+    auto p = engine::qwen_family::mrope_position(blocks, cell);
     EXPECT(p == pos[cell], "cell %u: (%u, %u, %u), expected (%u, %u, %u)", cell, p[0], p[1], p[2], pos[cell][0],
            pos[cell][1], pos[cell][2]);
-    const bool in_image = engine::qwen4exp::mrope_image_at(blocks, cell) != nullptr;
+    const bool in_image = engine::qwen_family::mrope_image_at(blocks, cell) != nullptr;
     if (!in_image) {
-      const uint32_t d = engine::qwen4exp::mrope_delta(blocks, cell);
+      const uint32_t d = engine::qwen_family::mrope_delta(blocks, cell);
       EXPECT(cell - d == pos[cell][0], "cell %u: offset %u", cell, d);
     }
   }
   // Cells past the prompt continue as text.
   const uint32_t n = (uint32_t)pos.size();
   const uint32_t next = n ? pos[n - 1][0] + 1 : 0;
-  auto p = engine::qwen4exp::mrope_position(blocks, n);
+  auto p = engine::qwen_family::mrope_position(blocks, n);
   if (blocks.empty() || blocks.back().first + blocks.back().tokens() < n)
     EXPECT(p[0] == next && p[1] == next && p[2] == next, "the cell after the prompt: %u, expected %u", p[0], next);
 }

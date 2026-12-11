@@ -95,8 +95,11 @@ arrays' lengths, not their values. The values above come from two independent so
    in `config.json`) and `B = floor(floor((2^63 - 1) / 248,320) / 2)` = 18,571,544,855,136 (`modeling:1032-1048`);
    the vocab sizes are the 1st to 16th primes above 19,999,999 (`modeling:1062-1068`, `:1090-1095`).
 
-The engine reads the arrays from the file (`core/models/qwen4exp/ngram.cpp`), and `gguf_test` checks the first
-multiplier.
+The [Qwen4 model](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L881-L908)
+uses the same row selection. Its [GGUF](../model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.json) has different head
+vocabularies and offsets, and 128 values per row instead of 160. The Qwen family reader
+(`core/models/shared/qwen-family/ngram.cpp`) reads the arrays and row width from the file. The publisher and
+the row's quantization do not select a different hash.
 
 The bound `B` keeps every product `t x m_j` below 2^63 for any token id below 248,320, so the XOR of products never
 sets the sign bit. That is why transformers' signed 64-bit arithmetic (`torch.remainder` on int64) and llama.cpp's

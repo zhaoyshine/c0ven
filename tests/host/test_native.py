@@ -15,12 +15,15 @@ from pathlib import Path
 import pytest
 
 import protocol
+from engine import fit, host
 from engine.api import abi, native
 from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, SlotSettings
 from engine.api.native import NativeEngine
+from engine.models.qwen4 import setup
+from engine.process import report
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions, every_16k
 from engine.seqstate.disk import MIN_TOKENS, DiskTier
-from tests.helpers import open_config
+from tests.helpers import open_config, plan_options
 
 VOCAB = 1000
 EOS = 2
@@ -603,6 +606,23 @@ def test_the_engines_stats_are_the_cores():
     assert stats.steps == run.core.decode_steps >= 2
     assert stats.up_ns == 1_000_000_000
     assert run.engine.slot_stats(7).steps == 0, "zeros for a slot not admitted"
+
+
+def test_the_fit_report_compares_the_plan_with_the_native_expert_floor(tmp_path: Path):
+    config, plan = setup.open_config(None, plan_options(cards=1, context=4096))
+    floor = plan.experts_per_layer
+    cached = floor + 30
+    core = FakeCore(cards=1)
+    info = core.open(abi.CConfig(slots=1, max_ctx=4096))
+    info.experts_per_layer = cached
+    info.expert_budget[0] = plan.free_per_card
+    core.open = lambda config: info
+    core.read_stats = lambda: abi.CStats(experts_cached=cached, experts_floor=floor)
+    facts = NativeEngine(core=core).open(replace(config, shard_paths=("model.gguf",)))
+    rows, notes = report(host.read(tmp_path, affinity={0}), [], plan, 1, facts)
+    assert not notes
+    assert fit.info(rows)["fit_experts"] == f"-/{floor}/{floor}"
+    assert fit.info(rows)["fit_experts_cached"] == f"-/-/{cached}"
 
 
 def test_the_new_core_counters_reach_the_engines_stats():

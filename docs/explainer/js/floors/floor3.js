@@ -474,7 +474,7 @@ const SHIFT_AT = 12;
 const T3 = { LOCAL: 0.5, FAX_OUT: 0.35, FAX_THINK: 0.9, SWAP: 1.0, ROUND: 0.1 };
 // With reduced motion the narrator's trip is a wait of ZIP, and the player's a wait of SWAP.
 const ZIP = 0.3;
-// The swap rule of the engine (core/models/qwen4exp/swap.cpp), at the scale of eight advisers: a round every 3
+// The swap rule of the engine (core/models/shared/qwen-family/swap.cpp), at the scale of eight advisers: a round every 3
 // questions and one after the letter; counts fade by 0.8 a round; a newcomer replaces the quietest resident only
 // with a count of at least 2 and over 1.5 times theirs plus 1; a round's choice moves in at the next round.
 const ROUND_EVERY = 3, FADE = 0.8, LETTER_WEIGHT = 3;
