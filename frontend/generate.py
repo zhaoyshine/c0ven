@@ -7,6 +7,8 @@ Stop strings are matched in the content as it streams; the first one ends the ou
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -25,6 +27,13 @@ from frontend.tokenizer import Detokenizer, encode, think_end_control
 
 class BadRequest(ValueError):
     """The client's request is wrong: answered with 400."""
+
+
+def _debug(message: str) -> None:
+    """A line on stderr while ALCHEMIST_DEBUG is set: the request's shape and what its output ended as."""
+    value = os.environ.get("ALCHEMIST_DEBUG", "")
+    if value and value != "0":
+        print(f"frontend debug: {message}", file=sys.stderr, flush=True)
 
 
 class Engine(Protocol):
@@ -225,6 +234,9 @@ class _StopStrings:
 async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt) -> AsyncIterator[Piece | End]:
     """The output as pieces, then one End."""
     max_new = budget(engine, prompt, request.max_tokens)
+    s = request.settings
+    run = longest_run = longest_token = 0
+    last_id = None
     detok = Detokenizer(model.tokenizer)
     reasoning_end = think_end_control(model.tokenizer) if prompt.thinking else None
     parser = OutputParser(
@@ -248,6 +260,11 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     cached = reused
                 case protocol.Tokens(ids=ids):
                     generated += len(ids)
+                    for i in ids:
+                        run = run + 1 if i == last_id else 1
+                        last_id = i
+                        if run > longest_run:
+                            longest_run, longest_token = run, i
                     kept = [i for i in ids if i not in model.stop_ids]
                     if reasoning_end is not None and reasoning_end in kept:
                         at = kept.index(reasoning_end)
@@ -293,6 +310,12 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     }[finish]
                     if why is Finish.STOP and parser.calls:
                         why = Finish.TOOL_CALLS
+                    _debug(
+                        f"{len(prompt.ids)} prompt tokens, max_new {max_new}, temperature {s.temperature}, top_k {s.top_k}, "
+                        f"top_p {s.top_p}, penalties {s.penalty_last_n}/{s.penalty_repeat}, seed {s.seed}: {why} after "
+                        f"{generated} tokens, {done.steps} steps, drafts {done.accepted}/{done.drafts}, "
+                        f"longest run {longest_run} of id {longest_token}"
+                    )
                     yield End(
                         why,
                         len(prompt.ids),

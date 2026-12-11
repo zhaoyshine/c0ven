@@ -11,6 +11,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "multirow.h"
+#include "util/alchemist/debug.h"
 
 namespace engine {
 
@@ -262,6 +263,13 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     }
   };
   const uint64_t ngu = (uint64_t)nd * ft;
+  const auto check_finite = [&] {
+    if (!engine::alchemist::debug_on()) return;
+    const float *xl = x + (size_t)(ntok - 1) * x_stride, *yl = y + (size_t)(ntok - 1) * y_stride;
+    uint32_t bad_x = 0, bad_y = 0;
+    for (uint32_t i = 0; i < E; i++) bad_x += !std::isfinite(xl[i]), bad_y += !std::isfinite(yl[i]);
+    engine::alchemist::debug_finite(0, 0, bad_x, E, bad_y, E);
+  };
   if (hr != 0) {
     // One pool job, so the workers wake once: the down tasks come after every gate and up task, and wait for them
     // to finish. The pool hands out tasks in order, so by then each of those is running on some thread.
@@ -275,12 +283,14 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
       while (gu_done.load(std::memory_order_acquire) < ngu) _mm_pause();
       down(task - ngu);
     });
+    check_finite();
     return;
   }
   // n_ff no multiple of h's rows: h whole, after every row's gate and up.
   pool_.run(ngu, gate_up);
   pool_.run(n, [&](uint64_t j) { dq->from_float(hf_.data() + j * F, hq_.data() + j * hq_bytes, F); });
   pool_.run(et, down);
+  check_finite();
 }
 
 }  // namespace engine

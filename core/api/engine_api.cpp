@@ -36,6 +36,7 @@
 #include "api/sampling.h"
 #include "api/swap_cadence.h"
 #include "cpu/features.h"
+#include "util/alchemist/debug.h"
 #include "ze/ze.h"
 
 using engine::Candidate;
@@ -345,6 +346,7 @@ struct engine_ctx {
     Slot &sl = slots[s];
     sl.next = tok;
     sl.generated++;
+    if (engine::alchemist::debug_on()) engine::alchemist::debug_token(s, pos, tok, sl.generated);
     emit({ENGINE_EVENT_TOKEN, s, tok, pos});
     bool stop_tok = false;
     for (uint32_t i = 0; i < sl.settings.n_stop && i < ENGINE_MAX_STOP; i++) stop_tok |= sl.settings.stop[i] == tok;
@@ -362,6 +364,7 @@ struct engine_ctx {
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
+    engine::alchemist::debug_candidates(s, sl.fed, cand);
     emit_token(s, sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first, sl.fed);
   }
 
@@ -1113,7 +1116,10 @@ struct engine_ctx {
         set_up(work);
         std::vector<std::pair<uint32_t, uint32_t>> drops;
         const uint32_t resident = kv_resident(plan, pages, t_plan, drops);
-        for (auto [s, n] : drops) model->kvs_drop(s, n);
+        for (auto [s, n] : drops) {
+          engine::alchemist::debug_note("kvs_drop slot, pages", s, n);
+          model->kvs_drop(s, n);
+        }
         model->kv_need(kv_in_use(plan, pages), resident);
         apply_pages(pages);
         prompt_pieces(seq, plan);

@@ -25,6 +25,7 @@
 #include "models/qwen4exp/alchemist/mv_maxt1.h"
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/alchemist/split_single.h"
+#include "util/alchemist/debug.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/split_decode.h"
 #include "quant.h"
@@ -1879,14 +1880,103 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
                 const uint32_t nm = J.nmiss;
                 if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
                 if (nm == 0) continue;
+                if (engine::alchemist::debug_on() && J.seq != step) {
+                  engine::alchemist::debug_note("miss record of another step: seq, step, layer", J.seq, step, l);
+                  engine::alchemist::debug_dump_now("a miss record is not this step's");
+                }
                 std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+                for (uint32_t k = 0; k < nm; k++) {
+                  const int32_t id = J.ids[k];
+                  if (engine::alchemist::debug_on() && (id < 0 || (uint32_t)id >= shape_.experts)) {
+                    engine::alchemist::debug_note("miss id outside the experts: layer, id, nmiss", l, (uint32_t)id, nm);
+                    engine::alchemist::debug_dump_now("a miss id lies outside the experts");
+                    continue;
+                  }
+                  jobs.push_back({hl.weights[id], r, J.w[k]});
+                }
               }
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
                 cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
+                if (engine::alchemist::debug_take_bad()) {
+                  static int reports = 0;
+                  if (reports++ < 2) {
+                    const ExpertWeights &w0 = jobs.front().expert;
+                    uint32_t e0 = 0xffffffffu, piece = 0xffffffffu;
+                    for (uint32_t e = 0; e < shape_.experts && e0 == 0xffffffffu; e++)
+                      if (hl.weights[e].gate == w0.gate) e0 = e;
+                    for (uint32_t i = 0; i < hl.pieces.size() && piece == 0xffffffffu; i++)
+                      if (hl.pieces[i] == w0.gate) piece = i;
+                    static uint32_t first_nan_layer = 0xffffffffu;
+                    uint32_t nan_rows = 0;
+                    for (uint32_t r = 0; r < n; r++) {
+                      const float *xr = xs.data() + (size_t)r * E;
+                      uint32_t k = 0;
+                      while (k < E && std::isfinite(xr[k])) k++;
+                      nan_rows += k < E;
+                    }
+                    std::fprintf(stderr, "engine debug: ---- bad CPU misses ----\n");
+                    std::fprintf(stderr,
+                                 "engine debug: layer %u (first with a NaN row: %d), plan step %u, rows %u (%u NaN), jobs "
+                                 "%zu, uncached %zu pieces %zu\n",
+                                 l, first_nan_layer == 0xffffffffu || first_nan_layer == l, step, n, nan_rows,
+                                 jobs.size(), hl.uncached.size(), hl.pieces.size());
+                    first_nan_layer = l;
+                    for (uint32_t r = 0; r < n && r < STEP_MAX_ROWS; r++)
+                      std::fprintf(stderr, "engine debug: row %u slot %u pos %u\n", r, plan_->rows[r].slot,
+                                   plan_->rows[r].pos);
+                    for (uint32_t r = 0; r < n; r++) {
+                      const MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
+                      std::fprintf(stderr, "engine debug: record r%u seq %u (step %u) nmiss %u ids", r, J.seq, step,
+                                   J.nmiss);
+                      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++) std::fprintf(stderr, " %d", J.ids[k]);
+                      std::fprintf(stderr, " w");
+                      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++)
+                        std::fprintf(stderr, " %.6g%s", (double)J.w[k], std::isfinite(J.w[k]) ? "" : "(nan)");
+                      std::fprintf(stderr, "\n");
+                    }
+                    std::fprintf(stderr,
+                                 "engine debug: expert %u piece %d gate %p up %p down %p stage %d slot %d arena %p\n", e0,
+                                 piece == 0xffffffffu ? -1 : (int)piece, (void *)w0.gate, (void *)w0.up, (void *)w0.down,
+                                 e0 < shape_.experts ? hl.stage_of[e0] : -2, e0 < shape_.experts ? hl.slot_of[e0] : -2,
+                                 e0 < shape_.experts ? (void *)hl.arena[e0] : nullptr);
+                    std::fprintf(stderr, "engine debug: x");
+                    for (uint32_t i = 0; i < 8 && i < E; i++)
+                      std::fprintf(stderr, " %.6g", (double)xs[(size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "  y");
+                    for (uint32_t i = 0; i < 8 && i < E; i++)
+                      std::fprintf(stderr, " %.6g",
+                                   (double)cpu_y_[(size_t)l * STEP_MAX_ROWS * E + (size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "\n");
+                    // The same jobs with the router's weight set to 1: a finite result means the weights are fine and
+                    // the record's w was not.
+                    std::vector<float> probe(xs.begin(), xs.begin() + (size_t)n * E), pout((size_t)n * E, 0.0f);
+                    auto one = jobs;
+                    for (auto &j : one) j.w = 1.0f;
+                    cpu_->compute_many(hl.shape, one, n, probe.data(), E, pout.data(), E);
+                    uint32_t pbad = 0;
+                    for (uint32_t i = 0; i < E; i++) pbad += !std::isfinite(pout[(size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "engine debug: with w=1: %u of %u sums not finite; swap_next %zu evict_next %zu "
+                                         "copies_dirty %d swap_busy %d move_bg %d kv %u/%u/%u ring %u\n",
+                                 pbad, E, swap_next_.size(), evict_next_.size(), (int)copies_dirty_, swap_busy_.load(),
+                                 (int)move_bg_.joinable(), kv_want_, kv_own_, kv_mapped_, ring_mapped_);
+                    // The layer's hc partials are host memory both cards write and the combine reads: NaN in them is the
+                    // exchange's, not the attention's.
+                    for (int half = 0; half < 2; half++) {
+                      const float *hp = (half ? ex2_ : ex1_) + (size_t)l * (size_t)page_classes_ * STEP_MAX_ROWS * E;
+                      uint32_t bad = 0;
+                      for (size_t i = 0; i < (size_t)n * E; i++) bad += !std::isfinite(hp[i]);
+                      std::fprintf(stderr, "engine debug: hc partials %s at layer %u: %u of %zu not finite; first %g %g %g\n",
+                                   half ? "ex2" : "ex1", l, bad, (size_t)n * E, (double)hp[0], (double)hp[1],
+                                   (double)hp[2]);
+                    }
+                    engine::alchemist::debug_bytes("gate", w0.gate, 48);
+                    engine::alchemist::debug_bytes("down", w0.down, 48);
+                  }
+                  engine::alchemist::debug_dump_now("a CPU expert input or sum is not finite");
+                }
               }
             },
             [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
@@ -1917,14 +2007,103 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
                 const uint32_t nm = J.nmiss;
                 if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
                 if (nm == 0) continue;
+                if (engine::alchemist::debug_on() && J.seq != step) {
+                  engine::alchemist::debug_note("miss record of another step: seq, step, layer", J.seq, step, l);
+                  engine::alchemist::debug_dump_now("a miss record is not this step's");
+                }
                 std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+                for (uint32_t k = 0; k < nm; k++) {
+                  const int32_t id = J.ids[k];
+                  if (engine::alchemist::debug_on() && (id < 0 || (uint32_t)id >= shape_.experts)) {
+                    engine::alchemist::debug_note("miss id outside the experts: layer, id, nmiss", l, (uint32_t)id, nm);
+                    engine::alchemist::debug_dump_now("a miss id lies outside the experts");
+                    continue;
+                  }
+                  jobs.push_back({hl.weights[id], r, J.w[k]});
+                }
               }
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
                 cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
+                if (engine::alchemist::debug_take_bad()) {
+                  static int reports = 0;
+                  if (reports++ < 2) {
+                    const ExpertWeights &w0 = jobs.front().expert;
+                    uint32_t e0 = 0xffffffffu, piece = 0xffffffffu;
+                    for (uint32_t e = 0; e < shape_.experts && e0 == 0xffffffffu; e++)
+                      if (hl.weights[e].gate == w0.gate) e0 = e;
+                    for (uint32_t i = 0; i < hl.pieces.size() && piece == 0xffffffffu; i++)
+                      if (hl.pieces[i] == w0.gate) piece = i;
+                    static uint32_t first_nan_layer = 0xffffffffu;
+                    uint32_t nan_rows = 0;
+                    for (uint32_t r = 0; r < n; r++) {
+                      const float *xr = xs.data() + (size_t)r * E;
+                      uint32_t k = 0;
+                      while (k < E && std::isfinite(xr[k])) k++;
+                      nan_rows += k < E;
+                    }
+                    std::fprintf(stderr, "engine debug: ---- bad CPU misses ----\n");
+                    std::fprintf(stderr,
+                                 "engine debug: layer %u (first with a NaN row: %d), plan step %u, rows %u (%u NaN), jobs "
+                                 "%zu, uncached %zu pieces %zu\n",
+                                 l, first_nan_layer == 0xffffffffu || first_nan_layer == l, step, n, nan_rows,
+                                 jobs.size(), hl.uncached.size(), hl.pieces.size());
+                    first_nan_layer = l;
+                    for (uint32_t r = 0; r < n && r < STEP_MAX_ROWS; r++)
+                      std::fprintf(stderr, "engine debug: row %u slot %u pos %u\n", r, plan_->rows[r].slot,
+                                   plan_->rows[r].pos);
+                    for (uint32_t r = 0; r < n; r++) {
+                      const MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
+                      std::fprintf(stderr, "engine debug: record r%u seq %u (step %u) nmiss %u ids", r, J.seq, step,
+                                   J.nmiss);
+                      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++) std::fprintf(stderr, " %d", J.ids[k]);
+                      std::fprintf(stderr, " w");
+                      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++)
+                        std::fprintf(stderr, " %.6g%s", (double)J.w[k], std::isfinite(J.w[k]) ? "" : "(nan)");
+                      std::fprintf(stderr, "\n");
+                    }
+                    std::fprintf(stderr,
+                                 "engine debug: expert %u piece %d gate %p up %p down %p stage %d slot %d arena %p\n", e0,
+                                 piece == 0xffffffffu ? -1 : (int)piece, (void *)w0.gate, (void *)w0.up, (void *)w0.down,
+                                 e0 < shape_.experts ? hl.stage_of[e0] : -2, e0 < shape_.experts ? hl.slot_of[e0] : -2,
+                                 e0 < shape_.experts ? (void *)hl.arena[e0] : nullptr);
+                    std::fprintf(stderr, "engine debug: x");
+                    for (uint32_t i = 0; i < 8 && i < E; i++)
+                      std::fprintf(stderr, " %.6g", (double)xs[(size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "  y");
+                    for (uint32_t i = 0; i < 8 && i < E; i++)
+                      std::fprintf(stderr, " %.6g",
+                                   (double)cpu_y_[(size_t)l * STEP_MAX_ROWS * E + (size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "\n");
+                    // The same jobs with the router's weight set to 1: a finite result means the weights are fine and
+                    // the record's w was not.
+                    std::vector<float> probe(xs.begin(), xs.begin() + (size_t)n * E), pout((size_t)n * E, 0.0f);
+                    auto one = jobs;
+                    for (auto &j : one) j.w = 1.0f;
+                    cpu_->compute_many(hl.shape, one, n, probe.data(), E, pout.data(), E);
+                    uint32_t pbad = 0;
+                    for (uint32_t i = 0; i < E; i++) pbad += !std::isfinite(pout[(size_t)(n - 1) * E + i]);
+                    std::fprintf(stderr, "engine debug: with w=1: %u of %u sums not finite; swap_next %zu evict_next %zu "
+                                         "copies_dirty %d swap_busy %d move_bg %d kv %u/%u/%u ring %u\n",
+                                 pbad, E, swap_next_.size(), evict_next_.size(), (int)copies_dirty_, swap_busy_.load(),
+                                 (int)move_bg_.joinable(), kv_want_, kv_own_, kv_mapped_, ring_mapped_);
+                    // The layer's hc partials are host memory both cards write and the combine reads: NaN in them is the
+                    // exchange's, not the attention's.
+                    for (int half = 0; half < 2; half++) {
+                      const float *hp = (half ? ex2_ : ex1_) + (size_t)l * (size_t)page_classes_ * STEP_MAX_ROWS * E;
+                      uint32_t bad = 0;
+                      for (size_t i = 0; i < (size_t)n * E; i++) bad += !std::isfinite(hp[i]);
+                      std::fprintf(stderr, "engine debug: hc partials %s at layer %u: %u of %zu not finite; first %g %g %g\n",
+                                   half ? "ex2" : "ex1", l, bad, (size_t)n * E, (double)hp[0], (double)hp[1],
+                                   (double)hp[2]);
+                    }
+                    engine::alchemist::debug_bytes("gate", w0.gate, 48);
+                    engine::alchemist::debug_bytes("down", w0.down, 48);
+                  }
+                  engine::alchemist::debug_dump_now("a CPU expert input or sum is not finite");
+                }
               }
             },
             [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
