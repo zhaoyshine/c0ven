@@ -1,8 +1,8 @@
-# 热池自旋等待（待确认优化）
+# 热池自旋等待
 
-路径：`experiments/alchemist/spin-pool/`。文件名：`core/util/alchemist/spin_pool.h`、`core/tests/alchemist/spin_pool_test.cpp`。方法或行数：`SpinPool`（`spin_pool.h:28`）的 `kSpinUs`（`spin_pool.h:47`）；`Pool` 的开关分支在 `core/util/parallel.cpp:40-47`、`parallel.cpp:87-105`。
+路径：`experiments/alchemist/spin-pool/`。文件名：`core/util/alchemist/spin_pool.h`、`core/tests/alchemist/spin_pool_test.cpp`。方法或行数：`SpinPool`（`spin_pool.h:23`）的 `kSpinUs`（`spin_pool.h:47`）；`Pool` 的开关分支在 `core/util/parallel.cpp:40-47`、`parallel.cpp:90-107`。
 
-优化前行为：`Pool::run` 每次 `make_shared<Job>`、加锁换 `job_`、`notify_all`，worker 算完回 `cv_.wait`；`Model::pool_`（`core/models/qwen4exp/model.cpp:232`）每层一次 run。优化后行为：绑核的热池改由 `SpinPool` 承接，worker 先自旋 500 µs 等下一代，run 走一个 `generation` 加一个下标计数，不分配、不唤醒仍在自旋的 worker。输出与 `runs_started()` 与上游一致，异常在池停止调用 f 之后抛给调用者（`spin_pool_test.cpp` 断言）。
+优化前行为：`Pool::run` 每次 `make_shared<Job>`、加锁换 `job_`、`notify_all`，worker 算完回 `cv_.wait`；`Model::pool_`（`core/models/qwen4exp/model.cpp:233`）每层一次 run。优化后行为：绑核的热池改由 `SpinPool` 承接，worker 先自旋 500 µs 等下一代，run 走一个 `generation` 加一个下标计数，不分配、不唤醒仍在自旋的 worker。输出与 `runs_started()` 与上游一致，异常在池停止调用 f 之后抛给调用者（`spin_pool_test.cpp` 断言）。自旋要每个 worker 有自己的一核：`cpu_threads` 默认 16 在 12 核上建 15 个 worker，热池仍睡眠，`Pool` 启动时打印一行说明。
 
 优化前耗时：48 次 run、每次 12 个约 5.8 µs 的任务，两次 run 间隔 100 µs 时每次 run 的交接与唤醒 17.3–18.4 µs。优化后耗时：同一模式 6.1–6.3 µs（2.8x）；间隔到 500 µs 仍是 6.4 µs，600 µs 起 worker 入睡，回到 16.4 µs，与上游同档。
 

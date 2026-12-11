@@ -36,6 +36,10 @@ int main() {
   EXPECT(swap_cadence_due(1, 16, 1.0, 1e9, true), "costly misses at the least gap");
   EXPECT(!swap_cadence_due(1, 15, 1.0, 1e9, true), "before the least gap");
 
+  EXPECT(engine::alchemist::kSwapMinPlans == 16, "one writer waits 16 plans");
+  EXPECT(engine::alchemist::kSwapMaxPlans == 32, "a round comes every 32 plans at the most");
+  EXPECT(engine::alchemist::kSwapPoolWorkers == 1, "the swap pool fills a round on one worker");
+
   if (engine::alchemist_pref_on()) {
     SwapCadence c;
     EXPECT(plans_until_due(c, 1, 10) == 16, "the fork's least gap");

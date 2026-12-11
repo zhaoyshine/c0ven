@@ -143,7 +143,7 @@ void measure_gap(int gap, const std::vector<int> &cpus, bool on) {
                                    "so it is not spinning",
            hot_us, spin_us);
   } else {
-    EXPECT(hot_us * 1.3 > spin_us, "with the switch off the engine's pool paid %.1f us a run, under the %.1f us of "
+    EXPECT(hot_us > spin_us * 1.3, "with the switch off the engine's pool paid %.1f us a run, not 1.3x the %.1f us of "
                                    "the spin pool, so it is spinning",
            hot_us, spin_us);
   }

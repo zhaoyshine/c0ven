@@ -81,6 +81,9 @@ set_tests_properties(swap_tuning_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=
 add_test(NAME swap_tuning_on_test COMMAND swap_tuning_test)
 set_tests_properties(swap_tuning_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
   ENVIRONMENT "ALCHEMIST_PREF_ON=1")
+# The same cases as swap_cadence_test, at the fork's gaps of 16 and 32 plans.
+engine_test(swap_cadence_on_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/swap_cadence_test.cpp)
+set_tests_properties(swap_cadence_on_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(dflash_drafts_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_test.cpp)
 set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(topk_test GPU SOURCES topk_test.cpp)
@@ -131,3 +134,12 @@ add_test(NAME dflash_drafts_perf_test COMMAND dflash_drafts_perf_test /models/Qw
 set_tests_properties(dflash_drafts_perf_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800
   ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
 add_dependencies(dflash_drafts_perf_test ${kernels})
+
+# The switch's cadence on the cards, against the switch off: four servers, two a side. The two sides compare on one
+# machine, so the arena's pages, reserved or not, weigh on both alike: no failure on a machine without them.
+add_executable(cpu_miss_perf_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/cpu_miss_perf_test.c)
+target_link_libraries(cpu_miss_perf_test PRIVATE engine)
+target_include_directories(cpu_miss_perf_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME cpu_miss_perf_test COMMAND cpu_miss_perf_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(cpu_miss_perf_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800 RUN_SERIAL TRUE)
+add_dependencies(cpu_miss_perf_test ${kernels})
