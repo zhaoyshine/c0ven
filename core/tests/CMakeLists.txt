@@ -30,6 +30,7 @@ engine_test(draft_gate_test SOURCES draft_gate_test.cpp)
 engine_test(lookup_test SOURCES lookup_test.cpp)
 engine_test(json_test SOURCES json_test.cpp)
 engine_test(swap_cadence_test SOURCES swap_cadence_test.cpp)
+set_tests_properties(swap_cadence_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=0")
 engine_test(open_model_test SOURCES open_model_test.cpp)
 engine_test(shape_test SOURCES shape_test.cpp)
 engine_test(mtp_shape_test SOURCES mtp_shape_test.cpp ARGS ${CMAKE_SOURCE_DIR}/docs/model/mtp-manifest.json)
@@ -74,6 +75,12 @@ set_tests_properties(spin_pool_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=0"
 add_test(NAME spin_pool_on_test COMMAND spin_pool_test)
 set_tests_properties(spin_pool_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
   ENVIRONMENT "ALCHEMIST_PREF_ON=1" RUN_SERIAL TRUE)
+# The fork's swap cadence (swap_tuning.h): the same test runs with the switch on and off.
+engine_test(swap_tuning_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/swap_tuning_test.cpp)
+set_tests_properties(swap_tuning_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=0")
+add_test(NAME swap_tuning_on_test COMMAND swap_tuning_test)
+set_tests_properties(swap_tuning_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(dflash_drafts_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_test.cpp)
 set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(topk_test GPU SOURCES topk_test.cpp)
