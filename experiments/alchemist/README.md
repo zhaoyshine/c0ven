@@ -105,6 +105,10 @@
 
 ## 待确认优化
 
+**热池自旋等待**
+
+路径：`experiments/alchemist/spin-pool/`。文件名：`core/util/alchemist/spin_pool.h`；`core/tests/alchemist/spin_pool_test.cpp`。方法或行数：`SpinPool` 的 `kSpinUs`（`spin_pool.h:47`）；`Pool` 的开关分支在 `core/util/parallel.cpp:40-47`、`parallel.cpp:87-105`。优化前行为：`Pool::run` 每次 `make_shared<Job>`、加锁换 `job_`、`notify_all`，worker 算完回 `cv_.wait`。优化后行为：绑核的 `Model::pool_` 改由 `SpinPool` 承接，worker 先自旋 500 µs 等下一代，run 不分配、不唤醒仍在自旋的 worker，输出与 `runs_started()` 与上游一致。优化前耗时：48 次 run（每次 12 个 5.8 µs 的任务）间隔 100 µs 时每次 run 17.3–18.4 µs。优化后耗时：同一模式 6.1–6.3 µs（2.8x），间隔 500 µs 以内成立，600 µs 起与上游同档；层间隔未测，端到端 tok/s 未测。
+
 **part 提交与 fence 等待串行**
 
 路径：`experiments/alchemist/submit-overlap/`。文件名：`submit_overlap_test.cpp`。方法或行数：`split_decode.h` 先 `synchronize_part(mi)` 再 `execute_part(mi+2)`；提议先提交、后同步。优化前行为：同步 part mi 之后才提交 part mi+2，提交不覆盖执行。优化后行为：先提交 part mi+2，再同步 part mi。优化前耗时：profile（128 token，decode 窗口 18.87 s）`card.submit` 10.88 s（57.6%），477 次 ≥1 ms、均值 22.6 ms；设备空闲 9.99 s（92%），执行内核 73 ms（1%）。优化后耗时：单卡 4 part 合成测试 2400/9600/24000 launches/part 两序比值 0.959/1.000/1.003x，提交合计 20.4–132.6 µs，无 ≥1 ms 提交；合成条件复现不出 13.5–22.6 ms 提交尖峰，重排收益未证实，需真实 decode 实测。

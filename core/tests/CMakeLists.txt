@@ -67,6 +67,13 @@ engine_test(big_tile_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/b
 engine_test(list_shared_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_test.cpp)
 engine_test(list_shared_perf_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/list_shared_perf_test.cpp)
 engine_test(split_single_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/split_single_test.cpp)
+# The hot pool's spin wait is the fork's (ALCHEMIST_PREF_ON): the same test runs with the switch on and off, alone
+# because its wake times are the assertion.
+engine_test(spin_pool_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/spin_pool_test.cpp)
+set_tests_properties(spin_pool_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=0" RUN_SERIAL TRUE)
+add_test(NAME spin_pool_on_test COMMAND spin_pool_test)
+set_tests_properties(spin_pool_on_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1" RUN_SERIAL TRUE)
 engine_test(dflash_drafts_test SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_test.cpp)
 set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
 engine_test(topk_test GPU SOURCES topk_test.cpp)
