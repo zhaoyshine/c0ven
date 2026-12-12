@@ -53,6 +53,14 @@ engine debug: chunk's end slot 0: max |S| over the GDN layers, card 0 20.5447, c
 于是范围从"某一层"收到 **attention 层 7 的 mixer，第 3038 行**：`p_attn_prep` → `p_kv16` → `p_attn_rows` /
 `p_attn_xmx` → `dense(Ly.o, …)` 这一段里的某一个，从有限输入算出 NaN。
 
+这一段里唯一会从有限输入做出 NaN 的地方是 softmax 的归一分母：`p_attn_xmx` 收尾是
+`o16 = convert_half(ov[m] / lr[m] * sigmoid(gate))`（`prompt_attn.cl:143`），`p_attn_rows_merge` 走
+`attn_merge_splits` 的 `acc / sum`（`kernels/shared/attn_merge.h:21`）。一行没有 cell 时两者都是 `0 / 0`，而 `0/0`
+在 fp32 上是**带符号的 NaN**，与日志里的 `first -nan -nan` 一致；`convert_half` 存成 fp16 NaN，`dense(Ly.o, …)`
+把 12 个 head 混到一起，于是整行 2,560 维全坏，再被相邻 GDN 层写进 `S`。
+
+探针已加：命中时打印坏行的 `ncells` 与该行前 8 个 cell。这一行是 `0` 就定案。
+
 `cells` 那一行这次不可用：`P.cells` 装的是全局单元号（`kv_cell(page, pos) = page * KV_PAGE_CELLS + pos % 4`，
 值到百万级），我按 `KV_PAGE_CELLS` 判界，于是 890 万个都算"越界"。已改成按本 chunk 最后一个位置判（`(pos0 + n) / 4`），
 并同时打印越过整个 cache 的个数与最大值。

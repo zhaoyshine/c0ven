@@ -815,7 +815,7 @@ std::vector<Candidate> Model::prompt(uint32_t slot, uint32_t pos0, const int32_t
 // Debug: the buffers the chunk read at one layer, for the chunk whose first exchange was not finite. The 8-bit K and V
 // are host memory, so their scan reads them in place; the indexer's pooled keys, p_kv16's fp16 K and V and the cells are
 // device memory and come back through the card's immediate list. No list is running here.
-void Model::debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T) {
+void Model::debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T, uint32_t row) {
   Card &card = *cards_[c];
   const Layer &Ly = card.layers[l];
   PromptCard &P = *card.pc;
@@ -881,6 +881,19 @@ void Model::debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n
                  "engine debug: layer %u card %u cells: %u of %zu past the chunk's last cell %u, %u past the cache's "
                  "%u, largest %u\n",
                  l, c, ahead, nc, last, past_all, all, most);
+    // The bad row's own count. A row with no cells leaves the attention's softmax sum at zero and p_attn_xmx divides
+    // by it, which is a NaN whole head wide before the output projection spreads it over the row.
+    if (row < T) {
+      uint32_t k = 0;
+      card.up->copy(&k, P.ncells + row, 4);
+      card.up->synchronize();
+      std::vector<uint32_t> row_cells(std::max<uint32_t>(1, std::min<uint32_t>(k, 8)));
+      card.up->copy(row_cells.data(), P.cells + (size_t)row * shape_.idx_cells(), row_cells.size() * 4);
+      card.up->synchronize();
+      std::fprintf(stderr, "engine debug: layer %u card %u row %u: %u cells; first", l, c, row, k);
+      for (uint32_t x : row_cells) std::fprintf(stderr, " %u", x);
+      std::fprintf(stderr, "\n");
+    }
   }
 }
 
@@ -1118,7 +1131,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
       std::fprintf(stderr,
                    "engine debug: chunk's first exchange that is not finite: layer %u %s card %u, row %u dim %u\n", bl,
                    first_e % 2 ? "moe" : "mixer", first_card, first_row, first_dim);
-      debug_chunk_inputs(bl, first_card, runs[0].pos0, n, T);
+      debug_chunk_inputs(bl, first_card, runs[0].pos0, n, T, first_row);
     }
     // Debug: the GDN state at the chunk's end, only when this chunk's candidates are not finite: the readback is 108 MB
     // a chunk, which moves the timing the failure depends on.

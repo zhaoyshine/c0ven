@@ -203,7 +203,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void debug_gdn_state(uint32_t slot, const char *where, bool quiet);
   // Debug: the buffers the chunk read at one layer, for the chunk whose exchange first was not finite: the 8-bit K and V
   // with every Q8_0 block's scale, the indexer's pooled keys, the fp16 K and V p_kv16 made, and the cells chosen.
-  void debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T);
+  void debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T, uint32_t row);
 
   const LoadInfo &info() const override { return info_; }
   const StepStats &last_stats() const override { return stats_; }
