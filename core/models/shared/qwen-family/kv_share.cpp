@@ -8,6 +8,7 @@
 #include <string>
 
 #include "model_impl.h"
+#include "util/alchemist/debug.h"
 
 namespace engine::QWEN_MODEL {
 
@@ -191,6 +192,7 @@ void Model::map_cache(Card &card, uint32_t l, size_t blocks) {
 void Model::grow_kv(uint32_t pages, uint32_t ring) {
   pages = std::min(pages, kv_pages_);
   ring = std::min(ring, kv_res_);
+  engine::alchemist::debug_note("grow_kv pages, ring, own", pages, ring, kv_own_);
   for (auto &card : cards_)
     for (uint32_t x = 0; x < card->kv.size(); x++) {
       Region &r = card->kv[x];
@@ -502,6 +504,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   if (!share_) return;
   kv_want_ = std::min(in_use, kv_pages_);
   ring_want_ = std::min(resident, kv_res_);
+  engine::alchemist::debug_note("kv_need want, own, mapped", kv_want_, kv_own_, kv_mapped_);
   auto backed = [&] { return kv_want_ <= kv_mapped_ && ring_want_ <= ring_mapped_; };
   reap_remap();
   if (!backed()) finish_remap();
@@ -530,6 +533,7 @@ void Model::kv_ahead() {
   if (kv_own_ >= std::min(kv_pages_, kv_want_ + kv_margin_) &&
       (!kv_res_ || ring_own_ >= std::min(kv_res_, ring_want_ + kv_margin_)))
     return;
+  engine::alchemist::debug_note("kv_ahead want, ring want, own", kv_want_, ring_want_, kv_own_);
   if (swap_bg_.joinable()) swap_bg_.join();
   if (!swap_next_.empty()) apply_round();
   plan_evict(std::min(kv_pages_, kv_want_ + 2 * kv_margin_), std::min(kv_res_, ring_want_ + 2 * kv_margin_), true);
@@ -550,9 +554,11 @@ uint32_t Model::experts_cached() const {
 // The queued maps in order, after the last batch: now, or beside the steps on their own thread. Pages leaving the
 // pool are not backed from now; pages joining it once the batch ends.
 void Model::run_vm(bool beside) {
+  if (engine::alchemist::sync_remap()) beside = false;
   finish_remap();
   kv_mapped_ = std::min(kv_mapped_, kv_own_);
   ring_mapped_ = std::min(ring_mapped_, ring_own_);
+  engine::alchemist::debug_note("run_vm ops, beside, own", (uint32_t)vm_ops_.size(), (uint32_t)beside, kv_own_);
   if (vm_ops_.empty()) {
     kv_mapped_ = kv_own_;
     ring_mapped_ = ring_own_;

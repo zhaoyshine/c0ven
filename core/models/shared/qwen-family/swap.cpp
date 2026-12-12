@@ -12,6 +12,7 @@
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/alchemist/swap_tuning.h"
 #include "model_impl.h"
+#include "util/alchemist/debug.h"
 
 namespace engine::QWEN_MODEL {
 
@@ -171,6 +172,7 @@ uint32_t Model::apply_round() {
     // A refill moves staging pieces, so the swaps' moves end first; a round as chosen holds swaps or refills, not
     // both.
     if (!refills.empty() && !moves_.empty()) {
+      engine::alchemist::debug_moves("swap", moves_);
       pool_->run(moves_.size(), [&](uint64_t i) {
         const HostLayer &hl = *host_layers_[moves_[i].l];
         std::memcpy(moves_[i].to, moves_[i].from, 2 * hl.gate_bytes + hl.down_bytes);
@@ -179,6 +181,7 @@ uint32_t Model::apply_round() {
     }
     std::vector<PieceMove> moves;
     for (const SwapPlan *w : refills) refill_maps(*w, moves);
+    engine::alchemist::debug_moves("refill", moves);
     pool_->run(moves.size(), [&](uint64_t i) { std::memcpy(moves[i].to, moves[i].from, moves[i].bytes); });
     for (uint32_t l = 0; l < shape_.layers; l++) {
       if (!changed[l]) continue;
@@ -206,6 +209,8 @@ uint32_t Model::apply_round() {
       });
     }
     if (!refills.empty()) log_share("refilled the cache", t0);
+    engine::alchemist::debug_note("round swaps, refills, pieces", applied, (uint32_t)refills.size(),
+                                  (uint32_t)moves.size());
   }
   swap_next_.clear();
   swaps_ += swapped;

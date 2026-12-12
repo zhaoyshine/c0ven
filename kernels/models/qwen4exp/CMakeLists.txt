@@ -22,10 +22,18 @@ engine_add_kernel_module(qwen4exp_hc_split SOURCE kernels/models/qwen4exp/alchem
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 # ALCHEMIST_PREF_ON's matvec_bf16 with one sub-group a work-group.
 engine_add_kernel_module(qwen4exp_bf16_rows SOURCE kernels/models/qwen4exp/alchemist/bf16_row_tile.cl)
+# ALCHEMIST_DEBUG's capture of the first bad mixer row.
+engine_add_kernel_module(qwen4exp_capture SOURCE kernels/models/qwen4exp/alchemist/capture.cl
+                         OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 # ALCHEMIST_PREF_ON's BF16 products and hc_up_mix, on sub-group block reads.
 include(${CMAKE_CURRENT_LIST_DIR}/alchemist/bf16_hpg.cmake)
 engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_attn.cl
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
+                                 -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4exp)
+# ALCHEMIST_PREF_ON's p_attn_xmx, whose output DPAS accumulators start from a zero the compiler cannot fold.
+engine_add_kernel_module(qwen4exp_attn_alc SOURCE kernels/models/qwen4exp/alchemist/p_attn_xmx_alc_absent.cl
+                         SOURCE_HPG kernels/models/qwen4exp/alchemist/p_attn_xmx_alc.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
                                  -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4exp)
 engine_add_kernel_module(qwen4exp_gdn SOURCE kernels/models/qwen4exp/prompt_gdn.cl

@@ -198,6 +198,12 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // No swaps, refills or evictions. After swaps_ready.
   bool swaps_settled() const override { return swap_next_.empty() && evict_next_.empty(); }
   uint64_t swaps() const { return swaps_; }
+  // Debug: each GDN layer's state on both cards for one slot, as its largest magnitude and its count of inf and NaN.
+  // Only where no list is running: it copies on the card's immediate list.
+  void debug_gdn_state(uint32_t slot, const char *where, bool quiet);
+  // Debug: the buffers the chunk read at one layer, for the chunk whose exchange first was not finite: the 8-bit K and V
+  // with every Q8_0 block's scale, the indexer's pooled keys, the fp16 K and V p_kv16 made, and the cells chosen.
+  void debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T, uint32_t row);
 
   const LoadInfo &info() const override { return info_; }
   const StepStats &last_stats() const override { return stats_; }
@@ -511,6 +517,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t next_copy_count_ = 0;
   std::vector<std::unique_ptr<ze::List>> retired_;  // copy lists no longer used, freed behind the next round
   bool copies_dirty_ = false;     // the prompt path's copy list no longer matches the uncached experts
+  // Debug: the page faults a chunk's staging writes took, per card (fetch_experts counts its thread's). The
+  // chunk's end prints them beside its candidates, so a fault storm and a NaN can be read off one line.
+  long fetch_faults_[2] = {0, 0};
   uint8_t *swap_buf_ = nullptr;  // pinned host memory: swap_next_'s halves, card-minor
   uint64_t swap_buf_bytes_ = 0;
 

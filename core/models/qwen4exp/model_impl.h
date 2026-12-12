@@ -273,6 +273,12 @@ struct Model::PromptCard {
   float *apart = nullptr;                 // the short runs' attention splits (p_attn_rows)
   uint16_t *qt = nullptr;                 // the queries as fp16, dimension-major (p_attn_xmx)
   uint32_t hp = 0;                        // query slots per dimension in qt (nkv Q_ATT_SLOTS)
+  // ALCHEMIST_DEBUG's first-hit capture (alchemist/capture.h): the flags and the hit row's buffers.
+  uint32_t *cap_hit = nullptr, *cap_status = nullptr;
+  uint8_t *cap_dump = nullptr;
+  uint64_t cap_dump_bytes = 0;
+  uint16_t *cap_o16_shadow = nullptr;
+  float *alc_zero = nullptr;  // the alchemist attention kernel's zero accumulator
   // The experts' routing and the shared expert.
   float *rl = nullptr, *w = nullptr, *shg = nullptr, *shu = nullptr, *s = nullptr;
   uint16_t *part = nullptr;     // this card's fp16 partial sum, before one copy takes it to the other card

@@ -23,8 +23,10 @@
 #include "load/runs.h"
 #include "models/qwen4exp/alchemist/bf16_hpg.h"
 #include "models/qwen4exp/alchemist/mv_maxt1.h"
+#include "models/qwen4exp/alchemist/partials_scan.h"
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/alchemist/split_single.h"
+#include "util/alchemist/debug.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/split_decode.h"
 #include "quant.h"
@@ -296,7 +298,14 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     pngram16_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 2));
     std::memset(pngram16_, 0, (size_t)tmax_ * shape_.embd * 2);
     if (any_no_p2p_pair) {
-      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)2 * page_classes_ * tmax_ * shape_.embd * 2));
+      // ALCHEMIST_DEBUG keeps every layer's two exchanges instead of the two slots the copies reuse: a chunk that ends
+      // with a NaN then names the layer and card whose exchange carried it first. The cost is pinned host memory,
+      // 2 * layers * cards * chunk rows * 2,560 * 2 bytes.
+      const uint32_t slots = engine::alchemist::debug_on() ? 2 * shape_.layers : 2;
+      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)slots * page_classes_ * tmax_ * shape_.embd * 2));
+      if (slots > 2)
+        std::fprintf(stderr, "engine: debug: every layer's exchange partials kept: %.2f GiB\n",
+                     2.0 * slots * page_classes_ * tmax_ * shape_.embd * 2 / (1ull << 30));
       picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)page_classes_ * tmax_ * shape_.idx_cand() * 4));
     }
     if (ngroups() > 1)
@@ -1774,6 +1783,43 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
   return claims < ring;
 }
 
+// Debug: the GDN layers' state for one slot, on both cards. A state that grows without bound ends at inf, and inf - inf
+// is the NaN that keeps the layer NaN for every later row of the slot; a state that jumps from a small value to NaN was
+// written by an operation, not by growth. `quiet` prints only the layers that are not finite, plus one line per card
+// with the largest magnitude over the layers.
+void Model::debug_gdn_state(uint32_t slot, const char *where, bool quiet) {
+  std::vector<float> v;
+  float card_max[2] = {0.0f, 0.0f};
+  for (uint32_t l = 0; l < shape_.layers; l++) {
+    if (shape_.attn(l)) continue;
+    bool line = !quiet;
+    std::string row;
+    for (uint32_t c = 0; c < ncards_; c++) {
+      Card &card = *cards_[c];
+      const Layer &Ly = card.layers[l];
+      if (!Ly.S || !Ly.S_stride) continue;
+      v.resize((size_t)Ly.S_stride);
+      card.up->copy(v.data(), Ly.S + (size_t)slot * Ly.S_stride, v.size() * 4);
+      card.up->synchronize();
+      float mx = 0.0f;
+      uint32_t inf = 0, nan = 0;
+      for (float x : v) {
+        if (std::isnan(x)) nan++;
+        else if (std::isinf(x)) inf++;
+        else mx = std::max(mx, std::fabs(x));
+      }
+      if (c < 2) card_max[c] = std::max(card_max[c], mx);
+      if (inf || nan) line = true;
+      char b[96];
+      std::snprintf(b, sizeof b, " card %u max %g (%u inf, %u nan);", c, (double)mx, inf, nan);
+      row += b;
+    }
+    if (line) std::fprintf(stderr, "engine debug: %s slot %u layer %u S:%s\n", where, slot, l, row.c_str());
+  }
+  std::fprintf(stderr, "engine debug: %s slot %u: max |S| over the GDN layers, card 0 %g, card 1 %g\n", where, slot,
+               (double)card_max[0], (double)card_max[1]);
+}
+
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a step takes 1 to STEP_MAX_ROWS rows");
   const bool head = input != StepInput::prompt_prefix;
@@ -1827,6 +1873,132 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     ngram_->gather_rows(t, p1, p2, n, ngram_u_);
     ZE_CHECK(zeEventHostSignal((*events_)[ngram_ev()]));
   };
+  // Debug: a layer's own buffers on one card, one slot. Called only where no list is running: card.up is an in-order
+  // immediate list, so a copy on it submitted from inside a miss callback queues behind the step's own list, which is
+  // waiting for that callback. `state` asks for the GDN state: S and the conv state outlive a step, so NaN in them
+  // keeps the layer NaN for every later row of the slot.
+  auto dump_card_buffers = [&](uint32_t c, uint32_t l, uint32_t slot, bool state) {
+    Card &card = *cards_[c];
+    const Layer &Ly = card.layers[l];
+    auto report = [&](const char *what, const float *p, uint64_t stride) {
+      if (!p || !stride) {
+        std::fprintf(stderr, "engine debug: layer %u slot %u card %u %s: no buffer\n", l, slot, c, what);
+        return;
+      }
+      std::vector<float> v((size_t)stride);
+      card.up->copy(v.data(), p + (size_t)slot * stride, v.size() * 4);
+      card.up->synchronize();
+      uint32_t bad = 0;
+      for (float x : v) bad += !std::isfinite(x);
+      std::fprintf(stderr, "engine debug: layer %u slot %u card %u %s: %u of %zu not finite; first %g %g\n", l, slot, c,
+                   what, bad, v.size(), (double)v[0], v.size() > 1 ? (double)v[1] : 0.0);
+    };
+    if (state) {
+      report("S (gdn state)", Ly.S, Ly.S_stride);
+      report("conv state", Ly.conv_state, Ly.conv_stride);
+    }
+    // These three are rolling buffers: at the step's end they hold the last layer's, not layer l's. Their value is
+    // that the step that made the NaN leaves them all NaN, which no rolling buffer is for any other step.
+    report("residual at the step's end", card.R, (uint64_t)shape_.hc_dim());
+    report("inj at the step's end", card.inj[0], (uint64_t)shape_.hc_lr + shape_.hc);
+    report("moe input at the step's end", card.x, (uint64_t)shape_.embd);
+  };
+
+  // Debug: the bad-hit report, once for the first miss the check catches and once for a later one. This layer's ex2 is
+  // not written yet (its moe_combine runs after these misses), so reading it would print the step before's value and
+  // hide where the NaN is; the layer before this one has both of its exchanges done, and reading that is what says
+  // whether the NaN came in with the MoE's output or was made inside this layer.
+  auto dump_bad_miss = [&](uint32_t l, HostLayer &hl) {
+    const ExpertWeights &w0 = jobs.front().expert;
+    uint32_t e0 = 0xffffffffu, piece = 0xffffffffu;
+    for (uint32_t e = 0; e < shape_.experts && e0 == 0xffffffffu; e++)
+      if (hl.weights[e].gate == w0.gate) e0 = e;
+    for (uint32_t i = 0; i < hl.pieces.size() && piece == 0xffffffffu; i++)
+      if (hl.pieces[i] == w0.gate) piece = i;
+    static uint32_t reported = 0;
+    uint32_t nan_rows = 0;
+    for (uint32_t r = 0; r < n; r++) {
+      const float *xr = xs.data() + (size_t)r * E;
+      uint32_t k = 0;
+      while (k < E && std::isfinite(xr[k])) k++;
+      nan_rows += k < E;
+    }
+    std::fprintf(stderr, "engine debug: ---- bad CPU misses ----\n");
+    std::fprintf(stderr,
+                 "engine debug: layer %u (%s), plan step %u, rows %u (%u NaN), jobs %zu, uncached %zu pieces %zu\n", l,
+                 reported++ ? "a later miss the check caught" : "the first miss the check caught", step, n, nan_rows,
+                 jobs.size(), hl.uncached.size(), hl.pieces.size());
+    for (uint32_t r = 0; r < n && r < STEP_MAX_ROWS; r++)
+      std::fprintf(stderr, "engine debug: row %u slot %u pos %u\n", r, plan_->rows[r].slot, plan_->rows[r].pos);
+    for (uint32_t r = 0; r < n; r++) {
+      const MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
+      std::fprintf(stderr, "engine debug: record r%u seq %u (step %u) nmiss %u ids", r, J.seq, step, J.nmiss);
+      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++) std::fprintf(stderr, " %d", J.ids[k]);
+      std::fprintf(stderr, " w");
+      for (uint32_t k = 0; k < J.nmiss && k < MISS_USED; k++)
+        std::fprintf(stderr, " %.6g%s", (double)J.w[k], std::isfinite(J.w[k]) ? "" : "(nan)");
+      std::fprintf(stderr, "\n");
+    }
+    std::fprintf(stderr, "engine debug: expert %u piece %d gate %p up %p down %p stage %d slot %d arena %p\n", e0,
+                 piece == 0xffffffffu ? -1 : (int)piece, (void *)w0.gate, (void *)w0.up, (void *)w0.down,
+                 e0 < shape_.experts ? hl.stage_of[e0] : -2, e0 < shape_.experts ? hl.slot_of[e0] : -2,
+                 e0 < shape_.experts ? (void *)hl.arena[e0] : nullptr);
+    std::fprintf(stderr, "engine debug: x");
+    for (uint32_t i = 0; i < 8 && i < E; i++) std::fprintf(stderr, " %.6g", (double)xs[(size_t)(n - 1) * E + i]);
+    std::fprintf(stderr, "  y");
+    for (uint32_t i = 0; i < 8 && i < E; i++)
+      std::fprintf(stderr, " %.6g",
+                   (double)cpu_y_[(size_t)l * STEP_MAX_ROWS * E + (size_t)(n - 1) * E + i]);
+    std::fprintf(stderr, "\n");
+    // The same jobs with the router's weight set to 1. A finite result does not clear the weights: the quantiser takes
+    // its scale from fmax over the input, so an all-NaN input becomes a zero scale and zero codes, and 0 * 1.0 = 0
+    // while 0 * NaN = NaN. Only a non-finite result here says anything, and it says the weights are bad.
+    std::vector<float> probe(xs.begin(), xs.begin() + (size_t)n * E), pout((size_t)n * E, 0.0f);
+    auto one = jobs;
+    for (auto &j : one) j.w = 1.0f;
+    cpu_->compute_many(hl.shape, one, n, probe.data(), E, pout.data(), E);
+    uint32_t pbad = 0;
+    for (uint32_t i = 0; i < E; i++) pbad += !std::isfinite(pout[(size_t)(n - 1) * E + i]);
+    std::fprintf(stderr, "engine debug: with w=1: %u of %u sums not finite; swap_next %zu evict_next %zu "
+                         "copies_dirty %d swap_busy %d move_bg %d kv %u/%u/%u ring %u\n",
+                 pbad, E, swap_next_.size(), evict_next_.size(), (int)copies_dirty_, swap_busy_.load(),
+                 (int)move_bg_.joinable(), kv_want_, kv_own_, kv_mapped_, ring_mapped_);
+    // The hyper-connection partials: host memory each card writes and the combine reads. This layer's first exchange is
+    // done, its second is not; the layer before has both.
+    auto partial = [&](const char *what, const float *base, uint32_t layer) {
+      uint32_t cards_bad = 0;
+      for (uint32_t c = 0; c < page_classes_; c++) {
+        const float *hp = base + ((size_t)layer * page_classes_ + c) * (size_t)STEP_MAX_ROWS * E;
+        uint32_t bad = 0;
+        for (size_t i = 0; i < (size_t)n * E; i++) bad += !std::isfinite(hp[i]);
+        std::fprintf(stderr,
+                     "engine debug: hc partials %s layer %u card %u: %u of %zu not finite; first %g %g\n", what, layer,
+                     c, bad, (size_t)n * E, (double)hp[0], (double)hp[1]);
+        cards_bad += bad > 0;
+      }
+      return cards_bad;
+    };
+    partial("ex1", ex1_, l);
+    uint32_t moe_bad = 0;
+    if (l > 0) {
+      partial("ex1", ex1_, l - 1);
+      moe_bad = partial("ex2", ex2_, l - 1);
+      for (uint32_t r = 0; r < n; r++) {
+        const MissJob &J = jobs_[(size_t)(l - 1) * STEP_MAX_ROWS + r];
+        uint32_t xbad = 0;
+        for (uint32_t i = 0; i < E; i++) xbad += !std::isfinite(J.x[i]);
+        std::fprintf(stderr,
+                     "engine debug: layer %u record r%u: seq %u (step %u) nmiss %u, %u of %u of its x not finite\n",
+                     l - 1, r, J.seq, step, J.nmiss, xbad, E);
+      }
+      std::fprintf(stderr, "engine debug: moe partials of layer %u: %u of %u cards not finite\n", l - 1, moe_bad,
+                   page_classes_);
+    }
+    // The layer's own buffers are read at the step's end instead: a list that is still running is what a copy here
+    // would wait behind, and the step would never finish.
+    engine::alchemist::debug_bytes("gate", w0.gate, 48);
+    engine::alchemist::debug_bytes("down", w0.down, 48);
+  };
   const bool host_events = !host_poll_ && !miss_layers_.empty();
   if (host_events) {
     for (uint32_t i = 0; i < miss_events_->size(); i++) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
@@ -1879,14 +2051,33 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
                 const uint32_t nm = J.nmiss;
                 if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
                 if (nm == 0) continue;
+                if (engine::alchemist::debug_on() && J.seq != step) {
+                  engine::alchemist::debug_note("miss record of another step: seq, step, layer", J.seq, step, l);
+                  engine::alchemist::debug_dump_now("a miss record is not this step's");
+                }
                 std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+                for (uint32_t k = 0; k < nm; k++) {
+                  const int32_t id = J.ids[k];
+                  if (engine::alchemist::debug_on() && (id < 0 || (uint32_t)id >= shape_.experts)) {
+                    engine::alchemist::debug_note("miss id outside the experts: layer, id, nmiss", l, (uint32_t)id, nm);
+                    engine::alchemist::debug_dump_now("a miss id lies outside the experts");
+                    continue;
+                  }
+                  jobs.push_back({hl.weights[id], r, J.w[k]});
+                }
               }
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
                 cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
+                if (engine::alchemist::debug_take_bad()) {
+                  static int reports = 0;
+                  if (reports++ < 2) {
+                    dump_bad_miss(l, hl);
+                  }
+                  engine::alchemist::debug_dump_now("a CPU expert input or sum is not finite");
+                }
               }
             },
             [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
@@ -1917,14 +2108,33 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
                 const uint32_t nm = J.nmiss;
                 if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
                 if (nm == 0) continue;
+                if (engine::alchemist::debug_on() && J.seq != step) {
+                  engine::alchemist::debug_note("miss record of another step: seq, step, layer", J.seq, step, l);
+                  engine::alchemist::debug_dump_now("a miss record is not this step's");
+                }
                 std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+                for (uint32_t k = 0; k < nm; k++) {
+                  const int32_t id = J.ids[k];
+                  if (engine::alchemist::debug_on() && (id < 0 || (uint32_t)id >= shape_.experts)) {
+                    engine::alchemist::debug_note("miss id outside the experts: layer, id, nmiss", l, (uint32_t)id, nm);
+                    engine::alchemist::debug_dump_now("a miss id lies outside the experts");
+                    continue;
+                  }
+                  jobs.push_back({hl.weights[id], r, J.w[k]});
+                }
               }
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
                 cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
+                if (engine::alchemist::debug_take_bad()) {
+                  static int reports = 0;
+                  if (reports++ < 2) {
+                    dump_bad_miss(l, hl);
+                  }
+                  engine::alchemist::debug_dump_now("a CPU expert input or sum is not finite");
+                }
               }
             },
             [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
@@ -1974,6 +2184,25 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       uint32_t &to = kvs_to_[rows[r].slot];
       if (rows[r].pos + 1 <= idx_cells)
         to = std::max(to, std::min(npp_ * KV_PAGE_CELLS, (rows[r].pos / KV_PAGE_CELLS + 1 + kKvsAhead) * KV_PAGE_CELLS));
+    }
+  }
+
+  if (engine::alchemist::debug_on()) {
+    uint32_t bad_layer = 0xffffffffu;
+    const bool partials_bad = alchemist::scan_partials(ex1_, ex2_, shape_.layers, page_classes_, n, STEP_MAX_ROWS,
+                                                      shape_.embd, step, &bad_layer);
+    // Debug: the first bad layer's own buffers and every GDN layer's state, now that both lists have finished. This is
+    // the only place a readback is safe: card.up is an in-order immediate list, and a copy from inside a miss callback
+    // queues behind the step's list, which is waiting for that callback. The state read here is the one the step loaded:
+    // gdn_commit, which writes it, runs on its own list after the step returns. One shot: the first bad step is the one
+    // to look at, and a second read of the same state says nothing new.
+    static bool states_read = false;
+    if (partials_bad && !states_read) {
+      states_read = true;
+      const uint32_t slot = plan_->rows[0].slot;
+      for (uint32_t c = 0; c < page_classes_; c++)
+        dump_card_buffers(c, bad_layer, slot, !shape_.attn(bad_layer));
+      debug_gdn_state(slot, "the state the bad step loaded", false);
     }
   }
 
