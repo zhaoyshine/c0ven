@@ -22,6 +22,40 @@ engine debug: candidates slot 0 pos 27282 top 124176 nan next 124191 nan
 
 这是**症状**：logits 是 NaN 才是要查的。改 `sample_p` 只能让这一路不吐同一个词，模型的 NaN 还在。
 
+## 第四次命中：首发点就是 attention 层，输入全有限
+
+`alchemist-debug-2026-12-12-1918.log`（本次提交）：48 层的模型跑在 43 GB 可用内存上（`vm.nr_hugepages` 已还回系统），
+交换缓冲按层保留。
+
+```
+engine debug: chunk of 4188 rows: 128 of 128 candidate values not finite (first run 0 card 0); staging page faults card 0 0 card 1 0
+engine debug: chunk's first exchange that is not finite: layer 7 mixer card 0, row 3038 dim 0
+engine debug: layer 7 card 0 khost: 0 of 2097152 scales not finite, 0 with |d| * 127 past fp16
+engine debug: layer 7 card 0 vhost: 0 of 2097152 scales not finite, 0 with |d| * 127 past fp16
+engine debug: layer 7 card 0 pooled: 0 of 524416 not finite
+engine debug: layer 7 card 0 kh: 0 of 4194304 not finite
+engine debug: layer 7 card 0 vh: 0 of 4194304 not finite
+engine debug: chunk of 2264 rows: 128 of 128 candidate values not finite (first run 0 card 0); staging page faults card 0 0 card 1 2
+engine debug: chunk's first exchange that is not finite: layer 8 mixer card 0, row 0 dim 0
+engine debug: chunk's end slot 0: max |S| over the GDN layers, card 0 20.5447, card 1 7.55926
+```
+
+读法：
+
+- **首发交换是 layer 7 的 mixer，card 0，row 3038，dim 0**。layer 7 是 attention 层（`attn(l) = (l + 1) % 4 == 0`），
+  它后面的 layer 8 是 GDN 层；这正是"`4k` 层、前一层是 attention"那一族。
+- **layer 6 的两个交换都有限**（扫描按 `e` 升序，先扫到 12、13），所以进入 layer 7 的残差是有限的。
+- **layer 7 的输入全有限**：`khost`/`vhost` 各 2,097,152 个 Q8_0 scale 全有限、`|d| * 127` 都没有超 fp16，
+  `pooled` 524,416 个值全有限，`kh`/`vh` 各 4,194,304 个 fp16 全有限。所以 NaN 不是从 KV 读进来的。
+- **`max·|S|` 是 20.5 / 7.6**，正常量级：状态没有增长到 inf，layer 8 的 S 全 NaN 是被输入带坏的。
+- 下一 chunk 里 layer 8 的 mixer 在 **row 0** 就 NaN，说明 NaN 从该 chunk 的第一行起就在（状态已被毒化）。
+
+于是范围从"某一层"收到 **attention 层 7 的 mixer，第 3038 行**：`p_attn_prep` → `p_kv16` → `p_attn_rows` /
+`p_attn_xmx` → `dense(Ly.o, …)` 这一段里的某一个，从有限输入算出 NaN。
+
+`cells` 那一行这次不可用：`P.cells` 装的是全局单元号（值到百万级），我按 `KV_PAGE_CELLS` 判界，于是 890 万个都算
+"越界"。界要按单元号与位置的换算来定（`kv_cell`/`kv_page`），这一条待修。
+
 ## PR #32 事故日志里的四处误读
 
 那次事故（plan step 2003，pos 55,336–55,340 共 5 行）的日志已不再随仓库提交；下面几行是从它引的：
@@ -48,7 +82,7 @@ engine debug: hc partials ex2 at layer 20: 0 of 12800 not finite; first -0.01635
   20 轮量到 —— 列表正在读某块时 unmap 该块，行和从 64 掉到 57–59、**0 个非有限值**；等读完再 unmap 恒为 64.0；
   首次 map 且从未写过的块**全 0**。驱动对"块没了"给 0，**不给 0xFFFF**：结果错，但有限。另外 `kvs_drop` 只在
   空闲 300 s 的 slot 上跑，事故日志里 0 次。
-- **staging 缺页**（`fetch_experts` 经 dma-buf 写专家）：`alchemist-debug-2026-12-12-1452.log` 里出错的那个 chunk
+- **staging 缺页**（`fetch_experts` 经 dma-buf 写专家）：`alchemist-debug-2026-12-12-1918.log` 里出错的那个 chunk
   两张卡都是 **0** 次缺页，而前几个 chunk 各有 1 次缺页、候选值全有限。缺页与 NaN 不同 chunk，相关性也不成立。
 - **`grow_kv`/`run_vm`/`ring_resize`**：事故时 kv 14080/15420/15420、ring 8192 全部稳定映射，最后一次增长隔了
   6,472 条事件、12 个请求。
@@ -66,7 +100,7 @@ engine debug: hc partials ex2 at layer 20: 0 of 12800 not finite; first -0.01635
 **第二次**（14:24，日志已被覆盖）：坏 chunk 的 staging 缺页为 0，`ex1[20]` 双卡全 NaN 而 `ex1[19]`/`ex2[19]` 双卡
 全有限；随后 `card 0 did not finish a list in 60 s`。
 
-**第三次**（14:52，本次提交的日志）：prompt 约 44k，同一 slot 一路正常到 layer 39。
+**第三次**（14:52，日志已被下一次运行覆盖）：prompt 约 44k，同一 slot 一路正常到 layer 39。
 
 ```
 engine debug: chunk of 3304 rows: 128 of 2048 candidate values not finite; staging page faults card 0 0 card 1 0
@@ -150,7 +184,7 @@ ALCHEMIST_DEBUG=1 make start 2>&1 | tee /tmp/alchemist-debug.log
 全 NaN 也吻合：`conv_state` 只依赖当前 token 的 `q/k`，`S` 依赖上一步读到的残差。
 
 所以下一个问题是 **attention 层 `L - 1` 的输出为什么是 NaN**，而它不留下痕迹的两个原因都说得通：chunk 1 的 K/V
-在 `p_attn_prep`/`p_kv_flush` 里先写（有限），NaN 只进了 `P.R` 与后来 MoE 的输入。三次命中都发生在 30k 之后，
+在 `p_attn_prep`/`p_kv_flush` 里先写（有限），NaN 只进了 `P.R` 与后来 MoE 的输入。四次命中都发生在 30k 之后，
 与 `L.raw`/`L.pooled` 的 2 MiB 动态块、`p_kv16` 的 fp16 转换、`P.kh`/`P.vh` 的大 buffer 映射同时进入新范围。
 
 一次命中（`ALCHEMIST_DEBUG=1`）给出三样东西：
