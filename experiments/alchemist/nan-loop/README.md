@@ -53,17 +53,10 @@ engine debug: chunk's end slot 0: max |S| over the GDN layers, card 0 20.5447, c
 于是范围从"某一层"收到 **attention 层 7 的 mixer，第 3038 行**：`p_attn_prep` → `p_kv16` → `p_attn_rows` /
 `p_attn_xmx` → `dense(Ly.o, …)` 这一段里的某一个，从有限输入算出 NaN。
 
-这一段里唯一会从有限输入做出 NaN 的地方是 softmax 的归一分母：`p_attn_xmx` 收尾是
-`o16 = convert_half(ov[m] / lr[m] * sigmoid(gate))`（`prompt_attn.cl:143`），`p_attn_rows_merge` 走
-`attn_merge_splits` 的 `acc / sum`（`kernels/shared/attn_merge.h:21`）。一行没有 cell 时两者都是 `0 / 0`，而 `0/0`
-在 fp32 上是**带符号的 NaN**，与日志里的 `first -nan -nan` 一致；`convert_half` 存成 fp16 NaN，`dense(Ly.o, …)`
-把 12 个 head 混到一起，于是整行 2,560 维全坏，再被相邻 GDN 层写进 `S`。
-
-探针已加：命中时打印坏行的 `ncells` 与该行前 8 个 cell。这一行是 `0` 就定案。
-
-`cells` 那一行这次不可用：`P.cells` 装的是全局单元号（`kv_cell(page, pos) = page * KV_PAGE_CELLS + pos % 4`，
-值到百万级），我按 `KV_PAGE_CELLS` 判界，于是 890 万个都算"越界"。已改成按本 chunk 最后一个位置判（`(pos0 + n) / 4`），
-并同时打印越过整个 cache 的个数与最大值。
+后来由抓现场定案：坏行的 `ncells` 合法、merge 列表有序、`P.kh`/`P.vh`/`P.qt`/`P.Q` 全有限；
+`p_attn_xmx` 的输出只有 dims 0–7 × heads 0–7 一个 8×8 tile（64 个 fp16）坏，其余 3,008 个值正确。同一行的输入
+单独在设备上回放，隔离的 kernel 算出正确结果（3.24e-4 vs fp64）。所以问题不在 merge、越界或数据，而在编译后的
+`p_attn_xmx` 指令；见"根因与修复"。
 
 ## PR #32 事故日志里的四处误读
 
@@ -98,6 +91,11 @@ engine debug: hc partials ex2 at layer 20: 0 of 12800 not finite; first -0.01635
 - **前缀 checkpoint**：`--checkpoints=0` 仍塌。
 - **`--deterministic`**：从不复现是真的，但它关的是 `SWAPS | SHARE_KV`（`engine/api/native.py`），**没有关流式 KV
   池**；4 次 0 命中在 1/6–1/8 的概率下纯属随机的可能是 48%–59%，不足以定案。
+- **merge 列表撕裂 / 跨卡陈旧读**：两卡 peer 读 8/8 轮都是新值；合法 merge 与标量参考逐 cell 相同。构造的
+  stale 列表会撕裂（7 个洞、28 个外来 cell），但抓到的三行都没有洞、没有重复、没有越过本行的 cell。
+- **cell 越界**：synthetic 的 cell = ctx 会让整行非有限（`attn_oob_test`），但抓到的三行所有 cell 都在本行范围内。
+- **softmax 的 0/0**：抓到的行 `ncells` 非零、cell 列表合法，`p_attn_xmx` 的归一分母不会出现 0/0；日志里的
+  `-nan` 来自被写坏的 8×8 tile，不是空行。
 
 ## 三次命中的读数
 
@@ -183,28 +181,28 @@ ALCHEMIST_DEBUG=1 make start 2>&1 | tee /tmp/alchemist-debug.log
 - 每轮日志留在 `<cache>/server-N.log`。
 - `ALCHEMIST_DEBUG` 只读一次；不设置时环形缓冲不进事件、不输出任何东西。
 
-## 接下来
+## 根因与修复
 
-`S` 的两个写者（`gdn_commit`、prompt 的 `p_gdn_recur`）是**受害者**，不是起因：一个 GDN 层的 48 个 value head 彼此
-独立，没有任何跨 head 或跨卡通信，所以单 head 的溢出只会坏那一个 head 的 16,384 个值。四个 hit 全部落在
-`L = 4k`（即 attention 层 `L - 1` 的下一层），而 4k 只占 48 层里的 12 层：随机落在这一族的概率是
-`(12/48)^4 = 0.39%`。导致 48 个 head 同时全 NaN 的只能是**进入该层的共享残差 `P.R` 在某一行已经含 NaN**，
-经 `p_hc_norm` 的 `rsqrt(ss)` 扩散到全部 2,560 维，再由 `q/k/v`、`gb` 进到每个 head。`conv_state` 有限而 `S`
-全 NaN 也吻合：`conv_state` 只依赖当前 token 的 `q/k`，`S` 依赖上一步读到的残差。
+抓现场用 `kernels/models/qwen4exp/alchemist/capture.cl` 与 `prompt.cpp` 的 `capture_row`：`ALCHEMIST_DEBUG=1` 时
+每层扫描 `P.part`，第一个非有限行命中后导出该行的 cells、merge 状态、候选、qt/Q、pre-dense 的 `o16`、K/V、页表、R/S。
+三次命中的行（layer 43 row 2825 pos0 32768；layer 27 row 737 pos0 45824；layer 31 row 2395 pos0 16384）读数一致：
 
-所以下一个问题是 **attention 层 `L - 1` 的输出为什么是 NaN**，而它不留下痕迹的两个原因都说得通：chunk 1 的 K/V
-在 `p_attn_prep`/`p_kv_flush` 里先写（有限），NaN 只进了 `P.R` 与后来 MoE 的输入。四次命中都发生在 30k 之后，
-与 `L.raw`/`L.pooled` 的 2 MiB 动态块、`p_kv16` 的 fp16 转换、`P.kh`/`P.vh` 的大 buffer 映射同时进入新范围。
+- merge 列表有序（n0 = n1 = 513），cell 都在本行范围内，无重复；`P.kh`/`P.vh` 全有限，`P.qt`/`P.Q` 有限。
+- `p_attn_xmx` 的输出只有 dims 0–7 × heads 0–7 一个 8×8 tile（64 个 fp16）坏，其余 3,008 个值正确；
+  pre-dense 与 post-dense 的 `o16` 逐 half 相同。
+- 同一行的输入单独在设备上启动上游 `p_attn_xmx`，结果正确（3.24e-4 vs fp64）；抓到的坏输出与它恰好差这 64 个 half。
 
-一次命中（`ALCHEMIST_DEBUG=1`）给出三样东西：
+反汇编上游 kernel：输出累加器的 DPAS 被编译成 `dpas.8x8 ... null:f`，`null` 在真实流水线里没有按零生效，
+写坏一个 8×8 输出 tile。`dense` 把坏值扩散到整行 2,560 维，再经相邻 GDN 层的 `p_hc_norm` 的 `rsqrt(ss)` 毒化
+48 个 head 的 `S`；下一 chunk 从第一行起全 NaN。merge、越界与数据都被上面的读数排除。
 
-1. `chunk's first exchange that is not finite: layer L mixer/moe card C, row R dim D`：哪一层、第一次交换还是第二次、
-   哪张卡、哪一行哪一维。若它正是 `L - 1` 的 mixer，首发点就定了。
-2. 同一命中点回读该层的输入：`khost`/`vhost` 的 Q8_0 `scale`、`pooled`、`P.kh`/`P.vh`、`P.cells` 越界数。哪一项
-   先坏，就知道 attention 是读到了坏输入还是自己算出了 NaN。
-3. `chunk's end` 的 `max·|S|`：状态是增长到 inf 还是直接跳到 NaN。
+修复是 fork 的 `kernels/models/qwen4exp/alchemist/p_attn_xmx_alc.cl`：DPAS 输出累加器的初值从字面量 0 改为从
+`zero[0]`（宿主写 0）读取，编译器不能折成 `null`。host 在 `alchemist_pref_on() && is_hpg()` 时启动
+`qwen4exp_attn_alc/p_attn_xmx_alc`，否则走上游 `qwen4exp_attn/p_attn_xmx`；上游 `prompt_attn_hpg.cl` 未改。
 
-代价：每层交换缓冲 4.28 GB 固定内存（`vm.nr_hugepages` 还回系统后本机可用 43 GB），且只在 `ALCHEMIST_DEBUG=1` 下
-分配；不设这个变量时仍是两槽、不打印任何东西。
+反汇编确认修复版的输出 DPAS 用真实寄存器（r70/r80/r88）。kernel 里仍有 3 处 `{Atomic}` 的 `null`：那是编译器把
+目的寄存器当累加器的编码，DPAS 前有运行时零的 `mov`，不是未初始化的累加器。钉住的 ocloc 26.40.40196.8 /
+IGC 2.42.6 也仍生成 `null`，所以这个 workaround 与工具链版本无关。
 
-`--deterministic` 与 `with w=1` 两个"排除项"都不该再当证据用，理由见上面两节。
+验证：`ALCHEMIST_DEBUG=1`、`ALCHEMIST_PREF_ON=1`、`ENGINE_NO_P2P=1` 下 4 次 67.6k token 的长跑无 capture 命中、
+无非有限值；`attn_test`、`attn_oob_test`、`capture_test` 通过。
