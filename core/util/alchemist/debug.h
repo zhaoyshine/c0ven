@@ -140,10 +140,11 @@ inline void debug_note(const char *tag, uint32_t a, uint32_t b = 0, uint32_t c =
   detail::push(7, 0, a, 0, b, c, 0.0f, 0.0f, tag);
 }
 
-// Whether the last CPU expert pass produced a non-finite sum, which the caller clears once it has named the layer and
-// the experts it fed.
+// Whether the last CPU expert pass on this thread produced a non-finite sum, which the caller clears once it has named
+// the layer and the experts it fed. Per thread: the cards' miss callbacks run on different threads, and one flag for
+// all of them would let a report name the layer of a miss another thread made.
 inline bool &bad_last() {
-  static bool bad = false;
+  static thread_local bool bad = false;
   return bad;
 }
 

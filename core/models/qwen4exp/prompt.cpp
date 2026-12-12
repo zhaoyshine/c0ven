@@ -17,6 +17,7 @@
 
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
+#include "util/alchemist/debug.h"
 
 namespace engine::qwen4exp {
 
@@ -313,6 +314,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
     faults += r1.ru_minflt - r0.ru_minflt + r1.ru_majflt - r0.ru_majflt;
     ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kStaged, l, c)]));
   }
+  fetch_faults_[dev < 2 ? dev : 1] += faults;
   if (faults > 0)
     std::fprintf(stderr, "engine: card %u: a short chunk's writes to the staging buffer took %ld page faults\n", dev,
                  faults);
@@ -827,6 +829,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   if (n > tmax_) throw std::runtime_error("prompt chunk out of range");
   if (nruns > 1) next = nullptr;
   wait_commit();
+  fetch_faults_[0] = fetch_faults_[1] = 0;  // debug: this chunk's staging faults, per card
   if (move_bg_.joinable()) move_bg_.join();  // the staging copies read arena places the last swap round still fills
   if (copies_dirty_) {
     bool any_copy = false;
@@ -998,6 +1001,35 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     ahead_.valid = gathered;
   }
   const uint32_t last_w = last_width();
+  // Debug: whether this chunk ended with candidates that are not finite, and whether its staging writes faulted: one
+  // line, so a NaN in the chunk and a page-fault storm in the same chunk are read together rather than guessed apart.
+  // Only the cells this chunk wrote are read. The buffer is a card-major [run][candidates] block that earlier steps
+  // filled, and scanning all of it reports their leftovers as this chunk's NaN.
+  if (engine::alchemist::debug_on()) {
+    uint32_t bad = 0, seen = 0, bad_run = 0xffffffffu, bad_card = 0;
+    for (uint32_t c = 0; c < last_w; c++)
+      for (uint32_t r = 0; r < nruns; r++) {
+        const uint32_t k = top_n_[c * STEP_MAX_ROWS + r];
+        seen += k;
+        for (uint32_t i = 0; i < k; i++) {
+          const size_t at = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates + i;
+          if (std::isfinite(top_val_[at])) continue;
+          bad++;
+          if (bad_run == 0xffffffffu) bad_run = r, bad_card = c;
+        }
+      }
+    if (bad || fetch_faults_[0] || fetch_faults_[1]) {
+      char first[64] = "";
+      if (bad_run != 0xffffffffu) std::snprintf(first, sizeof first, " (first run %u card %u)", bad_run, bad_card);
+      std::fprintf(stderr,
+                   "engine debug: chunk of %u rows: %u of %u candidate values not finite%s; staging page faults card 0 "
+                   "%ld card 1 %ld\n",
+                   n, bad, seen, first, fetch_faults_[0], ncards_ > 1 ? fetch_faults_[1] : 0);
+    }
+    // Debug: the GDN state at the chunk's end. The prompt path writes the state, and a chunk whose state is not finite
+    // has already poisoned every later row of the slot, whether or not its candidates show it.
+    for (uint32_t r = 0; r < nruns; r++) debug_gdn_state(runs[r].slot, "chunk's end", true);
+  }
   std::vector<std::vector<Candidate>> out(nruns);
   for (uint32_t r = 0; r < nruns; r++) {
     auto &o = out[r];

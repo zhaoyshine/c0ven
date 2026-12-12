@@ -1,8 +1,12 @@
 // Two Level Zero behaviours the KV split's remap rests on, on one card: a kernel recorded before a block is mapped
 // reads it once the block is, and a block's map or unmap beside a list that reads other blocks does not corrupt that
-// list's reads. The second is the suspected cause of the NaN logits a long prompt's KV growth produces: the reads come
-// back as 0xFFFF, which as fp16 is NaN, and a norm spreads it over the whole row. Copies and appends into an unmapped
-// range are refused at record time (ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY), so only kernels can be recorded early.
+// list's reads. Copies and appends into an unmapped range are refused at record time
+// (ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY), so only kernels can be recorded early.
+//
+// Scope: one card, four blocks, one kernel. That is what the record-time rules need, and it is not a test of the engine's
+// layout: 48 layers of cache and the KV regions across two cards are not reached here, so a pass says nothing about
+// them. The gap between a block leaving and a list reading it is in vm_unmap_read_test, which measured that a read there
+// gives 0 rather than 0xFFFF, so a move beside a running list makes values wrong and keeps them finite.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
