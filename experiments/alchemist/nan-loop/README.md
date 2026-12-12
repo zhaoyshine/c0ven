@@ -53,8 +53,9 @@ engine debug: chunk's end slot 0: max |S| over the GDN layers, card 0 20.5447, c
 于是范围从"某一层"收到 **attention 层 7 的 mixer，第 3038 行**：`p_attn_prep` → `p_kv16` → `p_attn_rows` /
 `p_attn_xmx` → `dense(Ly.o, …)` 这一段里的某一个，从有限输入算出 NaN。
 
-`cells` 那一行这次不可用：`P.cells` 装的是全局单元号（值到百万级），我按 `KV_PAGE_CELLS` 判界，于是 890 万个都算
-"越界"。界要按单元号与位置的换算来定（`kv_cell`/`kv_page`），这一条待修。
+`cells` 那一行这次不可用：`P.cells` 装的是全局单元号（`kv_cell(page, pos) = page * KV_PAGE_CELLS + pos % 4`，
+值到百万级），我按 `KV_PAGE_CELLS` 判界，于是 890 万个都算"越界"。已改成按本 chunk 最后一个位置判（`(pos0 + n) / 4`），
+并同时打印越过整个 cache 的个数与最大值。
 
 ## PR #32 事故日志里的四处误读
 

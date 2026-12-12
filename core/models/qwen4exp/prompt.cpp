@@ -863,17 +863,24 @@ void Model::debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n
     std::fprintf(stderr, "engine debug: layer %u card %u %s: %u of %zu not finite\n", l, c, half ? "vh" : "kh", bad,
                  v.size());
   }
-  // The cells the indexer chose. A cell number is within one page, so a number past the page's cells reads another
-  // page's bytes.
+  // The cells the indexer chose. A cell number is global (kv_cell: page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS), so the
+  // one bound that matters is the chunk's own last position: a cell past it reads a K or V this chunk never wrote.
   {
     const size_t nc = (size_t)T * shape_.idx_cells();
     std::vector<uint32_t> v(nc);
     card.up->copy(v.data(), P.cells, nc * 4);
     card.up->synchronize();
-    uint32_t over = 0;
-    for (uint32_t x : v) over += x >= KV_PAGE_CELLS;
-    std::fprintf(stderr, "engine debug: layer %u card %u cells: %u of %zu past the page's %u cells\n", l, c, over, nc,
-                 (unsigned)KV_PAGE_CELLS);
+    const uint32_t last = (pos0 + n) / KV_PAGE_CELLS, all = (uint32_t)((uint64_t)kv_pages_ * KV_PAGE_CELLS);
+    uint32_t ahead = 0, past_all = 0, most = 0;
+    for (uint32_t x : v) {
+      ahead += x >= last;
+      past_all += x >= all;
+      most = std::max(most, x);
+    }
+    std::fprintf(stderr,
+                 "engine debug: layer %u card %u cells: %u of %zu past the chunk's last cell %u, %u past the cache's "
+                 "%u, largest %u\n",
+                 l, c, ahead, nc, last, past_all, all, most);
   }
 }
 
