@@ -122,12 +122,17 @@ engine debug: layer 41 slot 0 card 0 conv state: 15360 of 15360 not finite; firs
 | `model.cpp` `dump_card_buffers` | 第一坏层的 `S`/`conv_state`/`R`/`inj[0]`/`inj[1]`/`x`，双卡，缓冲缺失打印 `no buffer`；`R`/`inj`/`x` 标明是"步末的值" | `R`/`inj`/`x` 是滚动缓冲，步末只代表最后一层，不能当 `l` 层的输入 |
 | `model.cpp` `debug_gdn_state` | 每个 GDN 层的 `S`：两卡的 `max·|S|`、inf 数、NaN 数；安静模式只打非有限的层 + 两卡的 `max·|S|` 汇总 | 量级区分"增长到 inf 再 inf-inf"与"一步跳到 NaN"；只在没有列表运行时调用 |
 | `debug.h` `bad_last()` | `thread_local` | 原先是全局 flag：两张卡的 miss 回调在不同线程，一个线程置位、另一个线程 `take`，报出来的层号会是错的 |
+| `alchemist/nf_scan.cl` + `prompt.cpp` | `chunk's first exchange that is not finite: layer L mixer/moe card C` | 交换缓冲只有两槽、每层复用，chunk 末读不出是哪一层先坏；每层写完后扫一遍自己的 partial，写一个 bit，chunk 末只读 768 字节 |
+| `ALCHEMIST_NF_KEEP=1` | `kept partials: row R dim D of that exchange` | 每层独占一个交换槽（48 层 × 2 × 2 卡 × T × 2,560 × 2 字节，本机 chunk 4352 时 4.28 GiB 固定内存），chunk 末直接扫 host 内存拿首发位置 |
 
 ## 怎么复现
 
 ```sh
 # 交互式（自己抓日志）
 ALCHEMIST_DEBUG=1 make start 2>&1 | tee /tmp/alchemist-debug.log
+
+# 带每层交换缓冲（4.28 GiB 固定内存，chunk 4352 时）
+ALCHEMIST_DEBUG=1 ALCHEMIST_NF_KEEP=1 make start 2>&1 | tee /tmp/alchemist-debug.log
 
 # 或者脚本跑，每轮重启服务（塌的都发生在"刚起服务的第一条请求"上）
 /home/x570/workspace/ai/dual-intel-arc-a770-llm-bench/qwen3.8-flash-next-c0ven-iq3-s/.venv/bin/python \
@@ -140,17 +145,27 @@ ALCHEMIST_DEBUG=1 make start 2>&1 | tee /tmp/alchemist-debug.log
 
 ## 接下来
 
-`S` 的毒化路径只剩两个 kernel，都不产出 `ex1`/`ex2`：
+`S` 的两个写者（`gdn_commit`、prompt 的 `p_gdn_recur`）是**受害者**，不是起因：一个 GDN 层的 48 个 value head 彼此
+独立，没有任何跨 head 或跨卡通信，所以单 head 的溢出只会坏那一个 head 的 16,384 个值。四个 hit 全部落在
+`L = 4k`（即 attention 层 `L - 1` 的下一层），而 4k 只占 48 层里的 12 层：随机落在这一族的概率是
+`(12/48)^4 = 0.39%`。导致 48 个 head 同时全 NaN 的只能是**进入该层的共享残差 `P.R` 在某一行已经含 NaN**，
+经 `p_hc_norm` 的 `rsqrt(ss)` 扩散到全部 2,560 维，再由 `q/k/v`、`gb` 进到每个 head。`conv_state` 有限而 `S`
+全 NaN 也吻合：`conv_state` 只依赖当前 token 的 `q/k`，`S` 依赖上一步读到的残差。
 
-1. `gdn_commit`（`layer.cl:338`）：window 之后按被接受的行重放 `gdn_step`，`decay = exp(gb[…])`、`beta = gb[…]`，
-   `gb` 由 window 的 `gdn_recur` 写。
-2. `p_gdn_recur`（`prompt_gdn.cl`）：prompt chunk 逐 token 更新，并把 `s_col` 写回。
+所以下一个问题是 **attention 层 `L - 1` 的输出为什么是 NaN**，而它不留下痕迹的两个原因都说得通：chunk 1 的 K/V
+在 `p_attn_prep`/`p_kv_flush` 里先写（有限），NaN 只进了 `P.R` 与后来 MoE 的输入。三次命中都发生在 30k 之后，
+与 `L.raw`/`L.pooled` 的 2 MiB 动态块、`p_kv16` 的 fp16 转换、`P.kh`/`P.vh` 的大 buffer 映射同时进入新范围。
 
-下一步按 `chunk's end` 的 `max·|S|` 找到"上一个 chunk 有限、这个 chunk NaN"的边界：
+按两轮跑：
 
-- 若上一个 chunk 的 `max·|S|` 已接近 `3.4e38`：状态在增长，`s*decay + k*dj` 溢出到 inf，随后 `inf - inf` 得 NaN。
-  修法在递推的数值范围（`decay` 或 `dj` 的界），不是容器。
-- 若上一个 chunk 的 `max·|S|` 是正常量级（1e0–1e3）而这一步直接 NaN：某个标量（`decay`/`beta`/`dj`）一步变成
-  inf 或 NaN，则要在这两个 kernel 里记 `(layer, head, token, 分量)` 的第一个非有限值。
+1. 默认（不带 `ALCHEMIST_NF_KEEP`）：`chunk's first exchange that is not finite` 直接给出层、交换与卡。若它正是
+   `L - 1` 的 mixer，就确认了首发点。
+2. 带 `ALCHEMIST_NF_KEEP=1`：同一行再加 `kept partials: row R dim D`，以及那一层的交换缓冲仍然完整可用。
+
+拿到层之后，按它自己的输入查：
+
+- `Ly.khost` / `Ly.vhost` 里所有 Q8_0 块的 `half d` 是否全有限且 `|d * 127| <= 65504`；
+- `Ly.pooled`（到 `pos0 + n`）与 `P.kh` / `P.vh`（到 `pos0 + n`）是否含非有限值；
+- `P.cells` 是否有 `>= KV_PAGE_CELLS` 的越界索引（`kv_cell` 的单元号以页为界，不是以 `pos0 + n` 为界）。
 
 `--deterministic` 与 `with w=1` 两个"排除项"都不该再当证据用，理由见上面两节。

@@ -298,7 +298,14 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     pngram16_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 2));
     std::memset(pngram16_, 0, (size_t)tmax_ * shape_.embd * 2);
     if (any_no_p2p_pair) {
-      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)2 * page_classes_ * tmax_ * shape_.embd * 2));
+      // ALCHEMIST_NF_KEEP keeps every layer's exchange partials, so the chunk that first carried a NaN can be read back
+      // with its values; the default reuses two slots and reports one word a layer (nf_scan).
+      pex_keep_ = engine::alchemist::nf_keep();
+      const uint32_t slots = pex_keep_ ? 2 * shape_.layers : 2;
+      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)slots * page_classes_ * tmax_ * shape_.embd * 2));
+      if (pex_keep_)
+        std::fprintf(stderr, "engine: debug: every layer's exchange partials kept: %.2f GiB\n",
+                     2.0 * slots * page_classes_ * tmax_ * shape_.embd * 2 / (1ull << 30));
       picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)page_classes_ * tmax_ * shape_.idx_cand() * 4));
     }
     if (ngroups() > 1)
@@ -1884,7 +1891,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       uint32_t bad = 0;
       for (float x : v) bad += !std::isfinite(x);
       std::fprintf(stderr, "engine debug: layer %u slot %u card %u %s: %u of %zu not finite; first %g %g\n", l, slot, c,
-                   what, bad, v.size(), (double)v[0], (double)v.size() > 1 ? (double)v[1] : 0.0);
+                   what, bad, v.size(), (double)v[0], v.size() > 1 ? (double)v[1] : 0.0);
     };
     if (state) {
       report("S (gdn state)", Ly.S, Ly.S_stride);

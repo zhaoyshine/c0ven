@@ -201,6 +201,12 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // Debug: each GDN layer's state on both cards for one slot, as its largest magnitude and its count of inf and NaN.
   // Only where no list is running: it copies on the card's immediate list.
   void debug_gdn_state(uint32_t slot, const char *where, bool quiet);
+  // Debug: a word per (layer, exchange, card) that says whether that layer's partial held an inf or a NaN (nf_scan.cl).
+  // The exchange buffers are two deep and the prompt path reuses them every layer; keeping them all would be four
+  // gigabytes of pinned memory, which is more than this machine has free.
+  uint32_t *nf_flags_[2] = {nullptr, nullptr};  // a device array a card
+  bool pex_keep_ = false;                       // one exchange slot a layer instead of the two the copies reuse
+  void *nf_zero_ = nullptr;                     // host zeros: the flags, and a chunk's partials before they are written
 
   const LoadInfo &info() const override { return info_; }
   const StepStats &last_stats() const override { return stats_; }

@@ -20,6 +20,7 @@ endforeach()
 # ALCHEMIST_PREF_ON's split of hc_combine_norm; neither kernel depends on Q_EXPERTS or STEP_ROWS.
 engine_add_kernel_module(qwen4exp_hc_split SOURCE kernels/models/qwen4exp/alchemist/hc_split.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+include(${CMAKE_CURRENT_LIST_DIR}/alchemist/nf_scan.cmake)
 # ALCHEMIST_PREF_ON's matvec_bf16 with one sub-group a work-group.
 engine_add_kernel_module(qwen4exp_bf16_rows SOURCE kernels/models/qwen4exp/alchemist/bf16_row_tile.cl)
 # ALCHEMIST_PREF_ON's BF16 products and hc_up_mix, on sub-group block reads.

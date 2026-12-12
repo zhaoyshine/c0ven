@@ -450,6 +450,25 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     L.trace(P.trace[key], cap);
   }
   const uint32_t c = card.c, C = card.C, dev = card.dev;
+  // Debug: the exchange partials are two deep and every layer reuses them, so a chunk cannot read back which layer first
+  // carried a NaN. One word per (layer, exchange, card) from nf_scan says that; the partials start zeroed so a row this
+  // chunk did not write cannot set a word.
+  const bool nf = engine::alchemist::debug_on();
+  if (nf) {
+    if (!nf_zero_) {
+      nf_zero_ = rt_->alloc_host((size_t)tmax_ * shape_.embd * 2);
+      std::memset(nf_zero_, 0, (size_t)tmax_ * shape_.embd * 2);
+      for (uint32_t d = 0; d < ncards_; d++)
+        nf_flags_[d] = static_cast<uint32_t *>(rt_->alloc_device(d, (size_t)2 * shape_.layers * ncards_ * 4));
+    }
+    L.copy(P.part, nf_zero_, (size_t)T * shape_.embd * 2);
+    L.copy(nf_flags_[dev], nf_zero_, (size_t)2 * shape_.layers * ncards_ * 4);
+  }
+  auto nf_flag = [&](uint32_t l, uint32_t which) {
+    const uint32_t n = T * shape_.embd;
+    L.launch(kernel(dev, "qwen4exp_nf_scan", "nf_scan"),
+             {P.part, n, nf_flags_[dev] + (size_t)(2 * l + which) * C + c}, (n + 16383) / 16384, 1, 1, 64);
+  };
   const bool gp2p = card.p2p;
   auto q4 = [&](const char *name) { return kernel(dev, prompt_module_, name); };
   const PromptPlan *pp = pplan_;
@@ -528,7 +547,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     return true;
   };
   auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
-    return pex_ + ((size_t)(e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
+    return pex_ + ((size_t)(pex_keep_ ? e : e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
   };
   // next_norm: the norm of the block that follows, done with the combine (p_hc_combine_norm), or null.
   auto exchange = [&](uint32_t l, uint32_t which, const float *inj, const float *next_norm) {
@@ -646,6 +665,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
+      if (nf) nf_flag(l, 0);
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
       dense(Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
@@ -702,6 +722,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
+      if (nf) nf_flag(l, 0);
     }
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
@@ -753,6 +774,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1)},
              shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
+    if (nf) nf_flag(l, 1);
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
     // DFlash 2 reads each run's last rows of the layer's output (dflash.cpp), from the card that holds them.
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
@@ -1026,9 +1048,37 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
                    "%ld card 1 %ld\n",
                    n, bad, seen, first, fetch_faults_[0], ncards_ > 1 ? fetch_faults_[1] : 0);
     }
-    // Debug: the GDN state at the chunk's end. The prompt path writes the state, and a chunk whose state is not finite
-    // has already poisoned every later row of the slot, whether or not its candidates show it.
-    for (uint32_t r = 0; r < nruns; r++) debug_gdn_state(runs[r].slot, "chunk's end", true);
+    // The first exchange whose partial was not finite, from the words nf_scan wrote: 768 bytes a chunk, and it names
+    // the layer and card the NaN started at.
+    uint32_t first_e = 0xffffffffu, first_card = 0;
+    std::vector<uint32_t> f((size_t)2 * shape_.layers * ncards_);
+    for (uint32_t c = 0; c < ncards_; c++) {
+      if (!nf_flags_[c]) continue;
+      cards_[c]->up->copy(f.data(), nf_flags_[c], (size_t)2 * shape_.layers * ncards_ * 4);
+      cards_[c]->up->synchronize();
+      for (uint32_t e = 0; e < 2 * shape_.layers; e++)
+        if (f[(size_t)e * ncards_ + c] && (first_e == 0xffffffffu || e < first_e)) first_e = e, first_card = c;
+    }
+    if (first_e != 0xffffffffu) {
+      std::fprintf(stderr, "engine debug: chunk's first exchange that is not finite: layer %u %s card %u\n",
+                   first_e / 2, first_e % 2 ? "moe" : "mixer", first_card);
+      // ALCHEMIST_NF_KEEP: where in that exchange. pex_ is host memory, so this reads it rather than copying it.
+      if (pex_keep_) {
+        const uint16_t *p = pex_ + ((size_t)first_e * page_classes_ + first_card) * tmax_ * shape_.embd;
+        uint32_t row = 0, dim = 0;
+        for (uint32_t i = 0; i < T * shape_.embd; i++)
+          if ((p[i] & 0x7c00u) == 0x7c00u) {
+            row = i / shape_.embd, dim = i % shape_.embd;
+            break;
+          }
+        std::fprintf(stderr, "engine debug: kept partials: row %u dim %u of that exchange (%04x)\n", row, dim,
+                     (unsigned)p[(size_t)row * shape_.embd + dim]);
+      }
+    }
+    // Debug: the GDN state at the chunk's end, only when this chunk's candidates are not finite: the readback is 108 MB
+    // a chunk, which moves the timing the failure depends on.
+    if (bad)
+      for (uint32_t r = 0; r < nruns; r++) debug_gdn_state(runs[r].slot, "chunk's end", true);
   }
   std::vector<std::vector<Candidate>> out(nruns);
   for (uint32_t r = 0; r < nruns; r++) {
