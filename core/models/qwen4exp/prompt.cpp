@@ -15,6 +15,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "models/qwen4exp/alchemist/capture.h"
+#include "models/qwen4exp/alchemist/capture_host.h"
 #include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/model_impl.h"
 #include "util/alchemist/debug.h"
@@ -89,6 +91,8 @@ void Model::load_prompt(Card &card) {
   P.gb = f32(T * 2 * card.nvh);
   const uint64_t ow = std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key);
   P.o16 = u16(T * ow);
+  P.alc_zero = static_cast<float *>(rt_->alloc_host(4));
+  *P.alc_zero = 0.0f;
   // Region A: the mix (n, nb, a), the experts (xg, hg, yg), or the PLE module (pk, N).
   {
     uint64_t mix = align256(T * shape_.hc_dim() * 2) * 2;
@@ -138,6 +142,18 @@ void Model::load_prompt(Card &card) {
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * Q_ATT_SLOTS;
   P.qt = u16(T * shape_.att_key * P.hp);
+  if (engine::alchemist::debug_on()) {
+    uint32_t s_stride = 0;
+    for (const Layer &L : card.layers) s_stride = std::max(s_stride, L.S ? (uint32_t)L.S_stride : 0u);
+    const engine::alchemist::CaptureLayout cap =
+        engine::alchemist::capture_layout(card.nq, P.hp, card.nkv, shape_.embd, shape_.hc_dim(), s_stride, (uint32_t)T);
+    P.cap_dump_bytes = cap.total;
+    P.cap_dump = static_cast<uint8_t *>(rt_->alloc_host(cap.total));
+    P.cap_hit = u32(8);
+    P.cap_status = u32(T * 4);
+    P.cap_o16_shadow = u16(T * ow);
+    std::fprintf(stderr, "engine debug: capture buffers: %.2f MiB a card\n", cap.total / 1048576.0);
+  }
   // The pooled keys split for p_idx_score_xmx (p_idx_ksplit).
   P.ikh = u16((uint64_t)kv_pages_ / card.C * shape_.idx_d);
   P.ikl = u16((uint64_t)kv_pages_ / card.C * shape_.idx_d);
@@ -459,6 +475,32 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const float one = 1.0f;
   const uint32_t zero = 0;
   const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
+  const bool cap_on = engine::alchemist::debug_on() && P.cap_dump;
+  ze_kernel_handle_t cap_scan = nullptr, cap_cells = nullptr, cap_dump = nullptr, cap_merge = nullptr;
+  engine::alchemist::CapturePointers cap_p{};
+  const uint32_t *cap_c0 = nullptr, *cap_c1 = nullptr;
+  if (cap_on) {
+    cap_scan = kernel(dev, "qwen4exp_capture", "capture_scan");
+    cap_cells = kernel(dev, "qwen4exp_capture", "capture_cells");
+    cap_dump = kernel(dev, "qwen4exp_capture", "capture_dump");
+    cap_merge = kernel(dev, "qwen4exp_capture", "p_idx_merge_dbg");
+    uint32_t s_stride = 0;
+    for (const Layer &Lc : card.layers) s_stride = std::max(s_stride, Lc.S ? (uint32_t)Lc.S_stride : 0u);
+    const engine::alchemist::CaptureLayout cap_l =
+        engine::alchemist::capture_layout(card.nq, P.hp, card.nkv, shape_.embd, shape_.hc_dim(), s_stride, T);
+    cap_p = engine::alchemist::capture_pointers(P.cap_dump, cap_l);
+    if (C > 1 && !gp2p) {
+      cap_c0 = picand_;
+      cap_c1 = picand_ + (size_t)tmax_ * shape_.idx_cand();
+    } else {
+      cap_c0 = P.cand;
+      cap_c1 = C > 1 ? (gp2p ? P.cand_peer : nullptr) : nullptr;
+    }
+    const uint32_t none = 0xffffffffu;
+    L.fill(P.cap_hit, &zero, 4, 8 * 4);
+    L.fill(P.cap_hit + 1, &none, 4, 3 * 4);
+    L.fill(P.cap_dump, &zero, 4, sizeof(::CaptureMeta));
+  }
   auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
                   uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
                   uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,
@@ -529,6 +571,48 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   };
   auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
     return pex_ + ((size_t)(engine::alchemist::debug_on() ? e : e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
+  };
+  auto capture_row = [&](uint32_t l, uint32_t which, uint32_t cr0, uint32_t cr1, bool cells_check) {
+    if (!cap_on || cr1 <= cr0) return;
+    const uint16_t *pex = pex_slot(2 * l + which, c);
+    L.launch(cap_scan, {P.part, shape_.embd, cr0, cr1, P.cap_hit, pex, 64u}, cr1 - cr0, 1, 1, 256);
+    if (cells_check)
+      L.launch(cap_cells, {P.cells, P.ncells, 0u, T, runs_p, opt_.max_ctx, P.cap_hit}, T, 1, 1, 256);
+    const Layer &Ly = card.layers[l];
+    const float *S = nullptr;
+    uint32_t s_stride = 0;
+    for (uint32_t q = l + 1; q-- > card.l0;) {
+      if (!card.layers[q].S) continue;
+      S = card.layers[q].S;
+      s_stride = (uint32_t)card.layers[q].S_stride;
+      break;
+    }
+    ::CaptureArgs a{};
+    a.layer = l;
+    a.mixer = which;
+    a.rows = T;
+    a.max_ctx = opt_.max_ctx;
+    a.npp = npp_;
+    a.kv_cells = kv_pages_ * KV_PAGE_CELLS;
+    a.nq = card.nq;
+    a.hp = P.hp;
+    a.nkv = card.nkv;
+    a.embd = shape_.embd;
+    a.hc_dim = shape_.hc_dim();
+    a.s_stride = s_stride;
+    a.cand_stride = CAP_CAND;
+    a.has_khost = Ly.khost ? 1u : 0u;
+    a.attn = Ly.attn ? 1u : 0u;
+    a.o16_stride = Ly.attn ? card.nq * shape_.att_key : card.nvh * shape_.gdn_d;
+    L.launch(cap_dump,
+             {P.cap_hit, cap_p.meta, P.cap_status, P.cells, P.ncells, cap_c0, cap_c1, P.qt, P.Q, P.cap_o16_shadow,
+              P.o16, P.part, pex,
+              P.kh, P.vh, Ly.khost, Ly.vhost, card.ptab, P.merged, P.blocks, P.bscores, P.R, S, runs_p, cap_p.cells,
+              cap_p.status, cap_p.cand, cap_p.cand + CAP_CAND, cap_p.qt, cap_p.q, cap_p.o16, cap_p.o16_live,
+              cap_p.part, cap_p.pex,
+              cap_p.kh, cap_p.vh, cap_p.khost, cap_p.vhost, cap_p.ptab, cap_p.cellmap, cap_p.merged, cap_p.blocks,
+              cap_p.bscores, cap_p.rrow, cap_p.srow, a},
+             1, 1, 1, 1024);
   };
   // next_norm: the norm of the block that follows, done with the combine (p_hc_combine_norm), or null.
   auto exchange = [&](uint32_t l, uint32_t which, const float *inj, const float *next_norm) {
@@ -645,6 +729,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(kernel(dev, "qwen4exp_gdn", "p_gdn_recur"),
                {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
+      if (cap_on) L.copy(P.cap_o16_shadow, P.o16, (size_t)T * card.nvh * shape_.gdn_d * 2);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
@@ -684,8 +769,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
         c0 = c == 0 ? P.cand : other;
         c1 = c == 0 ? other : P.cand;
       }
-      L.launch(q4("p_idx_merge"),
-               {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
+      if (cap_on)
+        L.launch(cap_merge, {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells, P.cap_status}, T, 1, 1,
+                 1024);
+      else
+        L.launch(q4("p_idx_merge"),
+                 {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
       L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows"),
                {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
                 Ly.vhost},
@@ -697,12 +786,19 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       for (uint32_t r = 0; r < runs; r++) {
         L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
                  (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
-        L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
-                 {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+        if (alchemist_pref_on() && rt_->cards()[dev].is_hpg())
+          L.launch(kernel(dev, "qwen4exp_attn_alc", "p_attn_xmx_alc"),
+                   {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16, P.alc_zero}, 1,
+                   (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+        else
+          L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
+                   {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
+                   (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
+      if (cap_on) L.copy(P.cap_o16_shadow, P.o16, (size_t)T * card.nq * shape_.att_key * 2);
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }
+    capture_row(l, 0, r0, r1, Ly.attn);
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
     // The MoE block.
@@ -753,6 +849,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1)},
              shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
+    capture_row(l, 1, r0, r1, false);
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
     // DFlash 2 reads each run's last rows of the layer's output (dflash.cpp), from the card that holds them.
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
@@ -1137,6 +1234,45 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     // a chunk, which moves the timing the failure depends on.
     if (bad)
       for (uint32_t r = 0; r < nruns; r++) debug_gdn_state(runs[r].slot, "chunk's end", true);
+    for (uint32_t cc = 0; cc < ncards_; cc++) {
+      PromptCard &PC = *cards_[cc]->pc;
+      if (!PC.cap_dump) continue;
+      const auto *m = reinterpret_cast<const ::CaptureMeta *>(PC.cap_dump);
+      if (m->magic != CAP_MAGIC) continue;
+      uint32_t ss = 0;
+      for (const Layer &Lc : cards_[cc]->layers) ss = std::max(ss, Lc.S ? (uint32_t)Lc.S_stride : 0u);
+      const auto lay = engine::alchemist::capture_layout(cards_[cc]->nq, PC.hp, cards_[cc]->nkv, shape_.embd,
+                                                         shape_.hc_dim(), ss, tmax_);
+      const auto cp = engine::alchemist::capture_pointers(PC.cap_dump, lay);
+      const uint32_t nc = std::min<uint32_t>(m->ncells, Q_IDX_CELLS);
+      std::vector<uint32_t> row(cp.cells, cp.cells + nc);
+      uint32_t over = 0, dup = 0, mx = 0;
+      for (uint32_t x : row) {
+        over += x >= m->nkv;
+        mx = std::max(mx, x);
+      }
+      std::sort(row.begin(), row.end());
+      for (uint32_t i = 1; i < row.size(); i++) dup += row[i] == row[i - 1];
+      char trg[32] = "";
+      if (m->trigger & CAP_PARTIAL) std::strcat(trg, " partial");
+      if (m->trigger & CAP_HOST) std::strcat(trg, " host");
+      if (m->trigger & CAP_CELLS) std::strcat(trg, " cells");
+      if (m->trigger & CAP_CELLS_ZERO) std::strcat(trg, " zero");
+      std::fprintf(stderr,
+                   "engine debug: capture card %u: trigger%s layer %u %s row %u dim %u bits 0x%04x; ncells %u (past "
+                   "the row %u, largest %u, duplicates %u); merge n0 %u n1 %u sorted %u inv 0x%08x; cells past the "
+                   "cache %u, K/V not finite %u, host first 0x%08x\n",
+                   cc, trg, m->layer, m->mixer ? "moe" : "mixer", m->row, m->dim, m->bits, m->ncells, over, mx, dup,
+                   m->st_n0, m->st_n1, m->st_flags, m->st_inv, m->cell_bad, m->kv_bad, m->host_bad);
+      static uint32_t cap_no = 0;
+      char path[160];
+      std::snprintf(path, sizeof path, "/tmp/alchemist-capture-%u-c%u.bin", cap_no++, cc);
+      if (FILE *f = std::fopen(path, "wb")) {
+        std::fwrite(PC.cap_dump, 1, (size_t)PC.cap_dump_bytes, f);
+        std::fclose(f);
+        std::fprintf(stderr, "engine debug: capture written to %s\n", path);
+      }
+    }
   }
   std::vector<std::vector<Candidate>> out(nruns);
   for (uint32_t r = 0; r < nruns; r++) {
