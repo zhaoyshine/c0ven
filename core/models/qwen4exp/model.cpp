@@ -298,12 +298,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     pngram16_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 2));
     std::memset(pngram16_, 0, (size_t)tmax_ * shape_.embd * 2);
     if (any_no_p2p_pair) {
-      // ALCHEMIST_NF_KEEP keeps every layer's exchange partials, so the chunk that first carried a NaN can be read back
-      // with its values; the default reuses two slots and reports one word a layer (nf_scan).
-      pex_keep_ = engine::alchemist::nf_keep();
-      const uint32_t slots = pex_keep_ ? 2 * shape_.layers : 2;
+      // ALCHEMIST_DEBUG keeps every layer's two exchanges instead of the two slots the copies reuse: a chunk that ends
+      // with a NaN then names the layer and card whose exchange carried it first. The cost is pinned host memory,
+      // 2 * layers * cards * chunk rows * 2,560 * 2 bytes.
+      const uint32_t slots = engine::alchemist::debug_on() ? 2 * shape_.layers : 2;
       pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)slots * page_classes_ * tmax_ * shape_.embd * 2));
-      if (pex_keep_)
+      if (slots > 2)
         std::fprintf(stderr, "engine: debug: every layer's exchange partials kept: %.2f GiB\n",
                      2.0 * slots * page_classes_ * tmax_ * shape_.embd * 2 / (1ull << 30));
       picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)page_classes_ * tmax_ * shape_.idx_cand() * 4));

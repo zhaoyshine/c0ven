@@ -21,17 +21,6 @@ inline bool debug_on() {
   return on;
 }
 
-// Whether the prompt path keeps every layer's exchange partials instead of the two the copies reuse: ALCHEMIST_NF_KEEP,
-// which costs 2 * layers * cards * chunk rows * 2,560 * 2 bytes of pinned memory and lets a chunk read back the first
-// exchange that was not finite, with its values, rather than one word about it.
-inline bool nf_keep() {
-  static const bool on = [] {
-    const char *v = std::getenv("ALCHEMIST_NF_KEEP");
-    return v && *v && std::strcmp(v, "0") != 0;
-  }();
-  return on;
-}
-
 // Whether the KV split's remap waits for the steps instead of running beside them: ALCHEMIST_SYNC_REMAP, for the runs
 // that tell a remap from the reads it may break.
 inline bool sync_remap() {

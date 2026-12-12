@@ -450,25 +450,6 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     L.trace(P.trace[key], cap);
   }
   const uint32_t c = card.c, C = card.C, dev = card.dev;
-  // Debug: the exchange partials are two deep and every layer reuses them, so a chunk cannot read back which layer first
-  // carried a NaN. One word per (layer, exchange, card) from nf_scan says that; the partials start zeroed so a row this
-  // chunk did not write cannot set a word.
-  const bool nf = engine::alchemist::debug_on();
-  if (nf) {
-    if (!nf_zero_) {
-      nf_zero_ = rt_->alloc_host((size_t)tmax_ * shape_.embd * 2);
-      std::memset(nf_zero_, 0, (size_t)tmax_ * shape_.embd * 2);
-      for (uint32_t d = 0; d < ncards_; d++)
-        nf_flags_[d] = static_cast<uint32_t *>(rt_->alloc_device(d, (size_t)2 * shape_.layers * ncards_ * 4));
-    }
-    L.copy(P.part, nf_zero_, (size_t)T * shape_.embd * 2);
-    L.copy(nf_flags_[dev], nf_zero_, (size_t)2 * shape_.layers * ncards_ * 4);
-  }
-  auto nf_flag = [&](uint32_t l, uint32_t which) {
-    const uint32_t n = T * shape_.embd;
-    L.launch(kernel(dev, "qwen4exp_nf_scan", "nf_scan"),
-             {P.part, n, nf_flags_[dev] + (size_t)(2 * l + which) * C + c}, (n + 16383) / 16384, 1, 1, 64);
-  };
   const bool gp2p = card.p2p;
   auto q4 = [&](const char *name) { return kernel(dev, prompt_module_, name); };
   const PromptPlan *pp = pplan_;
@@ -547,7 +528,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     return true;
   };
   auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
-    return pex_ + ((size_t)(pex_keep_ ? e : e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
+    return pex_ + ((size_t)(engine::alchemist::debug_on() ? e : e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
   };
   // next_norm: the norm of the block that follows, done with the combine (p_hc_combine_norm), or null.
   auto exchange = [&](uint32_t l, uint32_t which, const float *inj, const float *next_norm) {
@@ -665,7 +646,6 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
-      if (nf) nf_flag(l, 0);
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
       dense(Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
@@ -722,7 +702,6 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
-      if (nf) nf_flag(l, 0);
     }
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
@@ -774,7 +753,6 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1)},
              shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
-    if (nf) nf_flag(l, 1);
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
     // DFlash 2 reads each run's last rows of the layer's output (dflash.cpp), from the card that holds them.
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
@@ -832,6 +810,71 @@ std::vector<Candidate> Model::prompt(uint32_t slot, uint32_t pos0, const int32_t
                                      int32_t p2, const int32_t *next, uint32_t next_n) {
   const PromptRun run{slot, pos0, tokens, n, p1, p2};
   return std::move(prompt_runs(&run, 1, next, next_n)[0]);
+}
+
+// Debug: the buffers the chunk read at one layer, for the chunk whose first exchange was not finite. The 8-bit K and V
+// are host memory, so their scan reads them in place; the indexer's pooled keys, p_kv16's fp16 K and V and the cells are
+// device memory and come back through the card's immediate list. No list is running here.
+void Model::debug_chunk_inputs(uint32_t l, uint32_t c, uint32_t pos0, uint32_t n, uint32_t T) {
+  Card &card = *cards_[c];
+  const Layer &Ly = card.layers[l];
+  PromptCard &P = *card.pc;
+  const uint64_t page_bytes = (uint64_t)KV_PAGE_CELLS * card.nkv * shape_.kv_head_bytes();
+  // Every Q8_0 block's scale: finite, and small enough that d * 127 is an fp16 value at all.
+  auto kv = [&](const char *what, const uint8_t *p) {
+    if (!p) {
+      std::fprintf(stderr, "engine debug: layer %u card %u %s: no buffer\n", l, c, what);
+      return;
+    }
+    const uint64_t bytes = (uint64_t)kv_pages_ * page_bytes, blocks = bytes / Q8_BLOCK;
+    uint32_t bad = 0, big = 0;
+    for (uint64_t k = 0; k < blocks; k++) {
+      uint16_t h;
+      std::memcpy(&h, p + k * Q8_BLOCK, 2);
+      if ((h & 0x7c00u) == 0x7c00u) bad++;
+      else if (std::fabs((double)ggml_fp16_to_fp32(h)) * 127.0 > 65504.0) big++;
+    }
+    std::fprintf(stderr, "engine debug: layer %u card %u %s: %u of %llu scales not finite, %u with |d| * 127 past fp16\n",
+                 l, c, what, bad, (unsigned long long)blocks, big);
+  };
+  kv("khost", Ly.khost);
+  kv("vhost", Ly.vhost);
+  // The indexer's pooled keys, the pages this chunk wrote.
+  if (Ly.pooled) {
+    const uint32_t own = kv_pages_ / page_classes_;
+    const uint32_t pages = std::min<uint32_t>(own, (pos0 + n) / KV_PAGE_CELLS + 1);
+    std::vector<float> v((size_t)pages * shape_.idx_d);
+    card.up->copy(v.data(), Ly.pooled, v.size() * 4);
+    card.up->synchronize();
+    uint32_t bad = 0;
+    for (float x : v) bad += !std::isfinite(x);
+    std::fprintf(stderr, "engine debug: layer %u card %u pooled: %u of %zu not finite\n", l, c, bad, v.size());
+  }
+  // The fp16 K and V p_kv16 made from the cache for this chunk's attention, by position.
+  const uint32_t rows = std::min<uint32_t>(pos0 + n, (uint32_t)opt_.max_ctx);
+  for (int half = 0; half < 2; half++) {
+    const uint16_t *p = half ? P.vh : P.kh;
+    if (!p) continue;
+    std::vector<uint16_t> v((size_t)rows * card.nkv * shape_.att_key);
+    card.up->copy(v.data(), p, v.size() * 2);
+    card.up->synchronize();
+    uint32_t bad = 0;
+    for (uint16_t h : v) bad += (h & 0x7c00u) == 0x7c00u;
+    std::fprintf(stderr, "engine debug: layer %u card %u %s: %u of %zu not finite\n", l, c, half ? "vh" : "kh", bad,
+                 v.size());
+  }
+  // The cells the indexer chose. A cell number is within one page, so a number past the page's cells reads another
+  // page's bytes.
+  {
+    const size_t nc = (size_t)T * shape_.idx_cells();
+    std::vector<uint32_t> v(nc);
+    card.up->copy(v.data(), P.cells, nc * 4);
+    card.up->synchronize();
+    uint32_t over = 0;
+    for (uint32_t x : v) over += x >= KV_PAGE_CELLS;
+    std::fprintf(stderr, "engine debug: layer %u card %u cells: %u of %zu past the page's %u cells\n", l, c, over, nc,
+                 (unsigned)KV_PAGE_CELLS);
+  }
 }
 
 std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, uint32_t nruns, const int32_t *next,
@@ -1048,32 +1091,27 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
                    "%ld card 1 %ld\n",
                    n, bad, seen, first, fetch_faults_[0], ncards_ > 1 ? fetch_faults_[1] : 0);
     }
-    // The first exchange whose partial was not finite, from the words nf_scan wrote: 768 bytes a chunk, and it names
-    // the layer and card the NaN started at.
-    uint32_t first_e = 0xffffffffu, first_card = 0;
-    std::vector<uint32_t> f((size_t)2 * shape_.layers * ncards_);
-    for (uint32_t c = 0; c < ncards_; c++) {
-      if (!nf_flags_[c]) continue;
-      cards_[c]->up->copy(f.data(), nf_flags_[c], (size_t)2 * shape_.layers * ncards_ * 4);
-      cards_[c]->up->synchronize();
-      for (uint32_t e = 0; e < 2 * shape_.layers; e++)
-        if (f[(size_t)e * ncards_ + c] && (first_e == 0xffffffffu || e < first_e)) first_e = e, first_card = c;
-    }
+    // Every layer's two exchanges are in pex_ (debug: one slot a layer), so the first of them that is not finite is the
+    // first place the NaN reached the residual, and reading it costs no copy: pex_ is host memory. Rows past the ones
+    // this chunk wrote hold an earlier chunk's values and are not read.
+    uint32_t first_e = 0xffffffffu, first_card = 0, first_row = 0, first_dim = 0;
+    if (bad)
+      for (uint32_t e = 0; e < 2 * shape_.layers && first_e == 0xffffffffu; e++)
+        for (uint32_t c = 0; c < ncards_ && first_e == 0xffffffffu; c++) {
+          const uint16_t *p = pex_ + ((size_t)e * page_classes_ + c) * tmax_ * shape_.embd;
+          for (uint32_t r = 0; r < n && first_e == 0xffffffffu; r++)
+            for (uint32_t i = 0; i < shape_.embd; i++)
+              if ((p[(size_t)r * shape_.embd + i] & 0x7c00u) == 0x7c00u) {
+                first_e = e, first_card = c, first_row = r, first_dim = i;
+                break;
+              }
+        }
     if (first_e != 0xffffffffu) {
-      std::fprintf(stderr, "engine debug: chunk's first exchange that is not finite: layer %u %s card %u\n",
-                   first_e / 2, first_e % 2 ? "moe" : "mixer", first_card);
-      // ALCHEMIST_NF_KEEP: where in that exchange. pex_ is host memory, so this reads it rather than copying it.
-      if (pex_keep_) {
-        const uint16_t *p = pex_ + ((size_t)first_e * page_classes_ + first_card) * tmax_ * shape_.embd;
-        uint32_t row = 0, dim = 0;
-        for (uint32_t i = 0; i < T * shape_.embd; i++)
-          if ((p[i] & 0x7c00u) == 0x7c00u) {
-            row = i / shape_.embd, dim = i % shape_.embd;
-            break;
-          }
-        std::fprintf(stderr, "engine debug: kept partials: row %u dim %u of that exchange (%04x)\n", row, dim,
-                     (unsigned)p[(size_t)row * shape_.embd + dim]);
-      }
+      const uint32_t bl = first_e / 2;
+      std::fprintf(stderr,
+                   "engine debug: chunk's first exchange that is not finite: layer %u %s card %u, row %u dim %u\n", bl,
+                   first_e % 2 ? "moe" : "mixer", first_card, first_row, first_dim);
+      debug_chunk_inputs(bl, first_card, runs[0].pos0, n, T);
     }
     // Debug: the GDN state at the chunk's end, only when this chunk's candidates are not finite: the readback is 108 MB
     // a chunk, which moves the timing the failure depends on.

@@ -122,17 +122,14 @@ engine debug: layer 41 slot 0 card 0 conv state: 15360 of 15360 not finite; firs
 | `model.cpp` `dump_card_buffers` | 第一坏层的 `S`/`conv_state`/`R`/`inj[0]`/`inj[1]`/`x`，双卡，缓冲缺失打印 `no buffer`；`R`/`inj`/`x` 标明是"步末的值" | `R`/`inj`/`x` 是滚动缓冲，步末只代表最后一层，不能当 `l` 层的输入 |
 | `model.cpp` `debug_gdn_state` | 每个 GDN 层的 `S`：两卡的 `max·|S|`、inf 数、NaN 数；安静模式只打非有限的层 + 两卡的 `max·|S|` 汇总 | 量级区分"增长到 inf 再 inf-inf"与"一步跳到 NaN"；只在没有列表运行时调用 |
 | `debug.h` `bad_last()` | `thread_local` | 原先是全局 flag：两张卡的 miss 回调在不同线程，一个线程置位、另一个线程 `take`，报出来的层号会是错的 |
-| `alchemist/nf_scan.cl` + `prompt.cpp` | `chunk's first exchange that is not finite: layer L mixer/moe card C` | 交换缓冲只有两槽、每层复用，chunk 末读不出是哪一层先坏；每层写完后扫一遍自己的 partial，写一个 bit，chunk 末只读 768 字节 |
-| `ALCHEMIST_NF_KEEP=1` | `kept partials: row R dim D of that exchange` | 每层独占一个交换槽（48 层 × 2 × 2 卡 × T × 2,560 × 2 字节，本机 chunk 4352 时 4.28 GiB 固定内存），chunk 末直接扫 host 内存拿首发位置 |
+| `pex_` 每层一个交换槽（仅 debug） | `chunk's first exchange that is not finite: layer L mixer/moe card C, row R dim D` | 交换缓冲原先只有两槽、每层复用，chunk 末只剩最后两层；分层后是 host 内存，扫描零拷贝。48 层 × 2 交换 × 2 卡 × 4,352 行 × 2,560 × 2 B = 4.28 GB 固定内存 |
+| `debug_chunk_inputs`（同一命中点） | 该层 `khost`/`vhost` 的每个 Q8_0 `scale`（非有限数、`|d| * 127` 超 fp16 的数）、`pooled` 到本 chunk 写到的页、`P.kh`/`P.vh` 到 `pos0 + n`、`P.cells` 里越过页内单元数的下标 | 首发层确定后立刻查它自己的输入，而不是再猜 |
 
 ## 怎么复现
 
 ```sh
 # 交互式（自己抓日志）
 ALCHEMIST_DEBUG=1 make start 2>&1 | tee /tmp/alchemist-debug.log
-
-# 带每层交换缓冲（4.28 GiB 固定内存，chunk 4352 时）
-ALCHEMIST_DEBUG=1 ALCHEMIST_NF_KEEP=1 make start 2>&1 | tee /tmp/alchemist-debug.log
 
 # 或者脚本跑，每轮重启服务（塌的都发生在"刚起服务的第一条请求"上）
 /home/x570/workspace/ai/dual-intel-arc-a770-llm-bench/qwen3.8-flash-next-c0ven-iq3-s/.venv/bin/python \
@@ -156,16 +153,15 @@ ALCHEMIST_DEBUG=1 ALCHEMIST_NF_KEEP=1 make start 2>&1 | tee /tmp/alchemist-debug
 在 `p_attn_prep`/`p_kv_flush` 里先写（有限），NaN 只进了 `P.R` 与后来 MoE 的输入。三次命中都发生在 30k 之后，
 与 `L.raw`/`L.pooled` 的 2 MiB 动态块、`p_kv16` 的 fp16 转换、`P.kh`/`P.vh` 的大 buffer 映射同时进入新范围。
 
-按两轮跑：
+一次命中（`ALCHEMIST_DEBUG=1`）给出三样东西：
 
-1. 默认（不带 `ALCHEMIST_NF_KEEP`）：`chunk's first exchange that is not finite` 直接给出层、交换与卡。若它正是
-   `L - 1` 的 mixer，就确认了首发点。
-2. 带 `ALCHEMIST_NF_KEEP=1`：同一行再加 `kept partials: row R dim D`，以及那一层的交换缓冲仍然完整可用。
+1. `chunk's first exchange that is not finite: layer L mixer/moe card C, row R dim D`：哪一层、第一次交换还是第二次、
+   哪张卡、哪一行哪一维。若它正是 `L - 1` 的 mixer，首发点就定了。
+2. 同一命中点回读该层的输入：`khost`/`vhost` 的 Q8_0 `scale`、`pooled`、`P.kh`/`P.vh`、`P.cells` 越界数。哪一项
+   先坏，就知道 attention 是读到了坏输入还是自己算出了 NaN。
+3. `chunk's end` 的 `max·|S|`：状态是增长到 inf 还是直接跳到 NaN。
 
-拿到层之后，按它自己的输入查：
-
-- `Ly.khost` / `Ly.vhost` 里所有 Q8_0 块的 `half d` 是否全有限且 `|d * 127| <= 65504`；
-- `Ly.pooled`（到 `pos0 + n`）与 `P.kh` / `P.vh`（到 `pos0 + n`）是否含非有限值；
-- `P.cells` 是否有 `>= KV_PAGE_CELLS` 的越界索引（`kv_cell` 的单元号以页为界，不是以 `pos0 + n` 为界）。
+代价：每层交换缓冲 4.28 GB 固定内存（`vm.nr_hugepages` 还回系统后本机可用 43 GB），且只在 `ALCHEMIST_DEBUG=1` 下
+分配；不设这个变量时仍是两槽、不打印任何东西。
 
 `--deterministic` 与 `with w=1` 两个"排除项"都不该再当证据用，理由见上面两节。
