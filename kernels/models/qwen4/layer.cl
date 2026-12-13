@@ -222,7 +222,6 @@ __kernel void gdn_conv_commit(__global const float *wm, __global float *state, u
 // The recurrence's state by column: value column j of a head is 4 neighbouring lanes of one sub-group, lane part p
 // holding the column's state entries S[j][32p .. 32p+31] in registers. Sums over the column's 128 entries are each
 // lane's 32 in order, then the 4 parts by xor shuffles, which give all 4 lanes the same bits.
-#define GDN_PARTS 4
 #define GDN_PER (Q_GDN_D / GDN_PARTS)
 static inline float gdn_sum4(float x) {
   x += sub_group_shuffle_xor(x, 1);
@@ -276,10 +275,7 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
   const uint nr = plan->nrows, g = get_group_id(1);
   uint r0 = 0, r1 = nr;
   if (!window) {
-    bool apart = true;
-    for (uint a = 0; a < nr && apart; a++)
-      for (uint b = a + 1; b < nr; b++) apart = apart && plan->rows[a].slot != plan->rows[b].slot;
-    if (apart) r0 = g, r1 = min(g + 1, nr);
+    if (plan->apart) r0 = g, r1 = min(g + 1, nr);
     else if (g > 0) return;
   } else if (plan->rows[nr - 1].slot != plan->rows[0].slot) {
     uint k = 0;
@@ -324,12 +320,83 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
   }
 }
 
+// Each group owns one tile of value columns for wide distinct-slot steps. o holds unnormalized values for gdn_output.
+REQD_SG __kernel void gdn_recur_tiled(__global const float *u, uint nch, __global const float *ab,
+                                      __global const float *A, __global const float *dt, __global float *gb,
+                                      __global float *S, ulong slot_stride, uint nkh, uint nvh,
+                                      __global const StepPlan *plan, __global float *o) {
+  __local float q[Q_GDN_D], k[Q_GDN_D];
+  const uint lv = get_group_id(0), tile = get_group_id(2), lid = get_local_id(0), p = lid % GDN_PARTS;
+  const uint j = tile * (Q_GDN_D / GDN_TILES) + lid / GDN_PARTS;
+  const uint kh = lv % nkh;
+  const bool window = plan->window != 0;
+  const ulong col = ((ulong)lv * Q_GDN_D + j) * Q_GDN_D;
+  // Rows of distinct slots are independent. Outside a window, work-group (lv, r) takes row r if every row is another
+  // slot's, else (lv, 0) takes all. A window has one run of rows a slot: (lv, g) takes the g-th run, and with one run,
+  // the common case, (lv, 0) takes it without looking for runs.
+  const uint nr = plan->nrows, g = get_group_id(1);
+  uint r0 = 0, r1 = nr;
+  if (!window) {
+    if (plan->apart) r0 = g, r1 = min(g + 1, nr);
+    else if (g > 0) return;
+  } else if (plan->rows[nr - 1].slot != plan->rows[0].slot) {
+    uint k = 0;
+    for (r0 = 0; r0 < nr && k < g; r0++) k += r0 + 1 < nr && plan->rows[r0 + 1].slot != plan->rows[r0].slot;
+    if (r0 >= nr) return;
+    for (r1 = r0 + 1; r1 < nr && plan->rows[r1].slot == plan->rows[r0].slot;) r1++;
+  } else if (g > 0) {
+    return;
+  }
+  float st[GDN_PER];
+  for (uint r = r0; r < r1; r++) {
+    __global float *sr = S + plan->rows[r].slot * slot_stride + col;
+    if (r == r0 || !window || plan->rows[r].slot != plan->rows[r - 1].slot) gdn_load(sr, p, st);
+    __global const float *ur = u + (ulong)r * nch;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < Q_GDN_D) {
+      q[lid] = ur[kh * Q_GDN_D + lid];
+      k[lid] = ur[(nkh + kh) * Q_GDN_D + lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v = ur[(2 * nkh + lv) * Q_GDN_D + j];
+    // The gates (2.2): ab rows hold alpha[nvh] then beta_raw[nvh]; gb rows keep g[nvh] then beta[nvh] for the commit.
+    __global const float *a = ab + (ulong)r * 2 * nvh;
+    const float g = A[lv] * softplus(a[lv] + dt[lv]), beta = sigmoid(a[nvh + lv]);
+    if (tile == 0 && lid == 0) {
+      gb[(ulong)r * 2 * nvh + lv] = g;
+      gb[(ulong)r * 2 * nvh + nvh + lv] = beta;
+    }
+    float out = gdn_step(st, p, k, q, v, exp(g), beta);
+    if (!window) gdn_store(sr, p, st);
+    if (p == 0) o[((ulong)r * nvh + lv) * Q_GDN_D + j] = out * rsqrt((float)Q_GDN_D);
+  }
+}
+
+// Normalize across the full head. Keep each square in lane zero of its column's quartet so the sum has
+// the same order as the recurrence. One group per (head, row) packs the gated values for the projection.
+REQD_SG __kernel void gdn_output(__global const float *o, __global const float *norm, __global const float *z,
+                                 uint nvh, __global const StepPlan *plan, __global uchar *oa) {
+  __local float red[64], os[Q_GDN_D];
+  const uint lv = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
+  ROW_OR_RETURN(r)
+  const uint j = lid / GDN_PARTS, p = lid % GDN_PARTS, K = nvh * Q_GDN_D;
+  const ulong i = ((ulong)r * nvh + lv) * Q_GDN_D + j;
+  float x = p == 0 ? o[i] : 0.0f;
+  float ss = wg_sum(x * x, red);
+  if (p == 0) os[j] = x * rsqrt(ss / (float)Q_GDN_D + Q_EPS) * norm[j] * sigmoid(z[i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  uint sg = sg_id();
+  if (sg < Q_GDN_D / 32)
+    a8_store(vload2(sg_lane(), os + 32 * sg), oa + (ulong)r * (K + K / 8), K, lv * (Q_GDN_D / 32) + sg);
+}
+
 // The commit of a window's DeltaNet state: each run's accepted rows replayed on its slot's state from the window's u
-// (rows nch apart) and gb. Groups nvh, 512.
+// (rows nch apart) and gb. Each group owns the same columns as gdn_recur.
 REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
                                  ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
   __local float q[Q_GDN_D], k[Q_GDN_D];
-  const uint lv = get_group_id(0), lid = get_local_id(0), j = lid / GDN_PARTS, p = lid % GDN_PARTS;
+  const uint lv = get_group_id(0), tile = get_group_id(2), lid = get_local_id(0), p = lid % GDN_PARTS;
+  const uint j = tile * (Q_GDN_D / GDN_TILES) + lid / GDN_PARTS;
   const uint kh = lv % nkh;
   for (uint run = 0; run < cp->nruns; run++) {
     __global const CommitRun *cr = cp->runs + run;
@@ -480,10 +547,9 @@ __kernel void idx_score(__global const float *iq, __global const float *pooled, 
   scores[(ulong)r * nb_max + lb] = score;
 }
 
-// A row's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks, in block order, as (block, score) pairs, after
-// their count: cand rows IDX_CAND words apart. Rows within the width take every cell and send none. Groups (width),
+// A row's candidates on this card: its best Q_IDX_BLOCKS blocks, in block order, as (block, score) pairs, after
+// their count: cand rows Q_IDX_CAND words apart. Rows within the width take every cell and send none. Groups (width),
 // TOPK_WG.
-#define IDX_CAND (2 * (Q_IDX_BLOCKS + 1) + 2)
 REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __global const StepPlan *plan,
                                __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all, uint c,
                                uint C) {
@@ -492,15 +558,15 @@ REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __glob
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   uint nkv = plan->rows[r].pos + 1;
-  __global uint *cand = cand_all + (ulong)r * IDX_CAND;
+  __global uint *cand = cand_all + (ulong)r * Q_IDX_CAND;
   if (nkv <= Q_IDX_CELLS) {
     if (lid == 0) cand[0] = 0;
     return;
   }
   uint own = idx_own(nkv / Q_IDX_BLOCK, c, C);
-  __global uint *blocks = blocks_all + (ulong)r * (Q_IDX_BLOCKS + 1);
-  __global float *bscores = bscores_all + (ulong)r * (Q_IDX_BLOCKS + 1);
-  uint got = topk_select(scores + (ulong)r * nb_max, own, Q_IDX_BLOCKS + 1, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)r * Q_IDX_BLOCKS;
+  __global float *bscores = bscores_all + (ulong)r * Q_IDX_BLOCKS;
+  uint got = topk_select(scores + (ulong)r * nb_max, own, Q_IDX_BLOCKS, blocks, bscores, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
   for (uint i = lid; i < got; i += TOPK_WG) vstore2((uint2)(blocks[i] * C + c, as_uint(bscores[i])), 1 + i, cand);
   if (lid == 0) cand[0] = got;
@@ -516,16 +582,14 @@ static inline uint idx_below(__local const uint *l, uint n, uint b) {
   return lo;
 }
 
-// The cells row r attends to (3.4, steps 5-6), increasing, into cells[r] (Q_IDX_CELLS apart) and ncells[r], alike on
-// all cards: every cached position up to llama.cpp's 2,051; beyond, the tail after the last whole block, the 512 best
-// blocks and the first cells of the 513th, from the cards' candidates (cand: C blocks of width rows, IDX_CAND words a
-// row) merged in block order, so ties go to the lower block as on one card. Groups (width), TOPK_WG.
+// Merge the cards' candidates in block order so lower block IDs win ties across cards.
+// Emit the selected whole blocks in order, followed by every cell of the unfinished block.
 REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint width, __global const StepPlan *plan,
-                                __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
+                                __global float *merged_all, __global uint *blocks_all,
                                 __global uint *cells_all, __global uint *ncells) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
-  __local uint mb[2 * (Q_IDX_BLOCKS + 1)], lb[2][Q_IDX_BLOCKS + 1];
+  __local uint mb[2 * Q_IDX_BLOCKS], lb[2][Q_IDX_BLOCKS];
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   uint nkv = plan->rows[r].pos + 1;
@@ -536,9 +600,9 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
     return;
   }
   // The cards' lists (C is 1 or 2) are host memory: read in one round trip, a count and a pair per work-item (a list
-  // has at most Q_IDX_BLOCKS + 1 < TOPK_WG pairs), with the blocks copied to local memory for the searches.
-  __global const uint *c0 = cand_all + (ulong)r * IDX_CAND, *c1 = cand_all + ((ulong)width + r) * IDX_CAND;
-  const bool has = lid <= Q_IDX_BLOCKS;
+  // has at most Q_IDX_BLOCKS < TOPK_WG pairs), with the blocks copied to local memory for the searches.
+  __global const uint *c0 = cand_all + (ulong)r * Q_IDX_CAND, *c1 = cand_all + ((ulong)width + r) * Q_IDX_CAND;
+  const bool has = lid < Q_IDX_BLOCKS;
   uint n0 = c0[0], n1 = C > 1 ? c1[0] : 0;
   uint2 p0 = has ? vload2(1 + lid, c0) : (uint2)(0), p1 = has && C > 1 ? vload2(1 + lid, c1) : (uint2)(0);
   if (lid < n0) lb[0][lid] = p0.x;
@@ -546,7 +610,7 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
   barrier(CLK_LOCAL_MEM_FENCE);
   // The merged list, by block: each candidate's place is its rank in its own list plus the other list's candidates
   // of lower blocks.
-  __global float *merged = merged_all + (ulong)r * 2 * (Q_IDX_BLOCKS + 1);
+  __global float *merged = merged_all + (ulong)r * 2 * Q_IDX_BLOCKS;
   const uint total = n0 + n1;
   if (lid < n0) {
     uint at = lid + idx_below(lb[1], n1, p0.x);
@@ -559,33 +623,16 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
     merged[at] = as_float(p1.y);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  __global uint *blocks = blocks_all + (ulong)r * (Q_IDX_BLOCKS + 1);
-  __global float *bscores = bscores_all + (ulong)r * (Q_IDX_BLOCKS + 1);
-  uint nb = nkv / Q_IDX_BLOCK, tail = nkv - nb * Q_IDX_BLOCK;
-  uint extra = Q_IDX_CELLS - Q_IDX_TOPK - tail;  // cells of the 513th block: 3 - tail
-  uint want = Q_IDX_BLOCKS + (extra > 0 ? 1 : 0);
-  topk_select(merged, total, want, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)r * Q_IDX_BLOCKS;
+  topk_select(merged, total, Q_IDX_BLOCKS, blocks, 0, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  for (uint i = lid; i < want; i += TOPK_WG) blocks[i] = mb[blocks[i]];
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  // The 513th best is the lowest score among the chosen (the last such in block order); want <= TOPK_WG.
-  uint worst = want;
-  if (extra > 0) {
-    const float s = lid < want ? bscores[lid] : INFINITY;
-    const float least = work_group_reduce_min(s);
-    worst = work_group_reduce_max(lid < want && s == least ? lid : 0u);
+  if (lid < Q_IDX_BLOCKS) {
+    uint first = mb[blocks[lid]] * Q_IDX_BLOCK;
+    for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[lid * Q_IDX_BLOCK + k] = first + k;
   }
-  for (uint i = lid; i < want; i += TOPK_WG) {
-    uint b = blocks[i];
-    if (i == worst) {
-      for (uint t = 0; t < extra; t++) cells[4 * i + t] = 4 * b + t;
-    } else {
-      uint at = i < worst ? 4 * i : 4 * (i - 1) + extra;
-      for (uint t = 0; t < Q_IDX_BLOCK; t++) cells[at + t] = 4 * b + t;
-    }
-  }
-  if (lid < tail) cells[Q_IDX_TOPK + extra + lid] = nb * Q_IDX_BLOCK + lid;
-  if (lid == 0) ncells[r] = Q_IDX_CELLS;
+  const uint tail = nkv % Q_IDX_BLOCK;
+  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid;
+  if (lid == 0) ncells[r] = Q_IDX_TOPK + tail;
 }
 
 // Attention over the chosen cells (3.5) and the output gate (3.6), split so every core has work: work-group (KV

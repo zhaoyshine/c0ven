@@ -81,6 +81,23 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   s.idx_d = size_of(meta, "attention.indexer.key_length");
   s.idx_topk = size_of(meta, "attention.indexer.top_k");
   s.compress_ratios = ints_of(meta, "attention.compress_ratios");
+  if (meta.contains("qwen4exp.nextn_predict_layers")) {
+    const uint32_t nextn = size_of(meta, "nextn_predict_layers");
+    if (nextn && (nextn >= s.layers || s.compress_ratios.size() != s.layers))
+      throw std::runtime_error("nextn_predict_layers and attention.compress_ratios do not match block_count");
+    for (uint32_t l = s.layers - nextn; l < s.layers; l++) {
+      const std::string block = "blk." + std::to_string(l) + ".";
+      const auto first = tensors.lower_bound(block);
+      if (first == tensors.end() || !first->first.starts_with(block)) continue;
+      const std::string prediction = block + "nextn.";
+      const auto tail = tensors.lower_bound(prediction);
+      if (tail == tensors.end() || !tail->first.starts_with(prediction))
+        throw std::runtime_error("nextn_predict_layers includes " + block + " but it has no nextn.* tensors");
+    }
+    // NextN blocks follow the decoder; the drafter loads its own weights.
+    s.layers -= nextn;
+    if (nextn) s.compress_ratios.resize(s.layers);
+  }
   if (!s.compress_ratios.empty())
     s.idx_block = (uint32_t)*std::max_element(s.compress_ratios.begin(), s.compress_ratios.end());
   s.attn_interval = size_of(meta, "full_attention_interval");
@@ -197,12 +214,23 @@ std::string expert_module(const std::string &base, uint32_t experts) {
   return experts == kBuiltExperts ? base : base + "_e" + std::to_string(experts);
 }
 
+static std::string mtp_module(uint32_t n) {
+  if (!experts_built(n))
+    throw std::runtime_error("the MTP router has no kernel module for " + std::to_string(n) + " experts");
+  return expert_module("qwen4exp", n);
+}
+
 MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_mtp_shape(dir, target, tensors, [](uint32_t n) {
-    if (!experts_built(n))
-      throw std::runtime_error("the MTP router has no kernel module for " + std::to_string(n) + " experts");
-    return expert_module("qwen4exp", n);
-  });
+  return qwen_family::bind_mtp_shape(dir, target, tensors, mtp_module);
+}
+
+MtpShape read_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf) {
+  return qwen_family::bind_mtp_shape(path, target, gguf, mtp_module);
+}
+
+MtpShape read_gguf_mtp_shape(const Shape &target, const std::map<std::string, GgufValue> &meta,
+                             const std::map<std::string, GgufTensor> &tensors) {
+  return qwen_family::bind_gguf_mtp_shape(target, meta, tensors, mtp_module);
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {

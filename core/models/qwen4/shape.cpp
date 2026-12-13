@@ -241,9 +241,16 @@ std::string Shape::expert_module(const std::string &op, uint32_t count) {
 bool matches_embedding(int64_t width) { return width == Q_EMBD; }
 
 MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_mtp_shape(dir, target, tensors, [](uint32_t n) {
-    return Shape::expert_module("", n);
-  });
+  return qwen_family::bind_mtp_shape(dir, target, tensors, [](uint32_t n) { return Shape::expert_module("", n); });
+}
+
+MtpShape read_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf) {
+  return qwen_family::bind_mtp_shape(path, target, gguf, [](uint32_t n) { return Shape::expert_module("", n); });
+}
+
+MtpShape read_gguf_mtp_shape(const Shape &target, const std::map<std::string, GgufValue> &meta,
+                             const std::map<std::string, GgufTensor> &tensors) {
+  return qwen_family::bind_gguf_mtp_shape(target, meta, tensors, [](uint32_t n) { return Shape::expert_module("", n); });
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {

@@ -106,7 +106,7 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
           }
           continue;
         }
-        // Any other tile (the partial block and the tail, a row's last cells): each cell's row by block reads (lane
+        // A final tile without four complete runs: each cell's row by block reads (lane
         // n gets dimensions n, n + 16, n + 32, n + 48 of the quarter), paired afterwards.
         ushort r[16][4];
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) {

@@ -95,6 +95,9 @@ int main() {
   const auto mixed_inputs = mixed.inputs();
   check(mixed_inputs.layer_attention_input_bf16.data() == layers && mixed_inputs.layer_mean_bf16.empty(),
         "mixed attention inputs advertised as layer means");
+  check(provider.default_min_p() == 0.5, "unexpected default DFlash probability floor");
+  DflashDrafter mapped(lists, 3, 32, 1024, layers, DfFeature::attention_input, 0.55);
+  check(mapped.default_min_p() == 0.55, "configured DFlash probability floor not preserved");
   Picks pick;
   const DraftSequence a{0, 1}, b{1, 1}, z{2, 1};
   const StepIn rows[] = {{0, 0, 5}, {0, 1, 6}, {0, 2, 7}, {0, 3, 8}, {1, 0, 9}, {1, 1, 10}};

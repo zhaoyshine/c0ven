@@ -10,6 +10,35 @@
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_draft_config." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
+  using engine::qwen4::DraftVocab;
+  auto vocab = DraftVocab::read(dir, 100);
+  EXPECT(vocab.slice(50, 50).offset == 50 && vocab.slice(50, 50).count == 50 && vocab.token(97) == 97,
+         "absent vocabulary uses all rows");
+  auto write_ids = [&](std::vector<uint32_t> ids) {
+    std::ofstream(dir / "draft-vocab.u32", std::ios::binary)
+        .write(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(uint32_t));
+  };
+  write_ids({1, 46, 50, 98});
+  vocab = DraftVocab::read(dir, 100);
+  for (uint32_t cards : {1u, 2u})
+    for (uint32_t c = 0; c < cards; c++) {
+      const auto shard = vocab.slice(c * 100 / cards, 100 / cards);
+      EXPECT(shard.count == 4 / cards && shard.offset == c * 4 / cards, "pruned shard");
+      EXPECT(vocab.token(shard.offset + shard.count - 1) == (c + 1 == cards ? 98u : 46u), "global token ID");
+    }
+  EXPECT(vocab.slice(51, 47).count == 0, "empty shard");
+  for (const auto &bad : std::vector<std::vector<uint32_t>>{{}, {1, 1}, {2, 1}, {100}, std::vector<uint32_t>(65537)}) {
+    write_ids(bad);
+    try {
+      DraftVocab::read(dir, 100);
+      EXPECT(false, "invalid vocabulary accepted");
+    } catch (const std::runtime_error &) {}
+  }
+  std::ofstream(dir / "draft-vocab.u32", std::ios::binary).put('x');
+  try {
+    DraftVocab::read(dir, 100);
+    EXPECT(false, "truncated token ID accepted");
+  } catch (const std::runtime_error &) {}
   auto write = [&](uint32_t heads, const char *extra = "") {
     std::ofstream(dir / "config.json") << R"({"hidden_size":2048,"head_dim":128,"num_hidden_layers":5,
       "num_key_value_heads":2,"num_attention_heads":)" << heads << R"(,"intermediate_size":6144,

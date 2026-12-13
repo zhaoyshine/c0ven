@@ -3,7 +3,9 @@
 // temperature, min-p, and the temperature last. No card.
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 #include "api/sampling.h"
@@ -106,6 +108,35 @@ int main() {
     s.temperature = 100.0f;
     s.top_k = 1;
     EXPECT(drawn(c, s, {}) == (std::set<int32_t>{10}), "top-k 1");
+  }
+
+  // Non-finite candidate logits throw std::runtime_error.
+  {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    auto throws = [](auto fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::runtime_error &) {
+        return true;
+      }
+    };
+    engine_settings s{};
+    s.temperature = 1.0f;
+    s.top_k = 20;
+    s.top_p = 0.95f;
+    s.min_p = 0.05f;
+    const std::vector<Candidate> all_nan{{1, nan}, {2, nan}, {3, nan}};
+    const std::vector<Candidate> one_nan{{1, 5.0f}, {2, nan}};
+    const std::vector<Candidate> one_inf{{1, inf}, {2, 1.0f}};
+    EXPECT(throws([&] { sample_p(all_nan, s, 0, {}); }), "all-NaN sampled");
+    EXPECT(throws([&] { sample_p(all_nan, greedy(), 0, {}); }), "all-NaN greedy");
+    EXPECT(throws([&] { sample_p(one_nan, s, 0, {}); }), "mixed NaN");
+    EXPECT(throws([&] { sample_p(one_inf, s, 0, {}); }), "Inf logit");
+    std::vector<engine::DraftSampling> ds{{s, {}}};
+    engine::SampleProposals proposals(ds, 0.5);
+    EXPECT(throws([&] { proposals.pick(0, 0, all_nan); }), "SampleProposals rejects NaN");
   }
 
   std::printf("sampling_test: ok\n");

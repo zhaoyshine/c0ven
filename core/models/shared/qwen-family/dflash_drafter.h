@@ -56,8 +56,13 @@ enum class DfFeature { layer_mean, attention_input };
 class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
-                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean)
-      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature) {}
+                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean,
+                double default_min_p = 0.5)
+      : Drafter(slots, max_ctx, vocab),
+        passes_(passes),
+        layers_(layers),
+        feature_(feature),
+        default_min_p_(default_min_p) {}
   DraftInputs inputs() const override {
     DraftInputs in{false, true, true};
     (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
@@ -72,6 +77,7 @@ class DflashDrafter final : public Drafter {
     }
   }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
+  double default_min_p() const override { return default_min_p_; }
 
  private:
   void reset_state(DraftSequence seq, uint32_t first) override { passes_.df_start(seq.slot, first); }
@@ -82,6 +88,7 @@ class DflashDrafter final : public Drafter {
   DflashPasses &passes_;
   std::span<const uint32_t> layers_;
   DfFeature feature_;
+  double default_min_p_;
 };
 
 }  // namespace engine::qwen_family

@@ -42,7 +42,8 @@ typedef struct {
                // state is not committed; a commit (CommitPlan) then writes the accepted rows' state
   u32 pad;
   u32 nhead;  // the head reads the step's last nhead rows: a prompt's window wants only its last row's logits
-  u32 pad2[3];
+  u32 pad2[2];
+  u32 apart;  // Qwen4 decode: every row belongs to a different slot
   StepRow rows[STEP_MAX_ROWS];
 } StepPlan;
 

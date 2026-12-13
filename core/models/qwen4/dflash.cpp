@@ -209,6 +209,7 @@ bool is_dflash_dir(const std::string &dir) {
 
 void Model::init_dflash() {
   dfc_ = read_df_config(opt_.draft_dir);
+  df_vocab_ = DraftVocab::read(opt_.draft_dir, shape_.vocab);
   if (shape_.embd != dfc_.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.embd) +
                              " values; the model's are " + std::to_string(shape_.embd));
@@ -240,6 +241,9 @@ void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   const uint32_t c = card.c, C = ncards_, E = dfc_.embd;
+  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
+  if (!df_vocab_.ids.empty() && D.vocab.count)
+    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
   D.nq = dfc_.heads / C;
   D.nkv = dfc_.kv_heads / C;
   D.ff = dfc_.ff / C;
@@ -287,9 +291,9 @@ void Model::load_dflash(Card &card) {
     Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
     Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
     Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
-    const size_t ring = (size_t)opt_.slots * DF_RING * kd * 4;
-    Ly.rk = upload<float>(card, nullptr, ring);
-    Ly.rv = upload<float>(card, nullptr, ring);
+    const size_t ring = (size_t)opt_.slots * DF_RING * kd * sizeof(uint16_t);
+    Ly.rk = upload<uint16_t>(card, nullptr, ring);
+    Ly.rv = upload<uint16_t>(card, nullptr, ring);
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
@@ -421,10 +425,18 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
-  matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  if (df_vocab_.ids.empty()) {
+    matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  } else if (D.vocab.count) {
+    const auto &m = card.head;
+    const uint32_t lanes = lanes_for(m.type, m.K), group = 4 * (16 / lanes);
+    L.launch(kernel(c, mv_module(m.type, lanes, Wh), "matvec_indexed"),
+             {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
+              card.grids, D.token_ids, card.vocab0, D.vocab.count}, (D.vocab.count + group - 1) / group, 1, 1, 64);
+  }
   uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
   float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  L.launch(head("topk_rows"), {card.logits, card.vocab_n, card.vocab_n, opt_.candidates, card.vocab0, nhead, ti, tv,
+  L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, opt_.candidates, D.vocab.offset, nhead, ti, tv,
                                dtop_n_ + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
   L.close();
@@ -513,7 +525,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
       for (uint32_t c = 0; c < ncards_; c++) {
         size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
         for (uint32_t i = 0; i < dtop_n_[c * STEP_MAX_ROWS + r]; i++)
-          o.push_back({(int32_t)dtop_idx_[base + i], dtop_val_[base + i]});
+          o.push_back({(int32_t)df_vocab_.token(dtop_idx_[base + i]), dtop_val_[base + i]});
       }
       std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
         return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;

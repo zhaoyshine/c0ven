@@ -14,7 +14,10 @@ import json
 import math
 import struct
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from engine.models.qwen4exp.tensors import FileTensor, TensorTable
 
 COMMITTED = Path(__file__).resolve().parents[3] / "docs" / "model"
 """Holds mtp-manifest.json, a copy of the MTP layer's manifest: the drafter of the mock and the reference, which
@@ -88,10 +91,92 @@ def _align(n: int) -> int:
 
 
 _MTP_MLP = "mtp.layers.0.mlp."
+_RAW_GGML_TYPES = frozenset((0, 1, 30))  # F32, F16, BF16
+_GGUF_MTP_MAP = (
+    ("nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight"),
+    ("nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight"),
+    ("nextn.hc_head_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight"),
+    ("nextn.hc_head_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight"),
+    ("nextn.hc_head_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight"),
+    ("attn_q.weight", "mtp.layers.0.self_attn.q_proj.weight"),
+    ("attn_k.weight", "mtp.layers.0.self_attn.k_proj.weight"),
+    ("attn_v.weight", "mtp.layers.0.self_attn.v_proj.weight"),
+    ("attn_output.weight", "mtp.layers.0.self_attn.o_proj.weight"),
+    ("attn_q_norm.weight", "mtp.layers.0.self_attn.q_norm.weight"),
+    ("attn_k_norm.weight", "mtp.layers.0.self_attn.k_norm.weight"),
+    ("ffn_gate_inp.weight", _MTP_MLP + "gate.weight"),
+    ("ffn_gate_inp_shexp.weight", _MTP_MLP + "shared_expert_gate.weight"),
+    ("ffn_gate_shexp.weight", _MTP_MLP + "shared_expert.gate_proj.weight"),
+    ("ffn_up_shexp.weight", _MTP_MLP + "shared_expert.up_proj.weight"),
+    ("ffn_down_shexp.weight", _MTP_MLP + "shared_expert.down_proj.weight"),
+)
 
 
-def _mtp_slots(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
-    """Packed IQ4_NL slots and their i32 map on a card (MtpShape::split)."""
+def embedded_mtp_layer(table: TensorTable) -> int | None:
+    """Block index of an embedded NextN/MTP layer in `table`, or None if the GGUF has none."""
+    arch = table.architecture
+    total = table.fields.get(f"{arch}.block_count")
+    nextn = table.fields.get(f"{arch}.nextn_predict_layers", 0)
+    if type(total) is not int or type(nextn) is not int or not 1 <= nextn < total:
+        return None
+    layer = total - nextn
+    return layer if f"blk.{layer}.nextn.eh_proj.weight" in table.by_name() else None
+
+
+def read_gguf_mtp(table: TensorTable) -> tuple[dict[str, tuple[int, ...]], tuple[int, int]]:
+    """Canonical `mtp.*` shapes and per-expert (gate, down) payload bytes for an embedded GGUF MTP block."""
+    layer = embedded_mtp_layer(table)
+    if layer is None:
+        raise FileNotFoundError("no embedded MTP layer in GGUF")
+    names, p = table.by_name(), f"blk.{layer}."
+
+    def req(suffix: str) -> FileTensor:
+        if (t := names.get(p + suffix)) is None:
+            raise FileNotFoundError(f"missing embedded MTP tensor {p}{suffix}")
+        return t
+
+    eh = req("nextn.eh_proj.weight")
+    if len(eh.shape) != 2 or eh.shape[0] != 2 * eh.shape[1]:
+        raise ValueError(f"{eh.name} has unexpected shape {eh.shape}")
+    embd = eh.shape[1]
+    shapes: dict[str, tuple[int, ...]] = {
+        "mtp.fc_embedding.weight": (embd, embd),
+        "mtp.fc_hidden.weight": (embd, embd),
+        **{mtp: tuple(reversed(req(suffix).shape)) for suffix, mtp in _GGUF_MTP_MAP},
+    }
+    for kind, hc in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
+        prefix = f"mtp.layers.0.{hc}."
+        shapes[prefix + "hc_norm.weight"] = tuple(reversed(req(f"hc_{kind}_norm.weight").shape))
+        shapes[prefix + "input_mix_weight_up.weight"] = tuple(reversed(req(f"hc_{kind}_up.weight").shape))
+        if (packed := names.get(f"{p}hc_{kind}_down_inject.weight")) is not None:
+            shapes[prefix + "input_mix_weight_down.weight"] = tuple(reversed(packed.shape))
+        else:
+            shapes[prefix + "input_mix_weight_down.weight"] = tuple(reversed(req(f"hc_{kind}_down.weight").shape))
+            shapes[prefix + "block_inject_weight.weight"] = tuple(reversed(req(f"hc_{kind}_inject.weight").shape))
+
+    experts, _ = shapes[_MTP_MLP + "gate.weight"]
+    ff, _ = shapes[_MTP_MLP + "shared_expert.gate_proj.weight"]
+    raw_iq4 = embd * ff // IQ4_NL_BLOCK[0] * IQ4_NL_BLOCK[1]
+    if (gu := names.get(p + "ffn_gate_up_exps.weight")) is not None:
+        shapes[_MTP_MLP + "experts.gate_up_proj"] = tuple(reversed(gu.shape))
+        gate_per_expert = raw_iq4 if gu.ggml_type in _RAW_GGML_TYPES else gu.nbytes // experts // 2
+    else:
+        gate = req("ffn_gate_exps.weight")
+        req("ffn_up_exps.weight")
+        shapes[_MTP_MLP + "experts.gate_up_proj"] = (experts, 2 * ff, embd)
+        gate_per_expert = raw_iq4 if gate.ggml_type in _RAW_GGML_TYPES else gate.nbytes // experts
+    down = req("ffn_down_exps.weight")
+    shapes[_MTP_MLP + "experts.down_proj"] = tuple(reversed(down.shape))
+    down_per_expert = raw_iq4 if down.ggml_type in _RAW_GGML_TYPES else down.nbytes // experts
+    return shapes, (gate_per_expert, down_per_expert)
+
+
+def _mtp_slots(
+    shapes: dict[str, tuple[int, ...]],
+    cards: int,
+    mtp_expert_bytes: tuple[int, int] | None = None,
+) -> int:
+    """Packed expert slots and their i32 map on a card (MtpShape::split)."""
     experts, embd = shapes[_MTP_MLP + "gate.weight"]
     ff, width = shapes[_MTP_MLP + "shared_expert.gate_proj.weight"]
     if (
@@ -103,23 +188,33 @@ def _mtp_slots(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
     values, nbytes = IQ4_NL_BLOCK
     if cards not in (1, 2) or ff % (64 * cards) or embd % values:
         raise ValueError(f"the MTP expert matrices do not split over {cards} cards")
+    if mtp_expert_bytes is not None:
+        gate_full, down_full = mtp_expert_bytes
+        if gate_full % cards or down_full % cards:
+            raise ValueError(f"the MTP expert matrices do not split over {cards} cards")
+        return experts * (2 * _align(gate_full // cards) + _align(down_full // cards) + 4)
     matrix = _align(embd * (ff // cards) // values * nbytes)
     return experts * (3 * matrix + 4)
 
 
-def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int) -> int:
+def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, dflash_value_bytes: int = 4) -> int:
     """One slot's K and V on each card, bytes. The MTP layer holds them as Q8_0 for the whole context (`load_mtp`), and
-    each DFlash 2 layer as F32 in a ring of its own (`load_dflash`)."""
+    each DFlash 2 layer in a ring of its own, with `dflash_value_bytes` per value (`load_dflash`)."""
     keys = [(name, shape[0]) for name, shape in shapes.items() if name.endswith("self_attn.k_proj.weight")]
     if any(name.startswith("mtp.") for name, _ in keys):
         values, nbytes = Q8_BLOCK
         return sum(2 * context * (rows // cards) // values * nbytes for _, rows in keys)
-    return sum(2 * DFLASH_RING * (rows // cards) * 4 for _, rows in keys)
+    return sum(2 * DFLASH_RING * (rows // cards) * dflash_value_bytes for _, rows in keys)
 
 
-def draft_per_card(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
+def draft_per_card(
+    shapes: dict[str, tuple[int, ...]],
+    cards: int,
+    *,
+    mtp_expert_bytes: tuple[int, int] | None = None,
+) -> int:
     """The drafter's weights on each card."""
-    total = _mtp_slots(shapes, cards) if any(n.startswith("mtp.") for n in shapes) else 0
+    total = _mtp_slots(shapes, cards, mtp_expert_bytes) if any(n.startswith("mtp.") for n in shapes) else 0
     for name, shape in shapes.items():
         if _UNUSED in name or name.startswith(_MTP_MLP + "experts."):
             continue

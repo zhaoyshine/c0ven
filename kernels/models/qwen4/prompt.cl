@@ -430,9 +430,8 @@ __kernel void p_idx_qsplit(__global const float *iq, __global half *qh, __global
   }
 }
 
-// Row t's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks in block order as (block, score) pairs, after their
-// count; rows IDX_CAND words apart. Groups (T), TOPK_WG.
-#define IDX_CAND (2 * (Q_IDX_BLOCKS + 1) + 2)
+// Row t's candidates on this card: its best Q_IDX_BLOCKS blocks in block order as (block, score) pairs, after their
+// count; rows Q_IDX_CAND words apart. Groups (T), TOPK_WG.
 // Xe-HPG needs a fixed width for these 1,024-item groups. On Xe2 the histogram uses the native subgroup width.
 #ifdef ENGINE_HPG
 #define IDX_SG REQD_SG
@@ -448,15 +447,15 @@ IDX_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __glo
   RUN_OF_ROW(t)
   t += pp->row0;  // the chunk's row; the run's is t - row0
   uint nkv = pp->pos0 + t - pp->row0 + 1;
-  __global uint *cand = cand_all + (ulong)t * IDX_CAND;
+  __global uint *cand = cand_all + (ulong)t * Q_IDX_CAND;
   if (nkv <= Q_IDX_CELLS) {
     if (lid == 0) cand[0] = 0;
     return;
   }
   uint own = idx_own(nkv / Q_IDX_BLOCK, c, C);
-  __global uint *blocks = blocks_all + (ulong)t * (Q_IDX_BLOCKS + 1);
-  __global float *bscores = bscores_all + (ulong)t * (Q_IDX_BLOCKS + 1);
-  uint got = topk_select(scores + (ulong)t * nb_max, own, Q_IDX_BLOCKS + 1, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)t * Q_IDX_BLOCKS;
+  __global float *bscores = bscores_all + (ulong)t * Q_IDX_BLOCKS;
+  uint got = topk_select(scores + (ulong)t * nb_max, own, Q_IDX_BLOCKS, blocks, bscores, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
   for (uint i = lid; i < got; i += TOPK_WG) {
     cand[2 + 2 * i] = blocks[i] * C + c;
@@ -465,16 +464,14 @@ IDX_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __glo
   if (lid == 0) cand[0] = got;
 }
 
-// The cells row t attends to, merged from the two cards' candidates (c0: card 0's, c1: card 1's or null) as
-// layer.cl's idx_merge does, into cells[t] (Q_IDX_CELLS apart) and ncells[t]. The whole blocks come first, in block
-// order, each at a multiple of 4 (p_attn_xmx reads them as runs of 4); then the partial block's cells, then the tail.
-// merged, blocks and bscores are per-row scratch. Groups (T), TOPK_WG.
+// Merge the cards' candidates in block order so lower block IDs win ties across cards.
+// Emit the selected whole blocks in order, followed by every cell of the unfinished block.
 IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c1, __global const PromptPlan *runs,
-                                  __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
+                                  __global float *merged_all, __global uint *blocks_all,
                                   __global uint *cells_all, __global uint *ncells) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
-  __local uint mb[2 * (Q_IDX_BLOCKS + 1)];
+  __local uint mb[2 * Q_IDX_BLOCKS];
   uint t = get_group_id(0), lid = get_local_id(0);
   RUN_OF_ROW(t)
   t += pp->row0;  // the chunk's row; the run's is t - row0
@@ -485,9 +482,9 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
     if (lid == 0) ncells[t] = nkv;
     return;
   }
-  __global const uint *lists[2] = {c0 + (ulong)t * IDX_CAND, c1 ? c1 + (ulong)t * IDX_CAND : 0};
+  __global const uint *lists[2] = {c0 + (ulong)t * Q_IDX_CAND, c1 ? c1 + (ulong)t * Q_IDX_CAND : 0};
   const uint C = c1 ? 2 : 1;
-  __global float *merged = merged_all + (ulong)t * 2 * (Q_IDX_BLOCKS + 1);
+  __global float *merged = merged_all + (ulong)t * 2 * Q_IDX_BLOCKS;
   uint total = 0;
   for (uint k = 0; k < C; k++) total += lists[k][0];
   for (uint k = 0; k < C; k++) {
@@ -509,33 +506,16 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  __global uint *blocks = blocks_all + (ulong)t * (Q_IDX_BLOCKS + 1);
-  __global float *bscores = bscores_all + (ulong)t * (Q_IDX_BLOCKS + 1);
-  uint nb = nkv / Q_IDX_BLOCK, tail = nkv - nb * Q_IDX_BLOCK;
-  uint extra = Q_IDX_CELLS - Q_IDX_TOPK - tail;
-  uint want = Q_IDX_BLOCKS + (extra > 0 ? 1 : 0);
-  topk_select(merged, total, want, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)t * Q_IDX_BLOCKS;
+  topk_select(merged, total, Q_IDX_BLOCKS, blocks, 0, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  for (uint i = lid; i < want; i += TOPK_WG) blocks[i] = mb[blocks[i]];
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  // The 513th best is the lowest score among the chosen (the last such in block order); want <= TOPK_WG.
-  uint worst = want;
-  if (extra > 0) {
-    const float s = lid < want ? bscores[lid] : INFINITY;
-    const float least = work_group_reduce_min(s);
-    worst = work_group_reduce_max(lid < want && s == least ? lid : 0u);
+  if (lid < Q_IDX_BLOCKS) {
+    uint first = mb[blocks[lid]] * Q_IDX_BLOCK;
+    for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[lid * Q_IDX_BLOCK + k] = first + k;
   }
-  for (uint i = lid; i < want; i += TOPK_WG) {
-    uint b = blocks[i];
-    if (i == worst) {
-      for (uint k = 0; k < extra; k++) cells[Q_IDX_TOPK + k] = 4 * b + k;
-    } else {
-      uint at = i < worst ? 4 * i : 4 * (i - 1);
-      for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[at + k] = 4 * b + k;
-    }
-  }
-  if (lid < tail) cells[Q_IDX_TOPK + extra + lid] = nb * Q_IDX_BLOCK + lid;
-  if (lid == 0) ncells[t] = Q_IDX_CELLS;
+  const uint tail = nkv % Q_IDX_BLOCK;
+  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid;
+  if (lid == 0) ncells[t] = Q_IDX_TOPK + tail;
 }
 
 // The 8-bit K and V of every cached position (up to the run's end) as fp16, for p_attn_xmx (prompt_attn.cl): kh and

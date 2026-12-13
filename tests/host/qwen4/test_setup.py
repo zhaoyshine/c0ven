@@ -6,13 +6,15 @@ import struct
 from pathlib import Path
 
 import gguf
+import numpy as np
 import pytest
 
 from engine.memory_plan import PlanError
 from engine.models import ModelSetup
 from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
-from engine.models.qwen4exp.draft import COMMITTED
+from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_gguf_mtp
+from engine.models.qwen4exp.tensors import FileTensor, TensorTable
 from engine.models.qwen_family import file_table
 from engine.models.select import file_family
 from engine.process import architecture, model_module
@@ -150,3 +152,125 @@ def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
     assert cfg.draft_dir == str(mtp)
     packed_matrix = 2048 * (512 // cards) // 32 * 18
     assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
+    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2048}))
+    options = plan_options(cards=cards, context=4096, slots=2)
+
+    def working(layers: int) -> int:
+        shapes = {f"layers.{i}.self_attn.k_proj.weight": {"shape": [256, 2048]} for i in range(layers)}
+        header = json.dumps(shapes).encode()
+        (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+        _, mp = setup.open_config(None, options, draft=tmp_path)
+        return mp.working_per_card
+
+    assert working(5) - working(4) == 2 * 2112 * 2 * (256 // cards) * 2
+
+
+def _write_embedded_mtp_gguf(path: Path, *, with_tensors: bool = True) -> None:
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    writer.add_embedding_length(2048)
+    writer.add_block_count(3)
+    writer.add_nextn_predict_layers(1)
+    writer.add_tensor("output.weight", np.zeros((4, 4), dtype=np.float32))
+    writer.add_tensor("blk.0.ssm_a", np.zeros(4, dtype=np.float32))
+    writer.add_tensor("blk.1.attn_k.weight", np.zeros((4, 4), dtype=np.float32))
+    if with_tensors:
+        writer.add_tensor("blk.2.nextn.eh_proj.weight", np.zeros((4, 8), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def test_draft_dir_prefers_dflash_then_embedded_gguf_mtp_then_mtp_dir(tmp_path: Path):
+    model = tmp_path / "model.gguf"
+    _write_embedded_mtp_gguf(model, with_tensors=True)
+    file_table.cache_clear()
+    assert setup.draft_dir(model) == model
+
+    mtp = tmp_path / "mtp"
+    mtp.mkdir()
+    (mtp / "mtp-manifest.json").write_text("{}")
+    assert setup.draft_dir(model) == model
+
+    dflash = tmp_path / "dflash"
+    dflash.mkdir()
+    (dflash / "model.safetensors").write_bytes(b"")
+    (dflash / "config.json").write_text("{}")
+    assert setup.draft_dir(model) == dflash
+
+
+def test_draft_dir_falls_back_to_mtp_when_nextn_tensors_are_absent(tmp_path: Path):
+    model = tmp_path / "model.gguf"
+    _write_embedded_mtp_gguf(model, with_tensors=False)
+    mtp = tmp_path / "mtp"
+    mtp.mkdir()
+    (mtp / "mtp-manifest.json").write_text("{}")
+    file_table.cache_clear()
+    assert setup.draft_dir(model) == mtp
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_read_gguf_mtp_sizes_quantised_embedded_experts(cards: int):
+    e, hc, lr, heads, kv, d, experts, ff = 2048, 4, 256, 16, 2, 256, 256, 512
+    h = hc * e
+    gate_bytes = experts * e * ff // 256 * 144  # Q4_K (type 12)
+    down_bytes = experts * e * ff // 32 * 24  # Q5_1 (type 7)
+
+    def ft(name: str, shape: tuple[int, ...], ggml_type: int = 0, nbytes: int = 0) -> FileTensor:
+        return FileTensor(f"blk.40.{name}", "F32", ggml_type, shape, nbytes, 1, 0)
+
+    table = TensorTable(
+        (
+            ft("nextn.enorm.weight", (e,)),
+            ft("nextn.hnorm.weight", (h,)),
+            ft("nextn.eh_proj.weight", (2 * e, e), 8),
+            ft("nextn.hc_head_norm.weight", (h,)),
+            ft("nextn.hc_head_down.weight", (h, lr), 8),
+            ft("nextn.hc_head_up.weight", (lr, h), 8),
+            ft("hc_attn_norm.weight", (h,)),
+            ft("hc_attn_down_inject.weight", (h, lr + hc), 8),
+            ft("hc_attn_up.weight", (lr, h), 8),
+            ft("hc_ffn_norm.weight", (h,)),
+            ft("hc_ffn_down_inject.weight", (h, lr + hc), 8),
+            ft("hc_ffn_up.weight", (lr, h), 8),
+            ft("attn_q.weight", (e, 2 * heads * d), 14),
+            ft("attn_k.weight", (e, kv * d), 14),
+            ft("attn_v.weight", (e, kv * d), 14),
+            ft("attn_output.weight", (heads * d, e), 14),
+            ft("attn_q_norm.weight", (d,)),
+            ft("attn_k_norm.weight", (d,)),
+            ft("ffn_gate_inp.weight", (e, experts), 0),
+            ft("ffn_gate_inp_shexp.weight", (e,), 0),
+            ft("ffn_gate_shexp.weight", (e, ff), 8),
+            ft("ffn_up_shexp.weight", (e, ff), 8),
+            ft("ffn_down_shexp.weight", (ff, e), 8),
+            ft("ffn_gate_exps.weight", (e, ff, experts), 12, gate_bytes),
+            ft("ffn_up_exps.weight", (e, ff, experts), 12, gate_bytes),
+            ft("ffn_down_exps.weight", (ff, e, experts), 7, down_bytes),
+        ),
+        fields={
+            "general.architecture": "qwen4exp",
+            "qwen4exp.block_count": 41,
+            "qwen4exp.nextn_predict_layers": 1,
+        },
+    )
+    shapes, expert_bytes = read_gguf_mtp(table)
+    assert shapes["mtp.layers.0.mlp.gate.weight"] == (experts, e)
+    assert expert_bytes == (gate_bytes // experts, down_bytes // experts)
+    g_card = (gate_bytes // experts // cards + 255) // 256 * 256
+    d_card = (down_bytes // experts // cards + 255) // 256 * 256
+    total = draft_per_card(shapes, cards, mtp_expert_bytes=expert_bytes)
+    raw_total = draft_per_card(shapes, cards)
+    iq4_card = (e * (ff // cards) // 32 * 18 + 255) // 256 * 256
+    assert total - raw_total == experts * ((2 * g_card + d_card) - 3 * iq4_card)
+
+
+def test_open_config_refuses_other_file_as_draft(tmp_path: Path):
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"")
+    with pytest.raises(ValueError, match="not a drafter directory"):
+        setup.open_config(None, plan_options(context=4096, slots=1), draft=other)

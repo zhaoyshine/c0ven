@@ -66,10 +66,41 @@ class HybridDrafter final : public Drafter {
   }
 };
 
+class FloorDrafter final : public Drafter {
+ public:
+  explicit FloorDrafter(const Options &o) : Drafter(o.slots, o.max_ctx, 16) {}
+  DraftInputs inputs() const override { return {}; }
+  uint32_t default_tokens() const override { return 3; }
+  uint32_t max_tokens() const override { return 3; }
+  double default_min_p() const override { return 0.55; }
+
+ private:
+  void reset_state(DraftSequence, uint32_t) override {}
+  std::vector<Proposal> propose(TargetRows, std::span<const ConfirmedRun>, std::span<const DraftRequest> requests,
+                                ProposalSampler &sampler) override {
+    std::vector<Proposal> out(requests.size());
+    for (uint32_t i = 0; i < requests.size(); i++) {
+      const auto &r = requests[i];
+      auto &p = out[i];
+      for (uint32_t k = 0; k < r.max_tokens; k++) {
+        const int32_t id = (r.anchor + 1 + (int32_t)k) % (int32_t)vocab();
+        const int32_t alt = (id + 1) % (int32_t)vocab();
+        const float lead = k == 0 ? 5.0f : 0.08f;
+        const int32_t pick = sampler.pick(i, r.anchor_pos + 1 + k, {{id, lead}, {alt, 0.0f}});
+        if (pick == kNoToken) break;
+        p.tokens.push_back(pick);
+      }
+      p.stop = p.tokens.size() == r.max_tokens ? ProposalStop::budget : ProposalStop::probability;
+    }
+    return out;
+  }
+};
+
 struct CountingTarget final : test::FakeModel {
   CountingTarget(const std::string &graph, const Options &o) : FakeModel(o) {
     if (graph == "tokens") provider = std::make_unique<TokenDrafter>(o);
     if (graph == "hybrid") provider = std::make_unique<HybridDrafter>(o, residual);
+    if (graph == "floor") provider = std::make_unique<FloorDrafter>(o);
   }
   std::vector<float> residual;
   std::unique_ptr<Drafter> provider;
@@ -118,11 +149,35 @@ void verify(const std::string &graph) {
   EXPECT((!target->residual.empty()) == (graph == "hybrid"), "unexpected target feature capture");
   engine_close(e);
 }
+void verify_default_min_p(float override_min_p) {
+  engine_config c{};
+  c.model_path = "floor";
+  c.max_ctx = 32;
+  c.draft_min_p = override_min_p;
+  engine_ctx *e = nullptr;
+  EXPECT(open_engine(&c, nullptr, &e, open_target) == ENGINE_OK, "open floor: %s", engine_last_error(nullptr));
+  engine_settings settings{};
+  settings.max_tokens = 16;
+  const int32_t prompt = 3;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit floor");
+  test::run_plan(e, {0}, 4);
+  test::run_plan(e, {0}, 0);
+  engine_stats stats{};
+  EXPECT(engine_read_stats(e, &stats) == ENGINE_OK, "stats floor");
+  if (override_min_p == 0.0f) {
+    EXPECT(stats.layer_drafts == 1 && stats.layer_stop_p == 1, "default_min_p did not block 0.52 draft");
+  } else {
+    EXPECT(stats.layer_drafts == 3 && stats.layer_stop_p == 0, "explicit draft_min_p did not override default");
+  }
+  engine_close(e);
+}
 }  // namespace
 
 int main() {
   if (auto missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("CPU lacks " + missing);
   for (const char *graph : {"none", "tokens", "hybrid"}) verify(graph);
+  verify_default_min_p(0.0f);
+  verify_default_min_p(0.5f);
   std::puts("drafter_interface_test: ok");
 }
