@@ -1,4 +1,4 @@
-// Load the raw MTP layer and its per-card quantised expert cache.
+// Load the MTP layer (from a raw BF16 directory or a NextN block in the model GGUF) and its per-card expert cache.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,6 +25,34 @@ float bf16f(uint16_t h) {
   float f;
   std::memcpy(&f, &u, 4);
   return f;
+}
+
+void raw_to_float(uint32_t type, const uint8_t *src, float *dst, size_t n) {
+  if (type == QT_F32) {
+    std::memcpy(dst, src, n * sizeof(float));
+  } else {
+    ggml_get_type_traits((ggml_type)type)->to_float(src, dst, (int64_t)n);
+  }
+}
+
+std::vector<uint16_t> gguf_bf16(const GgufTensor &t) {
+  std::vector<uint16_t> b(t.elements());
+  if (t.type == QT_BF16) {
+    std::memcpy(b.data(), t.data, t.bytes);
+  } else if (t.type == QT_F32) {
+    for (size_t i = 0; i < b.size(); i++) {
+      float f;
+      std::memcpy(&f, t.data + 4 * i, 4);
+      b[i] = bf16_bits(f);
+    }
+  } else {
+    if (quant_block_bytes(t.type) == 0)
+      throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the MTP loader cannot read it as BF16");
+    std::vector<float> f(b.size());
+    ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+    for (size_t i = 0; i < f.size(); i++) b[i] = bf16_bits(f[i]);
+  }
+  return b;
 }
 
 // FNV-1a over bytes, then over 8-byte words for bulk data: a key and an integrity check, not a cryptographic hash.
@@ -118,14 +146,23 @@ void Model::load_mtp(Card &card) {
   const uint32_t q0 = c * split.nq, kv0 = c * split.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
-  auto tensor = [&](const std::string &n) { return mtp_tensor(dir, n, s.elements.at(n)); };
-  // Every norm weight here takes +1, as llama.cpp's converter does for the main layers but the DeltaNet's
-  // (conversion/qwen.py, Qwen3NextModel.modify_tensors).
-  auto norm = [&](const std::string &n) {
-    auto h = tensor(n);
-    const size_t el = h.size();
-    std::vector<float> f(el);
-    for (size_t i = 0; i < el; i++) f[i] = bf16f(h[i]) + 1.0f;
+  const bool from_gguf = s.gguf_layer.has_value();
+  const uint32_t L = s.gguf_layer.value_or(0);
+  auto tensor = [&](const std::string &raw, const char *gguf_suffix) {
+    return from_gguf ? gguf_bf16(src(blk(L, gguf_suffix))) : mtp_tensor(dir, raw, s.elements.at(raw));
+  };
+  // Raw BF16 norms take +1 (llama.cpp's converter already shifts GGUF norms).
+  auto norm = [&](const std::string &raw, const char *gguf_suffix) {
+    if (from_gguf) {
+      const GgufTensor &t = src(blk(L, gguf_suffix));
+      if (t.type == QT_F32) return upload<float>(card, t.data, t.bytes);
+      std::vector<float> f(t.elements());
+      raw_to_float(t.type, t.data, f.data(), f.size());
+      return devf(f);
+    }
+    auto h = mtp_tensor(dir, raw, s.elements.at(raw));
+    std::vector<float> f(h.size());
+    for (size_t i = 0; i < h.size(); i++) f[i] = bf16f(h[i]) + 1.0f;
     return devf(f);
   };
   auto rows = [&](const std::vector<uint16_t> &w, size_t K, size_t r0, size_t n) {
@@ -146,52 +183,117 @@ void Model::load_mtp(Card &card) {
     return v;
   };
 
-  M.ge = norm("mtp.pre_fc_norm_embedding.weight");
-  M.gh = norm("mtp.pre_fc_norm_hidden.weight");
-  M.fc_e = dev16(tensor("mtp.fc_embedding.weight"));
-  M.fc_h = dev16(tensor("mtp.fc_hidden.weight"));
+  M.ge = norm("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight");
+  M.gh = norm("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight");
+  if (from_gguf) {
+    // eh_proj holds [fc_embedding | fc_hidden] along columns (ggml shape {2*E, E}).
+    const auto eh = gguf_bf16(src(blk(L, "nextn.eh_proj.weight")));
+    M.fc_e = dev16(cols(eh, E, 2 * (size_t)E, 0, E));
+    M.fc_h = dev16(cols(eh, E, 2 * (size_t)E, E, E));
+  } else {
+    M.fc_e = dev16(tensor("mtp.fc_embedding.weight", ""));
+    M.fc_h = dev16(tensor("mtp.fc_hidden.weight", ""));
+  }
   const char *hcn[2] = {"mtp.layers.0.attn_hyper_connection.", "mtp.layers.0.mlp_hyper_connection."};
+  const char *ghn[2][5] = {
+      {"hc_attn_norm.weight", "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight",
+       "hc_attn_up.weight"},
+      {"hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight",
+       "hc_ffn_up.weight"},
+  };
   for (int i = 0; i < 2; i++) {
     std::string p = hcn[i];
-    M.hc_norm[i] = norm(p + "hc_norm.weight");
-    auto down = tensor(p + "input_mix_weight_down.weight");
-    auto inj = tensor(p + "block_inject_weight.weight");
-    down.insert(down.end(), inj.begin(), inj.end());
-    M.hc_down[i] = dev16(down);
-    M.hc_up[i] = dev16(up_rows(tensor(p + "input_mix_weight_up.weight")));
+    M.hc_norm[i] = norm(p + "hc_norm.weight", ghn[i][0]);
+    if (from_gguf && gguf_.find(blk(L, ghn[i][1]))) {
+      M.hc_down[i] = dev16(gguf_bf16(src(blk(L, ghn[i][1]))));
+    } else {
+      auto down = tensor(p + "input_mix_weight_down.weight", ghn[i][2]);
+      auto inj = tensor(p + "block_inject_weight.weight", ghn[i][3]);
+      down.insert(down.end(), inj.begin(), inj.end());
+      M.hc_down[i] = dev16(down);
+    }
+    M.hc_up[i] = dev16(up_rows(tensor(p + "input_mix_weight_up.weight", ghn[i][4])));
   }
-  M.q = dev16(rows(tensor("mtp.layers.0.self_attn.q_proj.weight"), E,
+  M.q = dev16(rows(tensor("mtp.layers.0.self_attn.q_proj.weight", "attn_q.weight"), E,
                    (size_t)2 * s.head_dim * q0, (size_t)2 * s.head_dim * split.nq));
-  M.k = dev16(rows(tensor("mtp.layers.0.self_attn.k_proj.weight"), E,
+  M.k = dev16(rows(tensor("mtp.layers.0.self_attn.k_proj.weight", "attn_k.weight"), E,
                    (size_t)s.head_dim * kv0, (size_t)s.head_dim * split.nkv));
-  M.v = dev16(rows(tensor("mtp.layers.0.self_attn.v_proj.weight"), E,
+  M.v = dev16(rows(tensor("mtp.layers.0.self_attn.v_proj.weight", "attn_v.weight"), E,
                    (size_t)s.head_dim * kv0, (size_t)s.head_dim * split.nkv));
-  M.o = dev16(cols(tensor("mtp.layers.0.self_attn.o_proj.weight"), E,
-                   s.heads * s.head_dim,
-                   (size_t)s.head_dim * q0, (size_t)s.head_dim * split.nq));
-  M.qn = norm("mtp.layers.0.self_attn.q_norm.weight");
-  M.kn = norm("mtp.layers.0.self_attn.k_norm.weight");
+  M.o = dev16(cols(tensor("mtp.layers.0.self_attn.o_proj.weight", "attn_output.weight"), E,
+                   s.heads * s.head_dim, (size_t)s.head_dim * q0, (size_t)s.head_dim * split.nq));
+  M.qn = norm("mtp.layers.0.self_attn.q_norm.weight", "attn_q_norm.weight");
+  M.kn = norm("mtp.layers.0.self_attn.k_norm.weight", "attn_k_norm.weight");
   {
-    auto r = tensor("mtp.layers.0.mlp.gate.weight");
-    auto g = tensor("mtp.layers.0.mlp.shared_expert_gate.weight");
+    auto r = tensor("mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight");
+    auto g = tensor("mtp.layers.0.mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight");
     r.insert(r.end(), g.begin(), g.end());
     M.router = dev16(r);
   }
-  M.sh_gate = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.gate_proj.weight"), E, f0, ff));
-  M.sh_up = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.up_proj.weight"), E, f0, ff));
-  M.sh_down = dev16(cols(tensor("mtp.layers.0.mlp.shared_expert.down_proj.weight"), E, s.ff, f0, ff));
-  M.mx_norm = norm("mtp.hyper_connection_mixer.hc_norm.weight");
-  M.mx_down = dev16(tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight"));
-  M.mx_up = dev16(up_rows(tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight")));
+  M.sh_gate = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight"), E, f0, ff));
+  M.sh_up = dev16(rows(tensor("mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"), E, f0, ff));
+  M.sh_down = dev16(cols(tensor("mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight"), E, s.ff, f0, ff));
+  M.mx_norm = norm("mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight");
+  M.mx_down = dev16(tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight", "nextn.hc_head_down.weight"));
+  M.mx_up = dev16(up_rows(tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight", "nextn.hc_head_up.weight")));
 
   // Each routed expert shares the main cache's runs layout.
+  M.cache = upload<uint8_t>(card, nullptr, (uint64_t)s.experts * split.slot_bytes);
   {
-    const uint32_t qt = s.expert_type;
-    const uint32_t qk = quant_block_values(qt);
-    M.cache = upload<uint8_t>(card, nullptr, (uint64_t)s.experts * split.slot_bytes);
     std::vector<int32_t> map(s.experts);
     for (uint32_t e = 0; e < s.experts; e++) map[e] = (int32_t)e;
     M.slot_map = upload<int32_t>(card, map.data(), s.experts * 4);
+  }
+  if (from_gguf) {
+    const uint32_t gqk = quant_block_values(s.gu_type), dqk = quant_block_values(s.down_type);
+    const GgufTensor *gu_fused = gguf_.find(blk(L, "ffn_gate_up_exps.weight")) ? &src(blk(L, "ffn_gate_up_exps.weight"))
+                                                                               : nullptr;
+    const GgufTensor *g_exps = gu_fused ? nullptr : &src(blk(L, "ffn_gate_exps.weight"));
+    const GgufTensor *u_exps = gu_fused ? nullptr : &src(blk(L, "ffn_up_exps.weight"));
+    const GgufTensor &dn_exps = src(blk(L, "ffn_down_exps.weight"));
+    const bool gu_raw = is_raw(gu_fused ? gu_fused->type : g_exps->type), dn_raw = is_raw(dn_exps.type);
+    const size_t grow = gu_raw ? ggml_row_size((ggml_type)s.gu_type, E) : 0;
+    const size_t drow = dn_raw ? ggml_row_size((ggml_type)s.down_type, ff) : 0;
+    const uint32_t batch = std::min<uint32_t>(32, s.experts);
+    std::vector<uint8_t> buf((size_t)batch * split.slot_bytes);
+    for (uint32_t e0 = 0; e0 < s.experts; e0 += batch) {
+      const uint32_t nb = std::min(batch, s.experts - e0);
+      pool_->run(nb, [&](uint64_t i) {
+        const uint32_t e = e0 + (uint32_t)i;
+        uint8_t *slot = buf.data() + i * split.slot_bytes;
+        std::vector<float> f;
+        std::vector<uint8_t> q;
+        if (gu_raw || dn_raw) f.resize((size_t)std::max(ff, E) * E), q.resize(std::max<size_t>(ff * grow, E * drow));
+        for (int which = 0; which < 2; which++) {
+          const GgufTensor &gt = gu_fused ? *gu_fused : *(which ? u_exps : g_exps);
+          const uint64_t stride_rows = gu_fused ? 2 * s.ff : s.ff, r0 = (gu_fused && which ? s.ff : 0) + f0;
+          const uint8_t *base = gt.data + (uint64_t)e * stride_rows * gt.row_bytes();
+          if (!gu_raw) {
+            to_runs(s.gu_type, {{base, gt.row_bytes(), r0, ff, 0, E / gqk}}, slot + (which ? split.up_off : 0));
+          } else {
+            raw_to_float(gt.type, base + r0 * gt.row_bytes(), f.data(), (size_t)ff * E);
+            ggml_quantize_chunk((ggml_type)s.gu_type, f.data(), q.data(), 0, ff, E, nullptr);
+            to_runs(s.gu_type, {{q.data(), grow, 0, ff, 0, E / gqk}}, slot + (which ? split.up_off : 0));
+          }
+        }
+        const uint8_t *dn_base = dn_exps.data + (uint64_t)e * E * dn_exps.row_bytes();
+        if (!dn_raw) {
+          to_runs(s.down_type, {{dn_base, dn_exps.row_bytes(), 0, E, f0 / dqk, ff / dqk}}, slot + split.down_off);
+        } else {
+          const uint32_t eb = quant_block_bytes(dn_exps.type);
+          for (size_t r = 0; r < E; r++)
+            raw_to_float(dn_exps.type, dn_base + r * dn_exps.row_bytes() + (size_t)f0 * eb, f.data() + r * ff, ff);
+          ggml_quantize_chunk((ggml_type)s.down_type, f.data(), q.data(), 0, E, ff, nullptr);
+          to_runs(s.down_type, {{q.data(), drow, 0, E, 0, ff / dqk}}, slot + split.down_off);
+        }
+      });
+      card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)nb * split.slot_bytes);
+      card.up->synchronize();
+    }
+    unstage();
+  } else {
+    const uint32_t qt = s.gu_type;
+    const uint32_t qk = quant_block_values(qt);
     const uint32_t batch = 32;
     const uint64_t payload = (uint64_t)s.experts * split.slot_bytes;
     std::vector<uint8_t> buf((size_t)batch * split.slot_bytes);
@@ -236,8 +338,10 @@ void Model::load_mtp(Card &card) {
       }
     }
     if (!cached) {
-      auto gu = tensor("mtp.layers.0.mlp.experts.gate_up_proj");
-      auto dn = tensor("mtp.layers.0.mlp.experts.down_proj");
+      auto gu = mtp_tensor(dir, "mtp.layers.0.mlp.experts.gate_up_proj",
+                           s.elements.at("mtp.layers.0.mlp.experts.gate_up_proj"));
+      auto dn = mtp_tensor(dir, "mtp.layers.0.mlp.experts.down_proj",
+                           s.elements.at("mtp.layers.0.mlp.experts.down_proj"));
       const size_t grow = ggml_row_size((ggml_type)qt, E), drow = ggml_row_size((ggml_type)qt, ff);
       // Written to a temporary file and renamed into place once complete, so a reader never sees half a file.
       std::string tmp = cache_path.empty() ? "" : cache_path + ".tmp." + std::to_string(::getpid());

@@ -105,8 +105,8 @@ void Model::load_prompt(Card &card) {
                       T * card.nvh * shape_.gdn_d * 4};
     uint64_t att[] = {T * card.nq * 2 * shape_.att_key * 4, T * card.nkv * shape_.att_key * 4,
                       T * card.nkv * shape_.att_key * 4,
-                      T * (shape_.idx_h + 1) * shape_.idx_d * 4, T * nbl * 4, T * (shape_.idx_blocks() + 1) * 4,
-                      T * (shape_.idx_blocks() + 1) * 4, T * shape_.idx_cells() * 4};
+                      T * (shape_.idx_h + 1) * shape_.idx_d * 4, T * nbl * 4, T * shape_.idx_blocks() * 4,
+                      T * shape_.idx_blocks() * 4, T * shape_.idx_cells() * 4};
     uint64_t sg = 0, sa = 0;
     for (uint64_t b : gdn) sg += align256(b);
     for (uint64_t b : att) sa += align256(b);
@@ -123,7 +123,7 @@ void Model::load_prompt(Card &card) {
   P.ncells = u32(T);
   P.cand = u32(T * shape_.idx_cand());
   if (ncards_ == 1 || p2p_) P.cand_peer = u32(T * shape_.idx_cand());
-  P.merged = f32(T * 2 * (shape_.idx_blocks() + 1));
+  P.merged = f32(T * 2 * shape_.idx_blocks());
   P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
@@ -626,7 +626,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
         c1 = c == 0 ? other : P.cand;
       }
       L.launch(q4("p_idx_merge"),
-               {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
+               {c0, c1, runs_p, P.merged, P.blocks, P.cells, P.ncells}, T, 1, 1, 1024);
       // The short runs attend from the 8-bit cache, all in one launch.
       L.launch(kernel(c, attn_module, "p_attn_rows"),
                {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,

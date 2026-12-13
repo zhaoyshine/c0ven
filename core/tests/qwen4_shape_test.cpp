@@ -121,6 +121,7 @@ int main() {
     t["blk.0.ffn_down_exps.weight"].type = QT_Q4_K;
     const auto s = read_shape(m, t);
     EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
+    EXPECT(s.idx_cells() == Q_IDX_CELLS && s.idx_cand() == Q_IDX_CAND, "QSA result and candidate row strides");
     EXPECT(s.att_slots() == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
     EXPECT(s.expert_module("", 256) == "qwen4_35b", "35B-A3B layer module");
     EXPECT(s.expert_module("prompt", 256) == "qwen4_35b_prompt", "35B-A3B prompt module");

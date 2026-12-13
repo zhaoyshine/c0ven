@@ -43,7 +43,7 @@ struct Shape {
   uint32_t idx_cells() const { return idx_topk + idx_block - 1; }  // the most cells a row attends to
   uint32_t idx_blocks() const { return idx_topk / idx_block; }  // the whole blocks those cells hold
   uint32_t att_splits() const { return (idx_cells() + 63) / 64; }  // attn_split's ATT_SPLITS
-  uint32_t idx_cand() const { return 2 * (idx_blocks() + 1) + 2; }  // words per row of the indexer's candidates
+  uint32_t idx_cand() const { return 2 * idx_blocks() + 2; }  // words per row of the indexer's candidates
   uint32_t ple_hist() const { return ple_conv ? ple_dil * (ple_conv - 1) : 0; }  // positions of history
 };
 

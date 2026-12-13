@@ -119,6 +119,28 @@ int main() {
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
       }
     }
+    // A shard need not start at token zero. Compare its selected logits to the same full-head rows.
+    if (type == QT_Q6_K && rows > 8) {
+      constexpr uint32_t first = 4096, count = 3;
+      const uint32_t r = rows, k = K, b = bpr, stride = a8[0].size();
+      auto *ids = static_cast<uint32_t *>(rt.alloc_host(count * sizeof(uint32_t)));
+      ids[0] = first + 1; ids[1] = first + r / 2; ids[2] = first + r - 1;
+      *dN = ntok;
+      up.launch(lib.get(card, "matvec_q6_k_l8", "matvec"), {dW, r, b, dA, k, stride, dN, dY, r, grids},
+                (r + 7) / 8, 1, 1, 64);
+      up.synchronize();
+      std::vector<float> full(dY, dY + ntok * r);
+      std::fill_n(dY, ntok * r, NAN);
+      up.launch(lib.get(card, "matvec_q6_k_l8", "matvec_indexed"),
+                {dW, r, b, dA, k, stride, dN, dY, r, grids, ids, first, count}, 1, 1, 1, 64);
+      up.synchronize();
+      for (uint32_t t = 0; t < ntok; t++) {
+        for (uint32_t i = 0; i < count; i++)
+          failures += dY[t * r + i] != full[t * r + ids[i] - first];
+        failures += !std::isnan(dY[t * r + count]);
+      }
+      rt.free(ids);
+    }
     rt.free(dW);
     rt.free(dA);
     rt.free(dY);

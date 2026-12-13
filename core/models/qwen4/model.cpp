@@ -145,7 +145,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (!opt_.routing_profile) opt_.routing_profile = "";
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
-  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_.tensors());
+  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -279,7 +279,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (df_on_)
     drafter_ = std::make_unique<qwen_family::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.attention_inputs,
-        qwen_family::DfFeature::attention_input);
+        qwen_family::DfFeature::attention_input, 0.5);
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
@@ -341,6 +341,10 @@ void Model::load_cards(bool first) {
     for (uint32_t W : kStepWidths) {
       record(*card, W);
       if (kv_res_) record(*card, W, false);  // the steps whose pages are claimed already
+      if (W >= 4 && opt_.slots >= 4) {
+        record(*card, W, true, true, true);
+        if (kv_res_) record(*card, W, false, true, true);
+      }
       if (W == STEP_MAX_RUN) {
         record(*card, W, true, false);
         if (kv_res_) record(*card, W, false, false);
@@ -955,15 +959,15 @@ void Model::load_card(Card &card) {
   card.Vt = fbuf(card.nkv * shape_.att_key);
   card.idxq = fbuf(shape_.idx_h * shape_.idx_d + shape_.idx_d);
   card.scores = turns;
-  card.bscores = fbuf(shape_.idx_blocks() + 1);
+  card.bscores = fbuf(shape_.idx_blocks());
   card.att = turns;
-  card.blocks = upload<uint32_t>(card, nullptr, W * (shape_.idx_blocks() + 1) * 4);
+  card.blocks = upload<uint32_t>(card, nullptr, W * shape_.idx_blocks() * 4);
   card.cells = upload<uint32_t>(card, nullptr, W * shape_.idx_cells() * 4);
   card.ncells = upload<uint32_t>(card, nullptr, W * 4);
   card.rl = fbuf(std::max(shape_.experts, mtp_shape_ ? mtp_shape_->experts : 0u) + 1);  // the main layers' routers and the draft layer's
   card.w = fbuf(shape_.used);
   card.ids = upload<int32_t>(card, nullptr, W * shape_.used * 4);
-  card.merged = fbuf(2 * (shape_.idx_blocks() + 1));
+  card.merged = fbuf(2 * shape_.idx_blocks());
   card.icand = upload<uint32_t>(card, nullptr, W * shape_.idx_cand() * 4);
   card.slots = upload<int32_t>(card, nullptr, W * shape_.used * 4);
   card.nmiss = upload<uint32_t>(card, nullptr, shape_.layers * W * 4);
@@ -1225,8 +1229,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
 // in host memory, so a list serves any step of up to W rows, and the kernels skip the rows past the plan's. A list may
 // omit the KV claim if its pages are already claimed, and the head if another prompt window follows.
-void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
-  const uint32_t key = step_list_key(W, kvs, head);
+void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) {
+  const uint32_t key = step_list_key(W, kvs, head, tiled_gdn);
   const bool host_events = !host_poll_ && !miss_layers_.empty();
   // Not in order: the launches between L.together(true) and L.together(false) read the same inputs and write their
   // own outputs, so they may run side by side; each other command waits for those before it.
@@ -1350,9 +1354,16 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+      if (tiled_gdn) {
+        L.launch(q4("gdn_recur_tiled"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, Ly.S, Ly.S_stride, card.nkh,
+                                         card.nvh, plan, card.o}, card.nvh, W, GDN_TILES,
+                 shape_.gdn_d / GDN_TILES * GDN_PARTS);
+        L.launch(q4("gdn_output"), {card.o, Ly.ssm_norm, card.z, card.nvh, plan, card.oa8}, card.nvh, W, 1,
+                 shape_.gdn_d * GDN_PARTS);
+      } else {
+        L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
+                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, 4 * shape_.gdn_d);
+      }
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1384,8 +1395,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
              (*events_)[idx_ev(Ly.idx, c)]);
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
-      L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
-                                 card.ncells}, W, 1, 1, 1024);
+      L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.cells, card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
         L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
                                    Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
@@ -1493,8 +1503,8 @@ void Model::record_commit(Card &card) {
     if (Ly.attn) continue;
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
              64);
-    L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1, 1,
-             4 * shape_.gdn_d);
+    L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1,
+             GDN_TILES, shape_.gdn_d / GDN_TILES * GDN_PARTS);
   }
   L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);
   L.close();
@@ -1630,11 +1640,16 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const uint32_t idx_cells = shape_.idx_cells();
   for (uint32_t r = 0; kv_res_ && r < n && !kvs; r++)
     kvs = rows[r].pos + 1 > idx_cells || kvs_to_[rows[r].slot] <= rows[r].pos;
-  const uint32_t key = step_list_key(W, !kv_res_ || kvs, head);
+  bool apart = true;
+  for (uint32_t r = 0; r < n && apart; r++)
+    for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
+  const bool tiled_gdn = !window && head && apart && W >= 4 && opt_.slots >= 4;
+  const uint32_t key = step_list_key(W, !kv_res_ || kvs, head, tiled_gdn);
   last_width_ = key;
   plan_->nrows = n;
   plan_->nhead = input == StepInput::decode ? n : head ? 1 : 0;
   plan_->window = window ? 1 : 0;
+  plan_->apart = apart ? 1u : 0u;
   plan_->step++;
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;

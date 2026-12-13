@@ -33,10 +33,11 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   // The BF16 products on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), as the decode step's
   // (docs/measurements/MEASUREMENTS.md#2026-10-16-draft-layer-xmx). Every product here has 128 rows or more: K split in 4.
   uint16_t *no_yb = nullptr;
-  auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, const uint32_t *ntok, float *y,
-                    ze_event_handle_t signal = nullptr) {
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1,
-             1, 16 * 4, 1, 1, signal);
+  auto bf16mv = [&](uint32_t width, const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb,
+                    const uint32_t *ntok, float *y, ze_event_handle_t signal = nullptr) {
+    L.launch(kernel(c, rows_module("common", width), "mv_xmx_bf16"),
+             {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1, 1, 16 * 4, 1, 1,
+             signal);
   };
   auto to_bf16 = [&](const float *x, uint32_t K, const uint32_t *ntok, uint16_t *xb, uint32_t width) {
     L.launch(common("to_bf16_rows"), {x, K, K, ntok, xb}, K / 64, width, 1, 64);
@@ -60,19 +61,22 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   // The input (MODEL_IO.md, 3, steps 1-3).
   L.launch(q4("mtp_norm_e"), {membed_, M.ge, pl, M.en}, W, 1, 1, 256);
   to_bf16(M.en, E, nrows, card.xbf16, W);
-  bf16mv(M.fc_e, E, E, card.xbf16, nrows, M.e);
+  bf16mv(W, M.fc_e, E, E, card.xbf16, nrows, M.e);
   L.launch(q4("mtp_norm_h"), {chain ? M.R : card.R, M.gh, from_pad, pl, M.hn}, W, 1, 1, 256);
-  // fc_hidden takes each of the 4 streams: the streams as rows of E, 8 to a read of the weights.
+  // Batch the residual streams without changing how each stream's projection sums are split (ADR-0016).
   const uint32_t stream_rows = s.target.hc * W;
   to_bf16(M.hn, E, M.counts + stream_rows, card.xb16, stream_rows);
-  for (uint32_t r0 = 0; r0 < stream_rows; r0 += 8)
-    bf16mv(M.fc_h, E, E, card.xb16 + (size_t)r0 * E, M.counts + std::min(8u, stream_rows - r0), M.hs + (size_t)r0 * E);
+  for (uint32_t r0 = 0; r0 < stream_rows; r0 += STEP_MAX_ROWS) {
+    const uint32_t count = std::min<uint32_t>(STEP_MAX_ROWS, stream_rows - r0);
+    const size_t offset = (size_t)r0 * E;
+    bf16mv(count, M.fc_h, E, E, card.xb16 + offset, M.counts + count, M.hs + offset);
+  }
   L.launch(q4("mtp_sum"), {M.hs, M.e, pl, M.R}, s.hc_dim() / 64, W, 1, 64);
   // Attention, densely over its own cells: every row's K and V into its cell, then the rest's rows attend.
   hc_mix(M.hc_norm[0], M.hc_down[0], M.hc_up[0], card.inj[0], lw, pl, W);
-  bf16mv(M.q, split.nq * 2 * s.head_dim, E, card.xbf16, nrows, card.Q);
-  bf16mv(M.k, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Kt);
-  bf16mv(M.v, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Vt);
+  bf16mv(W, M.q, split.nq * 2 * s.head_dim, E, card.xbf16, nrows, card.Q);
+  bf16mv(W, M.k, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Kt);
+  bf16mv(W, M.v, split.nkv * s.head_dim, E, card.xbf16, nrows, card.Vt);
   // The draft layer's KV is not paged: no table, and each slot's own run of pages (layout.h).
   const uint32_t *no_table = nullptr, mnpp = opt_.max_ctx / KV_PAGE_CELLS;
   const uint8_t *no_kv = nullptr;  // the draft layer's KV is not streamed
@@ -89,34 +93,35 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
              s.head_dim);
     float *p1 = mex1_ + (size_t)c * STEP_MAX_ROWS * E;
     to_bf16(card.o, split.nq * s.head_dim, nrest, card.xb16, Wr);
-    bf16mv(M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1, (*mevents_)[0 * C + c]);
+    bf16mv(W, M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1, (*mevents_)[0 * C + c]);
     exchange(0, mex1_, card.inj[0] + s.hc_lr);
     // The MoE block: every expert on the cards.
     hc_mix(M.hc_norm[1], M.hc_down[1], M.hc_up[1], card.inj[1], lw, pr, Wr);
-    bf16mv(M.router, s.experts + 1, E, card.xbf16, nrest, card.rl);
+    bf16mv(W, M.router, s.experts + 1, E, card.xbf16, nrest, card.rl);
     uint32_t *nmiss = card.nmiss;  // scratch: the MTP has no misses
     MissJob *nojobs = nullptr;
     L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr}, Wr, 1, 1,
              kSgSize);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
-      const uint32_t qk = quant_block_values(s.expert_type);
-      uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
-      L.launch(kernel(c, mv_module(s.expert_type, 16), "moe_gate_up_g"),
+      const uint32_t gqk = quant_block_values(s.gu_type);
+      uint32_t gbpr = E / gqk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
+      L.launch(kernel(c, mv_module(s.gu_type, 16), "moe_gate_up_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
                 card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
       L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
                (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
-      uint32_t dbpr = split.ff / qk, stride = (uint32_t)a8_bytes(split.ff);
-      L.launch(kernel(c, mv_module(s.expert_type, 4), "moe_down_g"),
+      const uint32_t dqk = quant_block_values(s.down_type);
+      uint32_t dbpr = split.ff / dqk, stride = (uint32_t)a8_bytes(split.ff);
+      L.launch(kernel(c, mv_module(s.down_type, 4), "moe_down_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
                 card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
     }
-    bf16mv(M.sh_gate, split.ff, E, card.xbf16, nrest, card.shg);
-    bf16mv(M.sh_up, split.ff, E, card.xbf16, nrest, card.shu);
+    bf16mv(W, M.sh_gate, split.ff, E, card.xbf16, nrest, card.shg);
+    bf16mv(W, M.sh_up, split.ff, E, card.xbf16, nrest, card.shu);
     L.launch(q4("swiglu_rows"), {card.shg, card.shu, split.ff, pr, card.shh}, (split.ff + 63) / 64, Wr, 1, 64);
     to_bf16(card.shh, split.ff, nrest, card.xb16, Wr);
-    bf16mv(M.sh_down, E, split.ff, card.xb16, nrest, card.s);
+    bf16mv(W, M.sh_down, E, split.ff, card.xb16, nrest, card.s);
     float *p2 = mex2_ + (size_t)c * STEP_MAX_ROWS * E;
     const float *nocpu = nullptr;
     L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2}, E / 64, Wr, 1, 64, 1,

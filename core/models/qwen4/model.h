@@ -21,6 +21,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/qwen4/draft_vocab.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/shape.h"
@@ -240,7 +241,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void load_experts(bool first);
   std::unique_ptr<HostLayer> host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
                                         uint64_t stg_bytes, uint32_t positions);
-  void record(Card &card, uint32_t width, bool kvs = true, bool head = true);
+  void record(Card &card, uint32_t width, bool kvs = true, bool head = true, bool tiled_gdn = false);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
   // Provider reads: from contains original row indices in the producing target pass.
@@ -432,6 +433,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<ze::EventPool> mevents_;
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
+  DraftVocab df_vocab_;
   DfConfig dfc_{};  // with df_on_
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;

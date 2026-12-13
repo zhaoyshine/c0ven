@@ -607,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
     draft: Path | None = None
     if native and not args.no_draft and args.model is not None:
-        draft = args.draft_dir or model.draft_dir(args.model)
+        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache)
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()

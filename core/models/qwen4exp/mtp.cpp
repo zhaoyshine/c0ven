@@ -119,15 +119,16 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
              kSgSize);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
-      const uint32_t qk = quant_block_values(s.expert_type);
-      uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
-      L.launch(kernel(card.dev, mv_module(s.expert_type, 16), "moe_gate_up_g"),
+      const uint32_t gqk = quant_block_values(s.gu_type);
+      uint32_t gbpr = E / gqk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
+      L.launch(kernel(card.dev, mv_module(s.gu_type, 16), "moe_gate_up_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
                 card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
       L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
                (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
-      uint32_t dbpr = split.ff / qk, stride = (uint32_t)a8_bytes(split.ff);
-      L.launch(kernel(card.dev, mv_module(s.expert_type, 4), "moe_down_g"),
+      const uint32_t dqk = quant_block_values(s.down_type);
+      uint32_t dbpr = split.ff / dqk, stride = (uint32_t)a8_bytes(split.ff);
+      L.launch(kernel(card.dev, mv_module(s.down_type, 4), "moe_down_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
                 card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
     }

@@ -1,6 +1,6 @@
 // Level 3 (docs/TESTING.md): the prompt path's attention kernel, p_attn_xmx (kernels/models/qwen4exp/prompt_attn.cl),
 // against attention in double precision over the same fp16 inputs and the same cells. Rows past 2,051 positions
-// attend to the indexer's choice: here 512 random blocks, one of them partial, and the tail, laid out as p_idx_merge
+// attend to the indexer's choice: here random whole blocks, an extra partial block on Flash-Next, and the tail, laid out as p_idx_merge
 // lays them out. One case's keys grow along the positions, so that the online softmax's maximum rises many times.
 // Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances": fp16 products).
 #include <algorithm>
@@ -58,7 +58,7 @@ int main() {
           qt[((size_t)t * Q_ATT_D + d) * hp + h / gqa * slots + h % gqa] = v;
         }
     // Each row's cells, as p_idx_merge lays them out: the whole blocks in increasing order, then the partial one's
-    // `extra` cells, then the tail.
+    // `extra` cells on Flash-Next, then the tail.
     std::vector<uint32_t> cells((size_t)n * Q_IDX_CELLS + 32, ctx), ncells(n);
     for (uint32_t t = 0; t < n; t++) {
       uint32_t nkv_t = pos0 + t + 1;
@@ -68,7 +68,7 @@ int main() {
         ncells[t] = nkv_t;
         continue;
       }
-      uint32_t nb = nkv_t / 4, tail = nkv_t - 4 * nb, extra = Q_IDX_CELLS - Q_IDX_TOPK - tail;
+      uint32_t nb = nkv_t / 4, tail = nkv_t - 4 * nb, extra = cs.heads == 16u ? 0 : Q_IDX_CELLS - Q_IDX_TOPK - tail;
       std::vector<uint32_t> all(nb);
       for (uint32_t b = 0; b < nb; b++) all[b] = b;
       std::shuffle(all.begin(), all.end(), rng);

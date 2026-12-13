@@ -37,11 +37,29 @@ int main() {
         k[(i * nkv + c) * DF_D] = std::sin(i * 0.12f + c);
         for (uint32_t d = 0; d < DF_D; d++) v[(i * nkv + c) * DF_D + d] = std::cos(i * 0.08f + c + d * 0.02f);
       }
+    void *rk = k, *rv = v;
+    if (small) {
+      const size_t elements = (size_t)DF_RING * nkv * DF_D;
+      auto *kh = static_cast<ggml_fp16_t *>(rt.alloc_host(elements * sizeof(ggml_fp16_t)));
+      auto *vh = static_cast<ggml_fp16_t *>(rt.alloc_host(elements * sizeof(ggml_fp16_t)));
+      const uint32_t offset = DF_RING - start;
+      for (uint32_t r = 0; r < rows; r++) plan->rows[r].pos += offset, plan->rows[r].lo += offset;
+      for (uint32_t i = 0; i < end; i++) {
+        const size_t at = (size_t)((offset + i) % DF_RING) * nkv * DF_D;
+        for (uint32_t d = 0; d < nkv * DF_D; d++) {
+          const size_t j = (size_t)i * nkv * DF_D + d;
+          k[j] = ggml_fp16_to_fp32(kh[at + d] = ggml_fp32_to_fp16(k[j]));
+          v[j] = ggml_fp16_to_fp32(vh[at + d] = ggml_fp32_to_fp16(v[j]));
+        }
+      }
+      rk = kh;
+      rv = vh;
+    }
     for (bool causal : {false, true}) {
       if (causal && !small) continue;
       plan->causal = causal ? 1u : 0u;
       std::fill_n(out, rows * nq * DF_D, NAN);
-      list.launch(lib.get(0, module, "df_attn"), {q, k, v, nq, nkv, plan, part},
+      list.launch(lib.get(0, module, "df_attn"), {q, rk, rv, nq, nkv, plan, part},
                   nq / DF_ATTN_HEADS, rows, DF_SPLITS, DF_D);
       list.launch(lib.get(0, module, "df_merge"), {nq, plan, part, out, outb}, nq, rows, 1, DF_D);
       list.synchronize();
@@ -61,6 +79,7 @@ int main() {
         }
     }
     for (auto p : {q, k, v, part, out}) rt.free(p);
+    if (small) { rt.free(rk); rt.free(rv); }
     rt.free(plan);
     rt.free(outb);
   }

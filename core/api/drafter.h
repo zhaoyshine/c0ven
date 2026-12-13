@@ -66,6 +66,7 @@ class Drafter {
   virtual bool proposes_from_history() const { return false; }
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
+  virtual double default_min_p() const { return 0.5; }
   void reset(DraftSequence sequence, uint32_t first_valid_position);
   void release(DraftSequence sequence);
   // One result per request, in order. Either span may be empty. Invalid references and execution failures throw;

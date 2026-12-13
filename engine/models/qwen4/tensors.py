@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
 from engine.api.interface import SplitKind
 from engine.models.qwen4exp.tensors import TABLES, TensorTable, from_tsv
-from engine.models.qwen_family import backbone_split, file_table
+from engine.models.qwen_family import backbone_split, decoder_table, file_table
 from engine.models.select import family
 
 TSV = TABLES / "tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv"
@@ -33,12 +32,4 @@ def table_of(model: Path | None, table_cache: Path | None) -> TensorTable:
     arch = table.architecture
     if arch != "qwen4exp" or family(arch, table.field(f"{arch}.embedding_length")) != "qwen4":
         raise ValueError("Qwen4-35B-A3B needs qwen4exp with embedding_length 2048")
-    total = table.fields.get(f"{arch}.block_count")
-    nextn = table.fields.get(f"{arch}.nextn_predict_layers", 0)
-    if type(total) is not int or type(nextn) is not int or not 0 <= nextn < total:
-        raise ValueError(f"invalid block_count {total!r} or nextn_predict_layers {nextn!r}")
-    layers = total - nextn
-    found = {t.layer for t in table.tensors if t.layer >= 0}
-    if any(i >= total for i in found) or sum(i < layers for i in found) != layers:
-        raise ValueError(f"tensor layer numbers disagree with block_count {total} and nextn_predict_layers {nextn}")
-    return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
+    return decoder_table(table)

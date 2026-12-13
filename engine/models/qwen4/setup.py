@@ -8,10 +8,17 @@ from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
-from engine.models.qwen4exp.draft import DFLASH_FILES, read_shapes
+from engine.models.qwen4exp.draft import DFLASH_FILES
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
-from engine.models.qwen_family import CPU_WORKERS, draft_dir, model_memory, open_from_plan, vision_file
+from engine.models.qwen_family import (
+    CPU_WORKERS,
+    draft_dir,
+    model_memory,
+    open_from_plan,
+    read_draft_shapes,
+    vision_file,
+)
 from engine.scheduler import CheckpointRule
 
 __all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
@@ -43,20 +50,28 @@ def open_config(
     options = replace(options, cards=min(2, options.cards), draft=draft is not None)
     width = table.field(f"{table.architecture}.embedding_length")
     weights_file, config_file = DFLASH_FILES
-    if draft is not None and (draft / weights_file).is_file():
+    if draft is not None and draft.is_dir() and (draft / weights_file).is_file():
         hidden: object = json.loads((draft / config_file).read_text()).get("hidden_size")
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
-    shapes = read_shapes(draft) if draft is not None else {}
+    shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
     if any(name.startswith("mtp.") for name in shapes):
-        # Qwen4 builds one MTP router; the raw head reads embedding rows from this target.
+        # Qwen4 builds one MTP router; the head reads embedding rows from this target.
         router = shapes.get("mtp.layers.0.mlp.gate.weight")
         if router != (256, width):
             raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
         model_memory(
-            table, options.cards, shapes, split_of, _WORKING, widths=(options.cards,), replicate_ple_history=True
+            table,
+            options.cards,
+            shapes,
+            split_of,
+            _WORKING,
+            widths=(options.cards,),
+            replicate_ple_history=True,
+            dflash_value_bytes=2,
+            mtp_expert_bytes=mtp_expert_bytes,
         ),
         min_context=64,
         context_multiple=4,

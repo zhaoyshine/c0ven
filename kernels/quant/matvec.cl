@@ -53,18 +53,33 @@ static inline void row_dot(__global const uchar *W, ulong n, uint r, uint bpr, _
 // y[t * y_stride + r] = W[r] . x_t for r < rows, t < *ntok_p <= MAXT: the step plan's rows, read at run time, so a
 // list recorded for a width computes only the rows of the step it runs
 // (docs/measurements/MEASUREMENTS.md#2026-11-11-products-read-the-steps-rows). The slice holds rows * bpr blocks.
+static inline void matvec_rows(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
+                               uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
+                               __global const uint *ids, uint first, uint count GRID_PARAM) {
+  const uint ntok = *ntok_p;
+  uint r = (get_group_id(0) * WG_SG + sg_id()) * RPS + sg_lane() / LANES;
+  bool valid = r < count;
+  if (!valid) r = count - 1;  // lanes stay in the sub-group's reductions
+  uint source = ids ? ids[r] - first : r;
+  float acc[MAXT];
+  row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, sg_lane() % LANES, LANES, acc GRID_ARG);
+  if (valid && sg_lane() % LANES == 0)
+    for (uint t = 0; t < ntok; t++) y[t * y_stride + r] = acc[t];
+}
+
 REQD_SG __kernel void matvec(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
                              uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
                              __global const uchar *grids) {
   LOAD_GRID(grids)
-  const uint ntok = *ntok_p;
-  uint r = (get_group_id(0) * WG_SG + sg_id()) * RPS + sg_lane() / LANES;
-  bool valid = r < rows;
-  if (!valid) r = rows - 1;  // lanes stay in the sub-group's reductions
-  float acc[MAXT];
-  row_dot(W, (ulong)rows * bpr, r, bpr, act, K, act_stride, ntok, sg_lane() % LANES, LANES, acc GRID_ARG);
-  if (valid && sg_lane() % LANES == 0)
-    for (uint t = 0; t < ntok; t++) y[t * y_stride + r] = acc[t];
+  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows GRID_ARG);
+}
+
+// Read only the count rows whose IDs are in [first, first + rows). The runs strides still span the full shard.
+REQD_SG __kernel void matvec_indexed(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
+                                     uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
+                                     __global const uchar *grids, __global const uint *ids, uint first, uint count) {
+  LOAD_GRID(grids)
+  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, ids, first, count GRID_ARG);
 }
 
 // matvec with K split over the work-group's ks sub-groups (ks <= 8): a slice of few rows has too few sub-groups
