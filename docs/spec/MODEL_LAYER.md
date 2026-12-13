@@ -530,7 +530,7 @@ reference runs.
    positions, llama.cpp also attends to `3 - t` cells of the 513th-best block. The difference is at most 3 extra keys
    out of 2,051, and only past 2,051 tokens. llama.cpp is the reference (ADR-0012), so an engine that matches it
    keeps the 2,051-cell width. Whether this counts as "found to be wrong" under ADR-0012's "Revisit when" is not
-   decided.
+   decided for Flash-Next. The separate Qwen4-35B-A3B decoder follows the [whole-block rule](../adr/0092-qwen4-qsa-block-selection.md).
 2. **The indexer score's scale.** HF divides by `sqrt(128)`, llama.cpp does not. Only the order is used, so the
    selection is the same.
 3. **The pooled key's precision.** HF averages the 4 keys in float and casts back to the model dtype before the norm

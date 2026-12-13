@@ -137,6 +137,43 @@ def test_an_image_from_the_anthropic_api_reaches_the_engine(model: Model, tokeni
     assert sent[0].tokens <= 64
 
 
+def test_an_image_from_the_responses_api_reaches_the_engine(model: Model, tokenizer: Tokenizer):
+    engine = FakeEngine(tokenizer, image_tokens_max=64)
+    url = "data:image/png;base64," + base64.b64encode(png(256, 256)).decode()
+    content = [{"type": "input_text", "text": "What is it?"}, {"type": "input_image", "image_url": url}]
+    with TestClient(create_app(model, engine)) as client:
+        r = client.post(
+            "/v1/responses",
+            json={"input": [{"role": "user", "content": content}], "reasoning": {"effort": "none"}},
+        )
+    assert r.status_code == 200, r.text
+    (sent,) = engine.images
+    (im,) = sent
+    assert im.tokens == 64
+
+
+def test_responses_tool_output_image_stays_with_its_call(model: Model, tokenizer: Tokenizer):
+    engine = FakeEngine(tokenizer, image_tokens_max=64)
+    url = "data:image/png;base64," + base64.b64encode(png(64, 64)).decode()
+    items = [
+        {"role": "user", "content": "check"},
+        {"type": "function_call", "call_id": "c1", "name": "see", "arguments": "{}"},
+        {
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": [{"type": "input_text", "text": "saw:"}, {"type": "input_image", "image_url": url}],
+        },
+    ]
+    with TestClient(create_app(model, engine)) as client:
+        r = client.post("/v1/responses", json={"input": items, "reasoning": {"effort": "none"}})
+    assert r.status_code == 200, r.text
+    (prompt,) = engine.prompts
+    (sent,) = engine.images
+    (im,) = sent
+    before = tokenizer.decode(prompt[: im.first - 1], skip_special_tokens=False)
+    assert before.endswith("<|im_start|>tool\nsaw:")
+
+
 def test_anthropic_tool_result_images_stay_with_their_calls(model: Model, tokenizer: Tokenizer):
     engine = FakeEngine(tokenizer, image_tokens_max=64)
     raw = [png(32, 32, seed) for seed in range(3)]

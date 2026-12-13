@@ -1,18 +1,25 @@
 // Compare bound and direct DFlash list calls on the same target features, block sizes and sampler settings.
+#include <algorithm>
 #include <map>
 
 #include "api/sampling.h"
+#ifdef TEST_QWEN4
+#include "models/qwen4/model.h"
+namespace tested = engine::qwen4;
+#else
 #include "models/qwen4exp/model.h"
+namespace tested = engine::qwen4exp;
+#endif
 #include "test_util.h"
 
 using namespace engine;
-using namespace engine::qwen4exp;
+using tested::DfBlock;
 
 namespace {
 
-// TraceRow order depends on elapsed time. Compare every card's kernel names and launch counts. Only the last group's
-// cards run the drafter; the other cards have no DFlash list and an empty trace.
-std::vector<std::map<std::string, uint32_t>> trace(const qwen4exp::Model &model) {
+// TraceRow order depends on elapsed time. Compare every card's kernel names and launch counts. On grouped layouts,
+// only the last group's cards run the drafter; the other cards have no DFlash list and an empty trace.
+std::vector<std::map<std::string, uint32_t>> trace(const tested::Model &model) {
   std::vector<std::map<std::string, uint32_t>> out(model.info().cards);
   for (uint32_t c = 0; c < out.size(); c++) {
     for (const auto &row : model.df_trace(c)) out[c][row.kernel] = row.launches;
@@ -25,21 +32,37 @@ std::vector<std::map<std::string, uint32_t>> trace(const qwen4exp::Model &model)
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
+  Options opt;
+#ifdef TEST_QWEN4
+  const char *path = std::getenv("QWEN4_35B_GGUF"), *dir = std::getenv("QWEN4_DFLASH_DIR");
+  if (!path || !dir) return test::skip("set QWEN4_35B_GGUF and QWEN4_DFLASH_DIR");
+  opt.draft_dir = dir;
+#else
   const std::string path = test::model_path();
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
-  Options opt;
   const char *dir = std::getenv("FLASH_DFLASH_DIR");
   opt.draft_dir = dir ? dir : "/models/dflash";
-  if (!is_dflash_dir(opt.draft_dir)) return test::skip("no DFlash weights in " + opt.draft_dir);
+#endif
+  if (!tested::is_dflash_dir(opt.draft_dir)) return test::skip("no DFlash weights in " + opt.draft_dir);
   opt.max_ctx = 256;
   opt.slots = 2;
   opt.prompt_chunk = 64;
   opt.trace = true;
   opt.hugetlb_arena = true;
   opt.rare_on_cpu = false;
-  qwen4exp::Model model(path, opt);
+  tested::Model model(path, opt);
   auto *provider = model.drafter();
-  EXPECT(provider && !provider->inputs().layer_mean_bf16.empty(), "no bound DFlash provider");
+  EXPECT(provider, "no bound DFlash provider");
+  const auto inputs = provider->inputs();
+  const auto config = tested::read_df_config(opt.draft_dir);
+  EXPECT(!inputs.final_residual_f32 && inputs.token_embedding && inputs.output_projection, "wrong target products");
+#ifdef TEST_QWEN4
+  EXPECT(inputs.layer_mean_bf16.empty() && std::ranges::equal(inputs.layer_attention_input_bf16, config.attention_inputs),
+         "wrong mixed attention inputs or layer order");
+#else
+  EXPECT(inputs.layer_attention_input_bf16.empty() && std::ranges::equal(inputs.layer_mean_bf16, config.targets),
+         "wrong layer means or layer order");
+#endif
 
   const DraftSequence a{0, 1}, b{1, 1};
   const StepIn rows[] = {{0, 0, 10}, {0, 1, 11}, {0, 2, 12}, {0, 3, 13}, {1, 0, 20}, {1, 1, 21}};

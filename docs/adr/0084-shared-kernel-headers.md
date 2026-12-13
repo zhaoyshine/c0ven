@@ -1,6 +1,6 @@
 # ADR-0084: shared OpenCL kernel headers live in `kernels/shared/`
 
-**Status:** draft, 2026-12-01; not accepted. Supersedes item 1 of [ADR-0024](0024-repository-layout.md) in part:
+**Status:** accepted, 2026-12-11. Supersedes item 1 of [ADR-0024](0024-repository-layout.md) in part:
 `kernels/` gains `kernels/shared/`.
 **Revisit when:** a shared header grows past a single concern or forces a model to pay register or runtime cost over a
 model-private copy.
@@ -31,8 +31,10 @@ model-private copy.
    `shared/step.h` holds `KV_NO_PAGE`, `kv_cell`, and `kv_ring_cell` beside `KV_PAGE_CELLS` so C++ and OpenCL share
    one definition.
 3. Each header exposes inline helpers rather than standalone `__kernel` entrypoints, so models keep their own kernel
-   names, module layouts, and fused epilogues. `qwen4exp` is the base implementation for every extracted helper and is
-   migrated onto `kernels/shared/` immediately.
+   names, module layouts, and fused epilogues. `qwen4exp` is the base implementation for every extracted helper and
+   migrates onto `kernels/shared/` alongside `qwen4`, which includes the shared headers with one contract across
+   callers (`math.h`, `sync.h`, `route.h`, `moe_group.h`, `moe_prompt.h`, `ring_commit.h`, and `vit.h`;
+   [ADR-0086](0086-isolate-the-qwen4-model.md) item 2).
 
 ## Options not chosen
 
@@ -44,6 +46,8 @@ model-private copy.
 
 ## Consequences
 
-- `kernels/models/qwen4exp/route.h` is removed, and `qwen4exp`'s `.cl` files include `kernels/shared/` directly with
-  no changes to its C++ core or kernel names.
+- `kernels/models/qwen4exp/route.h` is removed, and both `qwen4exp` and `qwen4` `.cl` files include `kernels/shared/`
+  directly instead of keeping private copies of grouping, routing, prompt, ring-commit, and vision helpers.
+- Migrating a model onto a shared header with bitwise kernel parity and no served regression requires no standalone
+  served speedup claim.
 - New model architectures include `kernels/shared/` headers instead of copying `qwen4exp`'s helpers.

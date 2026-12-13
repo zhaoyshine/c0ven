@@ -1,10 +1,5 @@
-// Level 5 (docs/TESTING.md): the engine's distribution against the BF16 checkpoint's on the KL set
-// (reference/kl-set.jsonl, docs/measurements/REFERENCE_OUTPUTS.md), teacher-forced one token a step. Reports top-1
-// agreement, mean and p99 KL and perplexity, overall and per segment, and gates on the first two.
-// kl_test <set> <base dump> [cards, default 2] [prompt tokens, default 0] [dump to write]   the engine, gated
-// kl_test --compare <base dump> <dump> [set]                 two dumps, no card, no gate
-// kl_test --ab <base dump> <before> <after> [set]            two dumps against one base, and the change between them
-// With prompt tokens, each segment's first ones go through the prompt path and only the positions after are scored.
+// Teacher-forced KL and top-1 agreement against the target's BF16 checkpoint. Only Flash-Next has a quality gate.
+// Command lines, dump format and reference: docs/measurements/REFERENCE_OUTPUTS.md, "The KL set".
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -12,22 +7,28 @@
 #include <unordered_map>
 #include <sstream>
 
+#ifdef TEST_QWEN4
+#include "models/qwen4/model.h"
+namespace tested = engine::qwen4;
+#else
 #include "models/qwen4exp/model.h"
+namespace tested = engine::qwen4exp;
+#endif
 #include "test_util.h"
 
 using namespace engine;
 
 namespace {
 
-// A dump: per segment, from its first scored position i on (predicting token i + 1), the target, its
-// log-probability and the K most likely tokens with theirs, highest first, ties to the lower id. Little-endian:
-// "C0KLDUMP", u32 version 1, u32 segments, u32 K; per segment u32 first position, u32 positions; per position i32
-// target, f32 logp, K i32 ids, K f32 logps.
-constexpr uint32_t kTop = 1024;  // the K this program writes; KL from the top 64 alone reads low where they hold
-                                 // less than 90% of the mass
-// The gate, against the BF16 base: the IQ3_S file read by the engine at c0ven 54d4170 gives 0.158 and 84.7%; a
-// change of rounding alone moves the KL by about 0.002 (docs/measurements/MEASUREMENTS.md#2026-10-29-kl-bf16).
-constexpr double kMaxKL = 0.170, kMinTop1 = 0.835;
+// Version 1 identifies the original Flash-Next dumps. Version 2 carries the checkpoint revision after K.
+#ifdef TEST_QWEN4
+constexpr uint32_t kVersion = 2;
+constexpr char kRevision[] = "849378c8db0d4537b7c6731738147378729d8920";
+#else
+constexpr uint32_t kVersion = 1;
+constexpr char kRevision[] = "";
+#endif
+constexpr uint32_t kTop = 1024;
 
 struct Seg {
   uint32_t first = 0, n = 0, k = 0;
@@ -44,8 +45,11 @@ Dump read_dump(const std::string &path) {
   char magic[8];
   uint32_t hdr[3];
   f.read(magic, 8).read(reinterpret_cast<char *>(hdr), sizeof hdr);
-  EXPECT(f && std::string(magic, 8) == "C0KLDUMP" && hdr[0] == 1 && hdr[2] > 0, "%s is not a version 1 dump",
-         path.c_str());
+  EXPECT(f && std::string(magic, 8) == "C0KLDUMP" && hdr[0] == kVersion && hdr[2] > 0,
+         "%s: expected a version %u dump for this model", path.c_str(), kVersion);
+  std::string revision(sizeof kRevision - 1, '\0');
+  f.read(revision.data(), (std::streamsize)revision.size());
+  EXPECT(f && revision == kRevision, "%s: wrong checkpoint revision", path.c_str());
   Dump d(hdr[1]);
   for (auto &seg : d) {
     f.read(reinterpret_cast<char *>(&seg.first), 4).read(reinterpret_cast<char *>(&seg.n), 4);
@@ -64,8 +68,9 @@ Dump read_dump(const std::string &path) {
 
 void write_dump(const std::string &path, const Dump &d) {
   std::ofstream f(path, std::ios::binary);
-  const uint32_t hdr[3] = {1, (uint32_t)d.size(), kTop};
+  const uint32_t hdr[3] = {kVersion, (uint32_t)d.size(), kTop};
   f.write("C0KLDUMP", 8).write(reinterpret_cast<const char *>(hdr), sizeof hdr);
+  f.write(kRevision, sizeof kRevision - 1);
   for (auto &seg : d) {
     f.write(reinterpret_cast<const char *>(&seg.first), 4).write(reinterpret_cast<const char *>(&seg.n), 4);
     for (uint32_t i = 0; i < seg.n; i++) {
@@ -175,10 +180,18 @@ Stats compare(const Dump &base, const Dump &test, const std::vector<SetRow> &set
   return all;
 }
 
-int gate(const Stats &all) {
+int finish(const Stats &all) {
+  EXPECT(all.n && std::isfinite(all.mean_kl()) && std::isfinite(all.nll_b) && std::isfinite(all.nll_t),
+         "no finite quality result");
+#ifdef TEST_QWEN4
+  std::puts("Qwen4: report only; no calibrated quality gate");
+#else
+  // The IQ3_S gate is calibrated against the Flash-Next checkpoint (ADR-0054).
+  constexpr double kMaxKL = 0.170, kMinTop1 = 0.835;
   EXPECT(all.mean_kl() <= kMaxKL && (double)all.top1 / all.n >= kMinTop1,
          "outside the gate (mean KL at most %.3f, top-1 at least %.1f%%)", kMaxKL, 100 * kMinTop1);
   std::printf("PASS\n");
+#endif
   return 0;
 }
 
@@ -221,8 +234,14 @@ int main(int argc, char **argv) {
                     "       kl_test --compare <base dump> <dump> [set]\n"
                     "       kl_test --ab <base dump> <before> <after> [set]");
   if (test::gpus() == 0) return test::no_gpu();
-  std::string path = test::model_path();
+#ifdef TEST_QWEN4
+  const char *file = std::getenv("QWEN4_35B_GGUF");
+  if (!file || !*file) return test::skip("set QWEN4_35B_GGUF");
+  const std::string path = file;
+#else
+  const std::string path = test::model_path();
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
+#endif
   const std::string base_path = ref_path(argv[2]);
   if (!std::ifstream(base_path)) return test::skip("the base dump is missing: " + base_path);
   const auto set = read_set(argv[1]);
@@ -231,7 +250,7 @@ int main(int argc, char **argv) {
          base.size());
   const uint32_t prompt = argc > 4 ? (uint32_t)std::stoul(argv[4]) : 0;
 
-  qwen4exp::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.max_cards = argc > 3 ? (uint32_t)std::stoul(argv[3]) : 2;
   opt.max_ctx = 4096;
@@ -242,7 +261,7 @@ int main(int argc, char **argv) {
     opt.kv_resident = (uint32_t)std::stoul(kr);
     opt.max_ctx = std::max(opt.max_ctx, 2 * opt.kv_resident);
   }
-  qwen4exp::Model model(path, opt);
+  tested::Model model(path, opt);
   std::printf("loaded in %.1f s: %u card(s), %u experts per layer cached\n", model.info().seconds, model.info().cards,
               model.info().experts_per_layer);
 
@@ -255,15 +274,15 @@ int main(int argc, char **argv) {
     const uint32_t first = prompt ? prompt - 1 : 0;
     for (uint32_t at = 0; at < first;) {
       const uint32_t len = std::min(first - at, model.prompt_chunk());
-      model.prompt(0, at, tok.data() + at, len, at >= 1 ? tok[at - 1] : qwen4exp::kNoToken,
-                   at >= 2 ? tok[at - 2] : qwen4exp::kNoToken);
+      model.prompt(0, at, tok.data() + at, len, at >= 1 ? tok[at - 1] : kNoToken,
+                   at >= 2 ? tok[at - 2] : kNoToken);
       at += len;
     }
     Seg &o = out[s];
     o.first = first, o.k = kTop;
     std::vector<int32_t> order(model.info().vocab);
     for (size_t i = first; i + 1 < tok.size(); i++) {
-      const int32_t p1 = i >= 1 ? tok[i - 1] : qwen4exp::kNoToken, p2 = i >= 2 ? tok[i - 2] : qwen4exp::kNoToken;
+      const int32_t p1 = i >= 1 ? tok[i - 1] : kNoToken, p2 = i >= 2 ? tok[i - 2] : kNoToken;
       const auto cand = model.step(0, (uint32_t)i, tok[i], p1, p2);
       const auto lg = model.logits(0);
       std::iota(order.begin(), order.end(), 0);
@@ -282,5 +301,5 @@ int main(int argc, char **argv) {
     }
   }
   if (argc > 5) write_dump(argv[5], out);
-  return gate(compare(base, out, set));
+  return finish(compare(base, out, set));
 }

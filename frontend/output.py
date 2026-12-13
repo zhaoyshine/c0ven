@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
@@ -187,6 +187,8 @@ class OutputParser:
     schemas: Mapping[str, Mapping[str, Any]] | None = None
     tools: bool = True
     call_format: ToolCallFormat = XML_FORMAT
+    reasoning_by_id: bool = False
+    """When true, end_reasoning() signals the boundary and the decoded tag is ordinary text."""
     calls: list[ToolCall] = field(default_factory=lambda: [])
     _mode: _Mode = _Mode.CONTENT
     _buffer: str = ""
@@ -202,14 +204,27 @@ class OutputParser:
     def __post_init__(self) -> None:
         self._mode = _Mode.REASONING if self.thinking else _Mode.CONTENT
 
+    def end_reasoning(self) -> Iterator[Piece]:
+        """Consume the closing control token after its preceding text has been fed."""
+        if self._mode is not _Mode.REASONING:
+            return
+        rest = self._buffer.rstrip()
+        self._drop(len(self._buffer))
+        yield from self._piece(Reasoning, rest)
+        self._switch(_Mode.CONTENT)
+
     def feed(self, text: str) -> Iterator[Piece]:
         self._buffer += text
         while True:
             match self._mode:
                 case _Mode.REASONING:
-                    if not (yield from self._until(THINK_END, Reasoning)):
+                    call_start = self.call_format.start if self.tools else None
+                    think_end = None if self.reasoning_by_id else THINK_END
+                    tags = tuple(t for t in (think_end, call_start) if t)
+                    hit = yield from self._until_any(tags, Reasoning)
+                    if hit is None:
                         return
-                    self._switch(_Mode.CONTENT)
+                    self._switch(_Mode.TOOL_CALL if hit == call_start else _Mode.CONTENT)
                 case _Mode.CONTENT:
                     if not self.tools:
                         yield from self._until(None, Content)
@@ -283,20 +298,27 @@ class OutputParser:
         self._started = False
         self._named = False
 
-    def _until(self, tag: str | None, kind: type[Reasoning] | type[Content]) -> Iterator[Piece]:
+    def _until(self, tag: str | None, kind: type[Reasoning] | type[Content]) -> Generator[Piece, None, bool]:
         """Yield the buffer's text up to `tag`, consuming the tag. Returns whether the tag was found."""
-        i = self._find(tag) if tag else -1
-        if i >= 0:
+        return (yield from self._until_any((tag,) if tag else (), kind)) is not None
+
+    def _until_any(
+        self, tags: tuple[str, ...], kind: type[Reasoning] | type[Content]
+    ) -> Generator[Piece, None, str | None]:
+        """Yield the buffer's text up to the earliest tag in `tags`, consuming it. Returns the matched tag, or None."""
+        hits = [(i, tag) for tag in tags if (i := self._find(tag)) >= 0]
+        if hits:
+            i, tag = min(hits)
             yield from self._piece(kind, self._buffer[:i].rstrip())
-            self._drop(i + len(tag or ""))
-            return True
-        held = _held(self._buffer, tag) if tag else 0
+            self._drop(i + len(tag))
+            return tag
+        held = max((_held(self._buffer, tag) for tag in tags), default=0)
         safe = len(self._buffer) - held
         safe -= _trailing_space(self._buffer[:safe])
         yield from self._piece(kind, self._buffer[:safe])
         self._buffer = self._buffer[safe:]
         self._scanned = len(self._buffer)
-        return False
+        return None
 
     def _piece(self, kind: type[Reasoning] | type[Content], text: str) -> Iterator[Piece]:
         if not self._started:

@@ -7,6 +7,7 @@
 Item 4 superseded in part, for `engine/`, by
 [ADR-0060](0060-the-control-plane-takes-a-models-rules-through-modelsetup.md) (draft), and for the core and kernels by
 [ADR-0061](0061-the-core-picks-its-model-by-the-files-architecture.md) (draft).
+Items 1 and 3 superseded in part for Qwen family code and model directories by [ADR-0086](0086-isolate-the-qwen4-model.md) (draft).
 **Revisit when:** a second model architecture is added ([ADR-0006](0006-scope.md)).
 
 ## Context

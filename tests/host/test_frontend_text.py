@@ -6,9 +6,10 @@ from operator import index
 from typing import ClassVar, SupportsIndex
 
 import pytest
+from jinja2 import TemplateError
 from tokenizers import Tokenizer
 
-from frontend.openai_api import EFFORTS
+from frontend.openai_api import EFFORTS, THINKING_OFF
 from frontend.output import (
     DSML,
     DSML_FORMAT,
@@ -25,9 +26,23 @@ from frontend.output import (
     parse_dsml_call,
     parse_tool_call,
 )
+from frontend.prompt_segments import PromptSegments
 from frontend.template import LEVELS, ChatTemplate, Conversation, Efforts, TemplateFailed
 from frontend.tokenizer import Detokenizer, encode, from_vocabulary
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, tiny_tokenizer
+
+
+@pytest.mark.parametrize(
+    "refs",
+    ["", "|", "|0", "|0|", "|1||0|", "|0||0|", "|00||1|", "|0||2|"],
+    ids=["missing", "bare-nul", "unclosed", "missing-last", "reordered", "duplicate", "leading-zero", "out-of-range"],
+)
+def test_invalid_prompt_slots_are_refused(refs: str):
+    slots = PromptSegments()
+    slots.data("a")
+    slots.data("b")
+    with pytest.raises(TemplateError, match="prompt slot"):
+        slots.finish(refs.replace("|", "\0"))
 
 
 def test_added_tokens_are_matched_whole(tokenizer: Tokenizer):
@@ -45,6 +60,20 @@ def pre_tokens(tokenizer: Tokenizer, text: str) -> list[str]:
 def test_qwen35_splits_single_digits_after_nfc(tokenizer: Tokenizer):
     assert pre_tokens(tokenizer, "12345 中文abc") == ["1", "2", "3", "4", "5", " 中文abc"]
     assert len(encode(tokenizer, "e\u0301")) == 2, "NFC makes it one two-byte character"
+
+
+def test_qwen4_splits_like_qwen35_without_normalizing():
+    tk = tiny_tokenizer("qwen4")
+    assert pre_tokens(tk, "12345 中文abc") == ["1", "2", "3", "4", "5", " 中文abc"]
+    assert tk.decode(encode(tk, "e\u0301")) == "e\u0301"
+
+
+def test_qwen4_matches_a_whole_piece_before_applying_bpe_merges():
+    tokens = ["a", "b", "ab", "ba"]
+    for pre, expected in (("qwen4", [3]), ("qwen35", [1, 0])):
+        tk = from_vocabulary(tokens, ["a b"], [1] * len(tokens), pre)
+        assert encode(tk, "ba") == expected
+        assert encode(tk, "abb") == [2, 1]
 
 
 def test_joyai_llm_splits_digits_in_threes_and_cjk_runs_without_normalizing():
@@ -89,13 +118,32 @@ def test_template_tojson_keeps_text_as_is():
     assert t.render(Conversation([], tools=[{"d": "<café & ünïcode>"}])) == '{"d": "<café & ünïcode>"}'
 
 
+def test_generation_marks_render_the_assistant_body_in_its_context():
+    template = ChatTemplate(
+        "{%- for m in messages -%}<think>{%- generation -%}"
+        "{{ m.reasoning_content }}</think>{{ m.content }}{%- endgeneration -%}"
+        "<|im_end|>{%- endfor -%}"
+    )
+    conv = Conversation([{"role": "assistant", "reasoning_content": "why", "content": "yes"}])
+    assert template.render(conv) == "<think>why</think>yes<|im_end|>"
+
+
+def test_generation_assignments_are_local_but_namespace_changes_persist():
+    template = ChatTemplate(
+        "{% set value = 'before' %}{% set ns = namespace(value='before') %}"
+        "{% generation %}{% set value = 'inside' %}{% set ns.value = value %}{{ value }}{% endgeneration %}"
+        "/{{ value }}/{{ ns.value }}"
+    )
+    assert template.render(Conversation([])) == "inside/before/inside"
+
+
 def test_template_errors():
     with pytest.raises(TemplateFailed, match="no"):
         ChatTemplate("{{ raise_exception('no') }}").render(Conversation([]))
 
 
 def mapping(efforts: Efforts) -> dict[str, str | None]:
-    return {level: efforts.nearest(level) for level in EFFORTS if level != "none"}
+    return {level: efforts.nearest(level) for level in EFFORTS if level not in THINKING_OFF}
 
 
 def test_efforts_of_the_three_level_template_map_as_before():
@@ -113,7 +161,7 @@ def test_efforts_of_the_budget_template():
 def test_a_template_that_ignores_the_effort_takes_every_level():
     efforts = ChatTemplate(TINY_TEMPLATE).efforts
     assert efforts == Efforts(LEVELS, integers=True)
-    assert mapping(efforts) == {level: level for level in EFFORTS if level != "none"}
+    assert mapping(efforts) == {level: level for level in EFFORTS if level not in THINKING_OFF}
 
 
 def test_a_template_that_refuses_the_probe_is_given_each_effort_as_asked():
@@ -210,6 +258,28 @@ def test_content_that_looks_like_a_tag(step: int):
 def test_without_tools_a_tool_call_is_text():
     out = "<tool_call>x</tool_call>"
     assert joined(pieces_of(out, False, 1, tools=False))[1] == out
+    assert joined(pieces_of(out, True, 1, tools=False)) == (out, "", [])
+
+
+@pytest.mark.parametrize("step", [1, 3, 1000])
+@pytest.mark.parametrize("reasoning_by_id", [False, True])
+def test_tool_call_closes_reasoning_when_think_end_is_omitted(step: int, reasoning_by_id: bool):
+    out = (
+        "Check the weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+        "Paris\n</parameter>\n</function>\n</tool_call>"
+    )
+    r, c, calls = joined(pieces_of(out, True, step, reasoning_by_id=reasoning_by_id))
+    assert (r, c) == ("Check the weather.", "")
+    assert [(x.name, x.arguments) for x in calls] == [("get_weather", {"city": "Paris"})]
+
+
+def test_end_reasoning_flushes_partial_tool_call_prefix():
+    p = OutputParser(True, reasoning_by_id=True)
+    got = list(p.feed("plan <tool"))
+    got += list(p.end_reasoning())
+    got += list(p.feed("answer"))
+    got += list(p.finish())
+    assert joined(got) == ("plan <tool", "answer", [])
 
 
 def test_reasoning_cut_short_by_length():

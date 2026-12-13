@@ -68,12 +68,15 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
 | `step_rows_test` | 3 | the decode kernels that take more than 8 of a step's rows, and their builds for steps of up to 8 (`_r8`): `moe_group`'s groups at 1 and 8 rows in both builds and 9, 12 and 16 in the wide one against the host's, an expert more than 8 rows route to split in order; `mv_xmx_bf16` at 8 rows in both builds and 12 and 16 in the wide one within 2e-3 of the reference, rows 0 to 7 the same bits in every run; no model |
 | `topk_test` | 2 | `topk_rows` against the host: the k largest of rows of up to 248,320 values, ties to the lower indices, both of its paths |
-| `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 11-sub-group variants, and the DPAS register layout, 2e-3 |
+| `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3 |
 | `swiglu_limit_test` | 3 | the experts' gate and up kernels built with and without `-DSWIGLU_LIMIT`, against double precision on random IQ4_XS weights: 1e-5 for the decode kernels, which also agree bit for bit, 2e-3 for the prompt path's; no model needed |
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Needs `$FLASH_REF_DIR/kl-base-bf16.bin` |
+| `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including prompt tails split across cards; no model file |
+| `dflash_attn_test` | 3 | DFlash 2 attention on both model shapes against a direct softmax; no model file |
+| `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
 | `attn_test` | 3 | the prompt path's attention kernel, on both Xe2 and Xe-HPG, against double precision: dense and sparse rows, rows past 12,288 positions, keys that grow along the positions, both cards' head layouts, and cells past each row's count that must go unread; 2e-3 |
-| `vision_test` | 3 | the image encoder's kernels against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
+| `vision_test` | 3 | the `qwen4exp` and `qwen4` image encoder kernels (Xe2 and Xe-HPG attention) against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
 | `bf16_row_tile_test` | 3 | the head's `matvec_bf16` product with one sub-group a work-group against `matvec_bf16`: the same y bytes at every step width and at 2, 4 and 16 lanes a row, and faster on Xe-HPG |
 | `hc_split_test` | 3 | `hc_combine_norm` against its split into `hc_combine_pair` and `hc_norm_next`: the same R, out and outb at 1, 2 and 8 rows on one and two cards, faster at each width, and an Xe-HPG record of out's hash |
 | `moe_grf_test` | 3 | the 256-GRF decode expert modules against the upstream modules: the same h, s and y bit for bit, the module names, and faster on Xe-HPG |
@@ -94,6 +97,22 @@ that has it, such as UD-IQ4_XS for the Q8_0 down experts ([MODEL_FILES.md](MODEL
 the expert types of Unsloth's files).
 A GPU test also skips when Level Zero lists no GPU, unless `ENGINE_EXPECT_GPUS` is set; then it fails. `api_test`
 checks only for the model, since the C ABI does not say why `engine_open` failed.
+
+For Qwen4, set `QWEN4_35B_GGUF` to a GGUF or its first shard and run
+`python -m pytest tests/end_to_end/qwen4/test_model.py` to check the tokenizer, template and memory plan
+without a card. With [the matching projector](MODEL_FILES.md#qwen4-35b-a3b) beside the first shard, run
+`ctest --test-dir build -R '^qwen4_encoder_test$' --output-on-failure` to compare the image encoder on two cards
+with [the reference rows](../reference/qwen4/vision/img8.emb).
+`qwen4_encoder_test <reference-dir> <cards> <projector.gguf>` overrides these defaults.
+The reference image is 128 by 64 pixels. Its RGB bytes at column `x`, row `y` are `2*x`, `4*y` and
+`(x + 3*y) % 256`. The pinned [llama.cpp CPU encoder](adr/0012-correctness-reference.md) takes those pixels
+normalised as `(v / 255 - 0.5) / 0.5`, without resizing or flash attention, on four threads.
+For the DFlash 2 CPU comparison, also set `QWEN4_DFLASH_DIR` and run `ctest -R ^qwen4_dflash_test$`.
+With the same model and draft directory, `qwen4_dflash_provider_gpu_test` compares the bound provider with the
+model's recorded passes. For the raw MTP equivalent, set `QWEN4_MTP_DIR` and run `qwen4_mtp_provider_gpu_test`.
+With those directories set, `ctest --test-dir build -R '^qwen4_api_test$' --output-on-failure` checks greedy
+tokens, concurrent slots, checkpoints, sleep and wake, and drafting on the UD-Q4_K_XL shards.
+For quality against the original weights, use [the Qwen4 BF16 reference](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base).
 
 `kl_test <set> <base dump> [cards] [prompt tokens] [dump to write]` also runs by hand. Given a number of prompt
 tokens, it reads each segment's first ones through the prompt path, in chunks of up to 512, and scores the positions

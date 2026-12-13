@@ -102,7 +102,13 @@ REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const flo
           uint pr[8];
           __attribute__((opencl_unroll_hint)) for (uint q2 = 0; q2 < 8; q2++)
             pr[q2] = (uint)r[2 * q2][j] | ((uint)r[2 * q2 + 1][j] << 16);
-          o[8 * qd + j] = xmx_dpas_f16(P, as_int8(vload8(0, pr)), o[8 * qd + j]);
+          // IGC's Wa_18023229625 inserts a dummy DPAS before the block's first DPAS using the same dst.
+          // Keeping src0 zero on o[0] makes the real DPAS overwrite that register cleanly; the sum follows.
+          const int8 vb = as_int8(vload8(0, pr));
+          if (qd == 0 && j == 0)
+            o[0] += xmx_dpas_f16(P, vb, (float8)0.0f);
+          else
+            o[8 * qd + j] = xmx_dpas_f16(P, vb, o[8 * qd + j]);
         }
       }
     }

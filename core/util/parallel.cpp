@@ -4,11 +4,14 @@
 #include <pthread.h>
 #include <sched.h>
 
+#include <cstdio>
 #include <fstream>
 #include <set>
 #include <string>
 
+#include "models/qwen4exp/alchemist/pref.h"
 #include "prof/prof.h"
+#include "util/alchemist/spin_pool.h"
 
 namespace engine {
 
@@ -36,7 +39,17 @@ std::vector<int> core_cpus() {
 Pool::Pool(unsigned workers, bool pin) {
   std::vector<int> cpus = pin ? core_cpus() : std::vector<int>{};
   const bool pinned = cpus.size() > workers;
-  for (unsigned i = 0; i < workers; i++) threads_.emplace_back([this, cpu = pinned ? cpus[i + 1] : -1] { work(cpu); });
+  // The hot pool waits in a spin instead of a futex (ALCHEMIST_PREF_ON, util/alchemist/spin_pool.h); the pools the
+  // engine does not pin keep the sleep.
+  if (pin && alchemist_pref_on()) spin_ = alchemist::spin_pool(workers, cpus, true);
+  // A pool with more workers than cores keeps the sleep: the engine's default thread count exceeds the cores of a
+  // twelve-core machine, so say when the switch's spin does not run there.
+  if (pin && alchemist_pref_on() && !spin_)
+    std::fprintf(stderr, "engine: the hot pool: %u workers on %zu cores, no spin\n", workers, cpus.size());
+  if (!spin_) {
+    for (unsigned i = 0; i < workers; i++)
+      threads_.emplace_back([this, cpu = pinned ? cpus[i + 1] : -1] { work(cpu); });
+  }
 }
 
 Pool::~Pool() {
@@ -77,18 +90,22 @@ void Pool::work(int cpu) {
 
 void Pool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
   PROF_SCOPE_ARGS("cpu.pool", kCpuPool, n, (uint64_t)size());
-  auto job = std::make_shared<Job>();
-  job->fn = &f;
-  job->n = n;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    job_ = job;
-    generation_++;
+  if (spin_) {
+    spin_->run(n, f);
+  } else {
+    auto job = std::make_shared<Job>();
+    job->fn = &f;
+    job->n = n;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_ = job;
+      generation_++;
+    }
+    cv_.notify_all();
+    drain(*job);
+    // Spin until every index has finished: the jobs are short and their workers are already running.
+    while (job->done.load(std::memory_order_acquire) < n) _mm_pause();
   }
-  cv_.notify_all();
-  drain(*job);
-  // Spin until every index has finished: the jobs are short and their workers are already running.
-  while (job->done.load(std::memory_order_acquire) < n) _mm_pause();
 }
 
 }  // namespace engine

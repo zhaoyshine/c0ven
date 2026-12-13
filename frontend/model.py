@@ -105,7 +105,7 @@ def load(
     return Model(
         model_name,
         tokenizer,
-        ChatTemplate(source),
+        ChatTemplate(source, qwen4=_field(reader, "tokenizer.ggml.pre") == "qwen4"),
         _stop_ids(
             tokenizer,
             _field(reader, "tokenizer.ggml.eos_token_id"),

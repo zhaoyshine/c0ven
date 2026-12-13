@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ggml-cpu.h"
+#include "models/qwen4exp/alchemist/bf16_hpg.h"
 #include "models/qwen4exp/model_impl.h"
 #include "prof/prof.h"
 #include "util/json.h"
@@ -286,8 +287,13 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
                     ze_event_handle_t signal = nullptr) {
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+    if (alchemist_pref_on()) {
+      alchemist::launch_bf16_hpg(L, [&](const char *name) { return kernel(card.dev, alchemist::bf16_hpg_module(W), name); }, Wt,
+                                 rows, K, xb, nrows, y, rows, zero, one, rows, no_yb, signal);
+    } else {
+      L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
+               (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+    }
   };
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
@@ -398,7 +404,7 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
   PROF_SCOPE_ARGS("df.plan", kDraft, runs.size(), blocks.size());
-  std::array<DfUpload, PROMPT_MAX_RUNS> uploads;
+  std::array<qwen_family::DfUpload, PROMPT_MAX_RUNS> uploads;
   const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
   {
     PROF_SCOPE_ARGS("df.upload", kIo, n, 0);
@@ -463,7 +469,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     d.last = block_key;
     return *d.block_lists.at(d.last);
   };
-  df_execute(C, nctx, nb, ctx_list, block_list);
+  qwen_family::df_execute(C, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
   PROF_SCOPE_ARGS("df.readback", kDraft, nblocks, 0);
   uint32_t r = 0;  // the head's rows

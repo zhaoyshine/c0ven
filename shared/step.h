@@ -42,14 +42,15 @@ typedef struct {
                // state is not committed; a commit (CommitPlan) then writes the accepted rows' state
   u32 pad;
   u32 nhead;  // the head reads the step's last nhead rows: a prompt's window wants only its last row's logits
-  u32 pad2[3];
+  u32 pad2[2];
+  u32 apart;  // Qwen4 decode: every row belongs to a different slot
   StepRow rows[STEP_MAX_ROWS];
 } StepPlan;
 
 // A pass of the DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"). A context pass's row r takes the
 // features of the last decode step's row r into the slot's ring at pos. A block pass's rows are blocks, one a slot,
 // each the rows row0 .. row0 + n - 1 at positions pos0 .. pos0 + n - 1; a row attends to its slot's ring from
-// position lo through its block's last.
+// position lo through its own position when causal is set, or through its block's last position otherwise.
 typedef struct {
   u32 slot;  // DRAFT_NO_SLOT for an unconfirmed context row
   u32 pos;
@@ -62,8 +63,9 @@ typedef struct {
 
 typedef struct {
   u32 nrows;
-  u32 nhead;  // the rows the head reads: each block's rows after its first (a block pass)
-  u32 pad[2];
+  u32 nhead;   // the rows the head reads: each block's rows after its first (a block pass)
+  u32 causal;  // 1: a block row attends through its own pos; 0: through its block's last position
+  u32 pad;
   DraftRow rows[STEP_MAX_ROWS];
 } DraftPlan;
 

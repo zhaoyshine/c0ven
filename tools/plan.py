@@ -3,8 +3,8 @@
     python -m tools.plan --slots 4 --context 262144
     python -m tools.plan --model /models/<file>-00001-of-00002.gguf --slots 1 --context 32768
 
-The architecture is the `--model` file's unless `--arch` names one. Without `--model` it uses the committed IQ3_S
-tensor table (docs/model/tensors-IQ3_S.tsv).
+With a file, --arch must agree with the file. Without a file, --arch selects a
+committed tensor table; the default is the Flash-Next IQ3_S table.
 """
 
 from __future__ import annotations
@@ -15,7 +15,8 @@ from pathlib import Path
 import protocol
 from engine.api.mock import CARD_MEMORY
 from engine.memory_plan import PlanError, PlanOptions
-from engine.process import architecture, model_module
+from engine.models.select import file_family
+from engine.process import model_module
 
 ARCH = "qwen4exp"
 """The architecture of the committed tensor table, planned when no --model is given."""
@@ -32,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         "--kv-tokens", type=protocol.tokens, default=0, help="the KV pool the slots share; default: slots x context"
     )
     args = p.parse_args(argv)
-    arch = args.arch or (architecture(args.model) if args.model is not None else ARCH)
+    arch = file_family(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
     setup = model_module(arch)
     options = PlanOptions(
         usable_vram=CARD_MEMORY,

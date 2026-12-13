@@ -1,9 +1,9 @@
-// Level 1 (docs/TESTING.md): YaRN's angles and magnitude (yarn.h) against docs/spec/MODEL_LAYER.md, section 3.3.
+// Level 1 (docs/TESTING.md): YaRN's angles and magnitude (rope_scaling.h) against docs/spec/MODEL_LAYER.md, section 3.3.
 // No card.
 #include <cmath>
 #include <cstdio>
 
-#include "models/qwen4exp/yarn.h"
+#include "qwen-family/rope_scaling.h"
 #include "test_util.h"
 
 int main() {

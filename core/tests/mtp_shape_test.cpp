@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
   std::ofstream(manifest) << text;
   Shape target{};
   target.embd = Q_EMBD;
+  target.layers = 48;
   target.hc = Q_HC;
   target.hc_lr = Q_HC_LR;
   target.att_h = Q_ATT_H;
@@ -115,6 +116,58 @@ int main(int argc, char **argv) {
   fs::resize_file(dir / (mlp + "gate.weight"), 384ull * target.embd * 2);
   EXPECT(refused(bind, "no kernel module"), "unsupported router");
   fs::remove_all(dir);
+
+  // Embedded NextN block in a qwen4exp GGUF at blk.48.*.
+  std::map<std::string, engine::GgufValue> meta;
+  meta["qwen4exp.nextn_predict_layers"] = (int64_t)1;
+  const uint32_t e = Q_EMBD, h = Q_HC * e, lr = Q_HC_LR, heads = Q_ATT_H, kv = Q_ATT_KV, d = Q_ATT_D, ff = 640,
+                 exp = 512;
+  auto add = [&](const std::string &suffix, std::vector<uint64_t> shape, uint32_t type) {
+    const std::string name = "blk.48." + suffix;
+    engine::GgufTensor t;
+    t.name = name;
+    t.type = type;
+    t.shape = std::move(shape);
+    tensors[name] = std::move(t);
+  };
+  add("nextn.enorm.weight", {e}, QT_F32);
+  add("nextn.hnorm.weight", {h}, QT_F32);
+  add("nextn.eh_proj.weight", {2 * e, e}, QT_BF16);
+  add("nextn.hc_head_norm.weight", {h}, QT_F32);
+  add("nextn.hc_head_down.weight", {h, lr}, QT_BF16);
+  add("nextn.hc_head_up.weight", {lr, h}, QT_BF16);
+  for (const std::string k : {"hc_attn_", "hc_ffn_"}) {
+    add(k + "norm.weight", {h}, QT_F32);
+    add(k + "down.weight", {h, lr}, QT_BF16);
+    add(k + "inject.weight", {h, Q_HC}, QT_BF16);
+    add(k + "up.weight", {lr, h}, QT_BF16);
+  }
+  add("attn_q.weight", {e, 2 * heads * d}, QT_Q6_K);
+  add("attn_k.weight", {e, kv * d}, QT_Q6_K);
+  add("attn_v.weight", {e, kv * d}, QT_Q6_K);
+  add("attn_output.weight", {heads * d, e}, QT_Q6_K);
+  add("attn_q_norm.weight", {d}, QT_F32);
+  add("attn_k_norm.weight", {d}, QT_F32);
+  add("ffn_gate_inp.weight", {e, exp}, QT_BF16);
+  add("ffn_gate_inp_shexp.weight", {e}, QT_BF16);
+  add("ffn_gate_shexp.weight", {e, ff}, QT_Q5_K);
+  add("ffn_up_shexp.weight", {e, ff}, QT_IQ4_XS);
+  add("ffn_down_shexp.weight", {ff, e}, QT_IQ4_NL);
+  add("ffn_gate_exps.weight", {e, ff, exp}, QT_IQ3_S);
+  add("ffn_up_exps.weight", {e, ff, exp}, QT_IQ3_S);
+  add("ffn_down_exps.weight", {ff, e, exp}, QT_IQ4_NL);
+
+  const auto gfull = engine::qwen4exp::read_gguf_mtp_shape(target, meta, tensors);
+  EXPECT(gfull.gguf_layer == 48u && gfull.gu_type == QT_IQ3_S && gfull.down_type == QT_IQ4_NL, "GGUF MTP types");
+  EXPECT(gfull.module == "qwen4exp" && gfull.experts == exp, "GGUF MTP module");
+  for (const uint32_t cards : {1u, 2u}) {
+    const auto layout = gfull.split(cards);
+    const uint64_t gmat = (uint64_t)e * (ff / cards) / 256 * 110;
+    const uint64_t dmat = (uint64_t)e * (ff / cards) / 32 * 18;
+    const uint64_t ga = (gmat + 255) & ~255ull, da = (dmat + 255) & ~255ull;
+    EXPECT(layout.up_off == ga && layout.down_off == 2 * ga && layout.slot_bytes == 2 * ga + da, "GGUF split layout");
+  }
+
   std::puts("mtp_shape_test: ok");
   return 0;
 }

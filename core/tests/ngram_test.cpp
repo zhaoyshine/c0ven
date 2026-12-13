@@ -5,11 +5,11 @@
 #include <random>
 #include <vector>
 
-#include "models/qwen4exp/ngram.h"
+#include "models/shared/qwen-family/ngram.h"
 #include "test_util.h"
 
 using namespace engine;
-using namespace engine::qwen4exp;
+using engine::qwen_family::Ngram;
 
 int main() {
   const std::string path = test::model_path();

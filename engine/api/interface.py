@@ -207,6 +207,8 @@ class EngineFacts:
     """KV page pool classes (p % page_classes == logical % page_classes); 0 falls back to max(1, cards)."""
     checkpoint_layout: int = 0
     """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
+    experts_floor: int | None = None
+    """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
 
 
 IMAGE_PATCH_BYTES = 768

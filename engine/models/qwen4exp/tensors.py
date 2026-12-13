@@ -20,7 +20,7 @@ from typing import cast
 
 import gguf
 
-from engine.gguf_files import shard_paths
+from engine.gguf_files import shard_identity, shard_paths
 
 TABLES = Path(__file__).resolve().parents[3] / "docs" / "model"
 TSV = TABLES / "tensors-IQ3_S.tsv"
@@ -262,14 +262,12 @@ def to_tsv(table: TensorTable, path: Path) -> None:
 
 
 def from_gguf_cached(path: Path, cache: Path | None) -> TensorTable:
-    """`from_gguf`, kept in `cache` as a TSV and its fields' JSON, named by each shard's path, size and modification
-    time. A start after the first reads them, much faster than the GGUF's header."""
+    """`from_gguf`, kept in `cache` as a TSV and its fields' JSON. Each shard's path, device, inode, size, mtime
+    and ctime identify the table. A restart with unchanged shards can skip reading their headers."""
     if cache is None:
         return from_gguf(path)
     paths = shard_paths(path)
-    key = "\n".join(
-        [f"form {_CACHE_FORM}"] + [f"{p.resolve()} {p.stat().st_size} {p.stat().st_mtime_ns}" for p in paths]
-    )
+    key = f"form {_CACHE_FORM}\n{shard_identity(paths)}"
     file = cache / f"tensors-{hashlib.sha256(key.encode()).hexdigest()[:16]}.tsv"
     if file.is_file() and fields_path(file).is_file():
         return replace(from_tsv(file), shard_paths=paths)

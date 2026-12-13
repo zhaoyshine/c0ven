@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace engine {
 
@@ -21,6 +22,9 @@ double uniform(uint64_t seed, uint32_t pos) {
 std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const engine_settings &s, uint32_t pos,
                                     const std::vector<int32_t> &hist) {
   if (cand.empty()) return {kNoToken, 0.0};
+  for (const Candidate &x : cand) {
+    if (!std::isfinite(x.logit)) throw std::runtime_error("non-finite candidate logit at pos " + std::to_string(pos));
+  }
   std::vector<Candidate> c = cand;
   if (penalised(s)) {
     // A penalty can move a candidate below tokens the cards did not return; only the candidates are reordered.
@@ -36,6 +40,8 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
   if (s.temperature <= 0.0f) {
     double sum = 0;
     for (const Candidate &x : c) sum += std::exp((double)x.logit - c[0].logit);
+    if (!std::isfinite(sum) || !(sum > 0.0))
+      throw std::runtime_error("non-finite softmax sum at pos " + std::to_string(pos));
     return {c[0].token, 1.0 / sum};
   }
   size_t k = s.top_k == 0 ? c.size() : std::min<size_t>(s.top_k, c.size());
@@ -59,6 +65,8 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
   std::vector<double> p(k);
   double sum = 0;
   for (size_t i = 0; i < k; i++) sum += p[i] = std::exp((c[i].logit - c[0].logit) / s.temperature);
+  if (!std::isfinite(sum) || !(sum > 0.0))
+    throw std::runtime_error("non-finite softmax sum at pos " + std::to_string(pos));
   double r = uniform(s.seed, pos) * sum;
   for (size_t i = 0; i < k; i++) {
     r -= p[i];
@@ -71,7 +79,7 @@ int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::ve
   if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
   DraftSampling &s = requests_[request];
   const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
-  if (probability < min_probability_) return kNoToken;
+  if (!(probability >= min_probability_)) return kNoToken;
   if (penalised(s.settings)) s.history.push_back(token);
   return token;
 }

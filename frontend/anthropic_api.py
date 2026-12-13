@@ -18,8 +18,9 @@ from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
 from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
+from frontend.openai_api import THINKING_OFF
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts
+from frontend.template import Conversation, Efforts, TextParts
 
 type JSONObject = dict[str, Any]
 
@@ -47,7 +48,7 @@ def _block_text(content: object, what: str) -> str:
         if b.get("type") != "text":
             raise BadRequest(f"{what}: only text blocks are supported here, not {b.get('type')!r}")
         parts.append(str(b.get("text", "")))
-    return "".join(parts)
+    return TextParts(parts)
 
 
 def _media(block: JSONObject, what: str, kind: str = "image") -> bytes:
@@ -151,7 +152,7 @@ def _tool_result(block: JSONObject, what: str, images: list[bytes], tools: _Clie
                 has_image = True
             case kind:
                 raise BadRequest(f"{what}: unsupported tool result block {kind!r}")
-    return items if has_image else "".join(item["text"] for item in items)
+    return items if has_image else TextParts(item["text"] for item in items)
 
 
 def _messages(
@@ -189,15 +190,16 @@ def _messages(
             if len(items) > len(text):
                 out.append({"role": "user", "content": items})
             elif text:
-                out.append({"role": "user", "content": "".join(text)})
+                out.append({"role": "user", "content": TextParts(text)})
         elif role == "assistant":
             if pending:
                 raise BadRequest(f"{what}: expected a user message with tool results")
             msg: JSONObject = {"role": "assistant", "content": ""}
+            text = []
             for b in blocks:
                 match b.get("type"):
                     case "text":
-                        msg["content"] += str(b.get("text", ""))
+                        text.append(str(b.get("text", "")))
                     case "thinking":
                         msg["reasoning_content"] = msg.get("reasoning_content", "") + str(b.get("thinking", ""))
                     case "redacted_thinking":
@@ -210,6 +212,7 @@ def _messages(
                         pending[call_id] = {"id": call_id, "function": function}
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
+            msg["content"] = TextParts(text)
             if pending:
                 msg["tool_calls"] = list(pending.values())
             out.append(msg)
@@ -267,16 +270,22 @@ def conversation(
         if output_effort not in _OUTPUT_EFFORTS:
             raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
         effort = output_effort
-    if enable is None and effort == "none":
-        enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
-    level = efforts.nearest(effort) if isinstance(effort, str) and effort != "none" else None
+    level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
+    if "reasoning_effort" in kwargs:
+        level = kwargs["reasoning_effort"]
+        if isinstance(level, str) and level in THINKING_OFF:
+            level = None
+            if enable is None:
+                enable = False
+    elif enable is None and level is None and effort in THINKING_OFF:
+        enable = False
     return (
         Conversation(
             messages,
             tools or None,
             enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
-            reasoning_effort=efforts.given(kwargs.get("reasoning_effort", level)),
+            reasoning_effort=efforts.given(level),
             preserve_thinking=boolean(kwargs.get("preserve_thinking")),
         ),
         schemas or None,

@@ -1,6 +1,7 @@
 # ADR-0064: the kernels' sizes have one header, and the core reads the file
 
 **Status:** draft, 2026-11-03; not accepted.
+Item 5 superseded for Qwen4 by [ADR-0086](0086-isolate-the-qwen4-model.md) (draft).
 **Revisit when:** a published `qwen4exp` file has a second value for one of these sizes, or the core needs one at
 compile time.
 

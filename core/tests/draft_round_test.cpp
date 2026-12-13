@@ -1,8 +1,8 @@
 // Level 1 (docs/TESTING.md): the native engine verifies scripted proposals against target logits on the host.
 #include "api/open_engine.h"
 #include "cpu/features.h"
-#include "models/qwen4exp/dflash_drafter.h"
-#include "models/qwen4exp/mtp_drafter.h"
+#include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/qwen-family/mtp_drafter.h"
 #include "draft_plan.h"
 #include "fake_model.h"
 
@@ -17,12 +17,12 @@ using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, positi
 enum class Graph { mtp, dflash };
 Graph graph;
 
-struct RoundModel : test::FakeModel, qwen4exp::MtpPasses, qwen4exp::DflashPasses {
+struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
     if (graph == Graph::mtp)
-      provider = std::make_unique<qwen4exp::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
+      provider = std::make_unique<qwen_family::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
     else
-      provider = std::make_unique<qwen4exp::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
+      provider = std::make_unique<qwen_family::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
                                                           std::span<const uint32_t>{});
   }
   std::unique_ptr<Drafter> provider;
@@ -84,8 +84,8 @@ struct RoundModel : test::FakeModel, qwen4exp::MtpPasses, qwen4exp::DflashPasses
   }
 
   void df_start(uint32_t, uint32_t) override {}
-  qwen4exp::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
-                                       std::span<const qwen4exp::DfBlock> blocks) override {
+  qwen_family::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+                                       std::span<const qwen_family::DfBlock> blocks) override {
     sources.clear();
     successors.clear();
     for (const auto &run : runs)
@@ -95,7 +95,7 @@ struct RoundModel : test::FakeModel, qwen4exp::MtpPasses, qwen4exp::DflashPasses
         sources.push_back(i);
         successors.emplace_back(r.slot, r.pos, k + 1 < run.n ? view.rows[i + 1].token : run.successor);
       }
-    qwen4exp::DfCandidates out;
+    qwen_family::DfCandidates out;
     for (const auto &b : blocks) {
       const auto it = std::find_if(runs.begin(), runs.end(), [&](const auto &r) { return r.sequence.slot == b.slot; });
       EXPECT(it != runs.end(), "decode context and block must share a pass");

@@ -106,8 +106,7 @@ def test_every_tensor_has_a_split_rule():
 
 
 def test_the_table_is_read_from_the_gguf_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """The committed table stands in for the GGUF reader; the shards are empty files, as only their size and time
-    name the cache."""
+    """The committed table stands in for the GGUF reader; the cache uses the shard files' identities."""
     first = tmp_path / "m-00001-of-00002.gguf"
     for p in shard_paths(first):
         p.write_bytes(b"")

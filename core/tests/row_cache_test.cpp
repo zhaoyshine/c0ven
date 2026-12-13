@@ -1,4 +1,4 @@
-// Level 1 (docs/TESTING.md): the n-gram table's row cache (models/qwen4exp/row_cache.h) in memory the test gives it,
+// Level 1 (docs/TESTING.md): the fixed-row cache in caller-supplied memory,
 // and its sizes for a cache that fills 17 GiB of reserved huge pages. No card, no model file.
 #include <cstdint>
 #include <cstdio>
@@ -7,9 +7,9 @@
 #include <initializer_list>
 #include <vector>
 
-#include "models/qwen4exp/row_cache.h"
+#include "models/shared/row_cache.h"
 
-using engine::qwen4exp::RowCache;
+using engine::model_ops::RowCache;
 
 #define CHECK(cond, what)                                                  \
   do {                                                                     \

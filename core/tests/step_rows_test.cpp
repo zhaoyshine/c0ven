@@ -95,36 +95,37 @@ int main() {
 
   // moe_group: expert slot 5 in every row, slot 7 in the first 12 rows, the rest distinct, every other row's last a
   // miss.
-  {
+  for (uint32_t used : {uint32_t{Q_USED}, 8u}) {
     auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
-    auto *slots = static_cast<int32_t *>(rt.alloc_host(STEP_MAX_ROWS * Q_USED * 4));
-    auto *groups = static_cast<MoeGroup *>(rt.alloc_host(STEP_MAX_ROWS * Q_USED * sizeof(MoeGroup)));
+    auto *slots = static_cast<int32_t *>(rt.alloc_host(STEP_MAX_ROWS * used * 4));
+    auto *groups = static_cast<MoeGroup *>(rt.alloc_host(STEP_MAX_ROWS * used * sizeof(MoeGroup)));
     auto *ngroups = static_cast<uint32_t *>(rt.alloc_host(4));
-    std::vector<int32_t> s(STEP_MAX_ROWS * Q_USED);
+    std::vector<int32_t> s(STEP_MAX_ROWS * used);
     for (uint32_t r = 0; r < STEP_MAX_ROWS; r++)
-      for (uint32_t k = 0; k < Q_USED; k++) {
-        int32_t v = 100 + (int32_t)(r * Q_USED + k);
+      for (uint32_t k = 0; k < used; k++) {
+        int32_t v = 100 + (int32_t)(r * used + k);
         if (k == 0) v = 5;
         if (k == 1 && r < 12) v = 7;
-        if (k == Q_USED - 1 && r % 2) v = -1;
-        s[r * Q_USED + k] = v;
+        if (k == used - 1 && r % 2) v = -1;
+        s[r * used + k] = v;
       }
     std::memcpy(slots, s.data(), s.size() * 4);
     // The build for steps of up to 8 rows and the one for 16, each up to its rows.
     const struct {
       const char *module;
       uint32_t rows;
-    } builds[] = {{"qwen4exp_r8", STEP_NARROW_ROWS}, {"qwen4exp", STEP_MAX_ROWS}};
+    } builds[] = {{used == Q_USED ? "qwen4exp_r8" : "qwen4_35b_r8", STEP_NARROW_ROWS},
+                  {used == Q_USED ? "qwen4exp" : "qwen4_35b", STEP_MAX_ROWS}};
     for (const auto &b : builds)
       for (uint32_t nrows : {1u, 8u, 9u, 12u, 16u}) {
         if (nrows > b.rows) continue;
         std::memset(plan, 0, sizeof(StepPlan));
         plan->nrows = nrows;
-        std::memset(groups, 0xff, STEP_MAX_ROWS * Q_USED * sizeof(MoeGroup));
+        std::memset(groups, 0xff, STEP_MAX_ROWS * used * sizeof(MoeGroup));
         L.launch(lib.get(card, b.module, "moe_group"), {slots, plan, groups, ngroups}, 1, 1, 1,
                  MOE_GROUP_WG(b.rows));
         L.synchronize();
-        const std::vector<Group> want = host_groups(s, nrows * Q_USED);
+        const std::vector<Group> want = host_groups(s, nrows * used);
         if (*ngroups != want.size()) {
           std::printf("FAIL moe_group (%s), %u rows: %u groups, want %zu\n", b.module, nrows, *ngroups, want.size());
           failures++;
@@ -141,6 +142,10 @@ int main() {
           }
         }
       }
+    rt.free(plan);
+    rt.free(slots);
+    rt.free(groups);
+    rt.free(ngroups);
   }
 
   // mv_xmx_bf16 at 8 rows from the build for 8 (common_r8), and at 8, 12 and 16 from the build for 16.

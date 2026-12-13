@@ -140,6 +140,14 @@ def listen(host: str, port: int) -> socket.socket:
     return socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
 
 
+class _DropOkAccess(logging.Filter):
+    """Drops a request's access record when the API answered it 200; the monitor's polls would drown the log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        return not (isinstance(args, tuple) and len(args) == 5 and args[4] == 200)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(name)s %(message)s")
@@ -159,6 +167,7 @@ def main(argv: list[str] | None = None) -> None:
         # A shutdown waits for open streams, a held lease among them, no longer than a sleep's drain.
         graceful = max(1, round(args.drain_timeout))
         config = uvicorn.Config(app, log_level=args.log_level.lower(), timeout_graceful_shutdown=graceful)
+        logging.getLogger("uvicorn.access").addFilter(_DropOkAccess())
         uvicorn.Server(config).run(sockets=sockets)
 
 

@@ -1,9 +1,8 @@
 # Model files
 
-C0ven runs one model, Qwen3.8-Flash-Next, from ISTA-DASLab's GSQ-RCO IQ3_S GGUF by default
-([ADR-0006](adr/0006-scope.md), [ADR-0018](adr/0018-one-file-iq3s.md)), or from
-[another file](#the-other-quants) of the same model. This page says which files to get, how to
-check them, how to lay them out, and how to point the engine at them.
+The default file is ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next
+([ADR-0018](adr/0018-one-file-iq3s.md)). The engine also accepts [other Flash-Next quants](#the-other-quants)
+and [Qwen4-35B-A3B](#qwen4-35b-a3b). The files for the default model are:
 
 | Part | Files | Size | Needed for |
 | --- | --- | ---: | --- |
@@ -49,13 +48,14 @@ it can be mounted read-only.
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
-| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir>`; `--engine-arg=--no-draft` decodes without it |
+| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
 | The image encoder | the one `mmproj-*.gguf` beside the model; with two or more, none | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
-the pre-tokenizer that `tokenizer.ggml.pre` names: `qwen35` (Flash-Next's) or `joyai-llm` (DeepSeek-V3's splits, with
-no normalizer). It refuses a file with any other value or none; give that model's `tokenizer.json` instead.
+the pre-tokenizer that `tokenizer.ggml.pre` names. `qwen35` (Flash-Next) uses NFC normalization. `qwen4` uses the
+same splits without normalization and takes a whole piece when it is in the vocabulary. `joyai-llm` uses DeepSeek-V3's
+splits without normalization. For other values or a missing key, give the model's `tokenizer.json`.
 
 A missing drafter or encoder is not an error: the engine runs without it. The core takes a directory that holds
 `model.safetensors` and `config.json` as DFlash 2's and any other as the MTP layer's. It refuses a directory that
@@ -168,6 +168,58 @@ Their other tensors are Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, BF16 and F32, which the 
 `ssm_alpha`, `ssm_beta` and the hyper-connections' inject weights as Q8_0, where the other files have F32; the engine
 holds those weights as BF16 and converts them from either type.
 
+### Qwen4-35B-A3B
+
+Give `--model` the Qwen4 GGUF or one of its shards. For example, put both
+[UD-Q4_K_XL shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL)
+in one directory and use `--model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`.
+The [tensor table](model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv) lists the decoder's weights.
+The model is Qwen4; its GGUF uses the architecture key `qwen4exp`
+([ADR-0086](adr/0086-isolate-the-qwen4-model.md)).
+
+For images, place the matching [BF16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-BF16.gguf)
+beside the model. For drafting, put `config.json` and `model.safetensors` from
+[RadixArk's Qwen4 DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) in `dflash/`.
+Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/config.json#L53-L61)
+select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
+[mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
+The Qwen4 DFlash drafter stores its sliding keys and values in FP16 and accumulates attention in FP32.
+For raw MTP, [fetch the Qwen4 head](#the-mtp-layer) when the GGUF omits the embedded NextN block. Its router has 256
+experts and a 2,048-value embedding; the Flash-Next head cannot be used. When the GGUF embeds a NextN block
+(`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
+read). Without embedded or separate draft weights it uses the decoder alone.
+
+#### A smaller DFlash output vocabulary
+
+With `draft-vocab.u32` in the Qwen4 DFlash directory, the drafter scores only the listed target
+token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
+the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
+little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
+
+Calibrate on representative **completions**. Use a separate corpus for each workload you serve, such as code,
+prose and structured extraction. Include the formats and languages you expect the target to generate. Keep the
+requests and completions used to measure acceptance out of calibration.
+
+```bash
+uv run python -m tools.dflash_vocab --tokenizer /path/to/tokenizer.json --coverage 0.999 \
+  --output /path/to/staging/draft-vocab.u32 /path/to/code /path/to/prose /path/to/extraction
+```
+
+Use the tokenizer whose IDs match the served target GGUF. Each corpus is a UTF-8 document or a directory
+of `.txt` documents, searched recursively. The tool tokenizes each file whole, preserving line breaks and
+without adding special tokens. It reserves the tokenizer's special IDs, whitespace-only tokens and tokens
+containing control characters, including newline and tab. For each corpus it adds the most frequent remaining
+IDs until the selected IDs cover the requested fraction of token occurrences. Ties go to the smaller ID.
+By default it then fills remaining map slots up to `--max-ids` (`65,536`) using the highest per-corpus relative
+frequency across observed corpus tokens; pass `--no-fill` to stop at the coverage target. It writes the union in ID
+order and reports its size and coverage for each corpus. If the coverage target exceeds `--max-ids`, the command fails.
+
+When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0.5` draft probability floor
+(overridable via `draft_min_p` if a smaller map needs a tighter floor). Check held-out completion coverage using the
+target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
+Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
+with and without the map before placing it beside the DFlash weights.
+
 ### The image encoder
 
 The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
@@ -182,23 +234,37 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
-The GSQ-RCO GGUF has no draft (MTP) head: it has no `mtp` or `nextn` tensor. The head comes
-from Qwen's BF16 checkpoint, [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
-at revision `de4b8e4d43b917e7706784d8bb445c9af86a3540`, as in Strata's `tools/mtp_fetch.py` (at `1678de3`). The
-checkpoint is 131 safetensors shards (360 GB), and its 31 `mtp.*` tensors are spread over 28 of them. Range requests
-fetch only those 5.2 GB:
+When the model GGUF embeds a NextN prediction block (`nextn_predict_layers` and `blk.<layers>.nextn.*`), the engine
+reads the MTP layer directly from the GGUF and prefers it to a separate `mtp/` directory (while still preferring
+`dflash/` when present). Quantised MTP experts in the GGUF are packed directly without re-quantising; unquantised
+BF16/F16/F32 experts are quantised to IQ4_NL at load.
 
-1. Read `model.safetensors.index.json` at the revision, and keep the names that start with `mtp.`.
-2. For each shard that holds one, request its first 8 bytes (the header's length), then the JSON header.
-3. For each tensor, request its byte range: `8 + header length + data_offsets`. Check that each answer is `206`,
-   with a `Content-Range` equal to the range asked for.
-4. Write each tensor's bytes, as they are, to `mtp/<tensor name>`: raw little-endian BF16, with no header.
-5. Check each file's sha256 against the sums in Strata's `tools/mtp_fetch.py` at `1678de3`, which are for the same
-   revision. The Hub's sha256 covers whole shards, so it cannot check a byte range.
-6. Write `mtp/mtp-manifest.json`, listing for each tensor its dtype, shape, source shard, byte range and sha256.
-   The engine needs the file to find the directory, and keys its quantised cache by the file's bytes. The memory
-   plan sizes the draft layer from its shapes; [model/mtp-manifest.json](model/mtp-manifest.json) is a copy, which only
-   the mock and the reference read.
+Fetching the MTP tensors separately is a fallback for released GGUFs that leave the NextN block out: `tools.mtp_fetch`
+takes it from the BF16 checkpoint.
+
+Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
+beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).
+
+| Target | BF16 checkpoint revision | Tensor ranges and SHA256 |
+| --- | --- | --- |
+| Qwen4-35B-A3B | [`849378c8db0d4537b7c6731738147378729d8920`](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) | [Qwen4 manifest](model/mtp-Qwen4-35B-A3B.json) |
+| Qwen3.8-Flash-Next | [`de4b8e4d43b917e7706784d8bb445c9af86a3540`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/de4b8e4d43b917e7706784d8bb445c9af86a3540) | [Flash-Next manifest](model/mtp-manifest.json) |
+
+```bash
+python -m tools.mtp_fetch qwen4 --dir /models/qwen4/mtp
+# Or, for the Flash-Next model directory:
+python -m tools.mtp_fetch flash-next --dir /models/mtp
+```
+
+The tool fetches only the missing tensor ranges. It checks the byte count and SHA256 of every tensor, including
+files already present, and refuses to replace a tensor with the wrong bytes. Run the same command after an
+interruption; completed tensors stay in place. Once every tensor matches, the tool installs the pinned manifest
+as `mtp-manifest.json`. This also repairs a nested manifest without downloading weights that already match.
+
+Each file is named after its tensor and holds raw little-endian BF16 values, without a header. The manifest is a
+flat JSON object: each key is a tensor name and its value holds `dtype` (`"BF16"`), `shape` (dimensions in
+safetensors order), `shard`, `file_range` (absolute start and exclusive end in bytes), `bytes` and `sha256`.
+There is no enclosing `tensors` key.
 
 The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
 If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert

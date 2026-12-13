@@ -1,4 +1,5 @@
 # qwen4exp's kernel modules (ADR-0024 item 3), named qwen4exp*.
+set(ENGINE_MODEL_HEADER_FAMILY qwen-family)
 
 # The modules that route experts: one for each count a file can have, which core/models/qwen4exp/shape.cpp picks from
 # (ADR-0063). The draft layer's checkpoint always has 512.
@@ -21,6 +22,8 @@ engine_add_kernel_module(qwen4exp_hc_split SOURCE kernels/models/qwen4exp/alchem
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 # ALCHEMIST_PREF_ON's matvec_bf16 with one sub-group a work-group.
 engine_add_kernel_module(qwen4exp_bf16_rows SOURCE kernels/models/qwen4exp/alchemist/bf16_row_tile.cl)
+# ALCHEMIST_PREF_ON's BF16 products and hc_up_mix, on sub-group block reads.
+include(${CMAKE_CURRENT_LIST_DIR}/alchemist/bf16_hpg.cmake)
 engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_attn.cl
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp

@@ -150,7 +150,7 @@ const char *ggml_type_label(uint32_t type) {
   return "?";
 }
 
-std::string gguf_architecture(const std::string &path) {
+GgufIdentity gguf_identity(const std::string &path, const std::string &width_family) {
   struct File {
     int fd = -1;
     void *base = nullptr;
@@ -163,13 +163,28 @@ std::string gguf_architecture(const std::string &path) {
   map_file(path, f.fd, f.base, f.size);
   uint64_t n_tensors, n_kv;
   Cursor c = read_header(path, f.base, f.size, n_tensors, n_kv);
+  GgufIdentity id;
+  const std::string width_key = width_family + ".embedding_length";
+  bool have_arch = false, invalid_width = false;
   for (uint64_t i = 0; i < n_kv; i++) {
-    std::string key = c.str();
-    uint32_t t = c.get<uint32_t>();
-    if (key == "general.architecture" && t == T_STRING) return c.str();
-    c.value(t);
+    const std::string key = c.str();
+    const uint32_t t = c.get<uint32_t>();
+    if (key == "general.architecture" && t == T_STRING) {
+      id.architecture = c.str();
+      have_arch = true;
+    } else if (!width_family.empty() && key == width_key) {
+      const auto width = c.value(t);
+      if (const auto *n = std::get_if<int64_t>(&width)) id.embedding_length = *n;
+      else invalid_width = true;
+    } else {
+      c.value(t);
+    }
+    if (have_arch && (width_family.empty() || id.architecture != width_family)) return {id.architecture, {}};
+    if (have_arch && invalid_width) throw std::runtime_error(path + ": " + width_key + " is not an integer");
+    if (have_arch && id.embedding_length) return id;
   }
-  throw std::runtime_error(path + ": no general.architecture");
+  if (!have_arch) throw std::runtime_error(path + ": no general.architecture");
+  return id;
 }
 
 GgufModel::GgufModel(const std::string &path) {
