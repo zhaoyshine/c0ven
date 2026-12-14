@@ -33,6 +33,8 @@ engine_add_kernel_module(qwen4exp_gdn SOURCE kernels/models/qwen4exp/prompt_gdn.
 # The DFlash 2 drafter's kernels between its products (core/models/qwen4exp/dflash.cpp).
 engine_add_kernel_module(qwen4exp_dflash SOURCE kernels/models/qwen4exp/dflash.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+# ALCHEMIST_PREF_ON's df_attn on sub-group block reads.
+include(${CMAKE_CURRENT_LIST_DIR}/alchemist/df_attn_hpg.cmake)
 # The image encoder's steps between its products (docs/spec/MODEL_VISION.md).
 engine_add_kernel_module(qwen4exp_vision SOURCE kernels/models/qwen4exp/vision.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)

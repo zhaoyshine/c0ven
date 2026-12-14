@@ -516,6 +516,29 @@ submission a part.
 | End to end with the deterministic switches | 5/5 exact matches | [2026-12-09](#2026-12-09-alchemist-submit-single) |
 | Prompt reading | 612 tokens/s, unchanged | [2026-12-09](#2026-12-09-alchemist-submit-single) |
 
+### The drafter's attention on one A770
+
+The DFlash 2 drafter's `df_attn`, once a layer, at the cells and block rows a round has. The change scores a cell with
+one sub-group and reads it in one block read (`core/tests/alchemist/df_attn_hpg_test.cpp`, at the shapes
+`experiments/alchemist/df-attn-sg/` measured): 200 launches in one list, the median of five rounds. One A770,
+`ENGINE_NO_P2P=1`. The absolute times move about five per cent between processes; the ratios do not.
+
+| Test | Value | Measured |
+| --- | --- | --- |
+| 2,048 cells, a block of 1 row | 140.4 → 71.2 µs (1.97x) | <a id="2026-12-14-alchemist-df-attn"></a>[2026-12-14](#2026-12-14-alchemist-df-attn) |
+| 2,048 cells, a block of 2 rows | 148.7 → 89.0 µs (1.67x) | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| 2,048 cells, a block of 6 rows, the fork's five drafts | 168.0 → 152.9 µs (1.10x) | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| 2,048 cells, a block of 8 rows, a client's seven drafts | 175.2 → 182.2 µs (0.96x) | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| The splits against the upstream kernel, 75 shapes | within 9.5e-6 | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| Their merge | within 6.0e-7 | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| A draft pass, five block layers | 3.3 ms with the fork against 5.8 | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| A draft round against a plain step, 512 tokens, one slot | 3.33 tokens at 24.7 ms a token against 1 at 33.4 | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| Draft rounds that made no draft, 150 of them | 0 | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+| Decode, 256 tokens, one slot, the deterministic switches | 39.7-40.0 → 27.2 tokens/s, the fork's two runs the same text | [2026-12-14](#2026-12-14-alchemist-df-attn) |
+
+The last four rows are from a Release build of the CPU expert path for AVX2, 188 experts a layer and 8,192 pages of KV
+(`experiments/alchemist/df-skip/`, `core/tests/alchemist/dflash_fast_perf_test.c`).
+
 ### Past the trained context
 
 The IQ3_S file with `--context 524288`, one slot, and the rotation scaled by YaRN. One request with `max_tokens` 64 on a

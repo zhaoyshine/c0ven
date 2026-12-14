@@ -101,6 +101,10 @@ engine_test(swiglu_limit_test GPU SOURCES swiglu_limit_test.cpp)
 engine_test(qwen4_gdn_test GPU SOURCES qwen4_gdn_test.cpp)
 engine_test(qwen4_features_test GPU SOURCES qwen4_features_test.cpp)
 engine_test(dflash_attn_test GPU SOURCES dflash_attn_test.cpp)
+# The fork's df_attn (alchemist/df_attn_hpg.cl): the upstream kernel's splits, and the time it saves at the widths a
+# launch of it takes, which another test's work-groups on the same card would move.
+engine_test(df_attn_hpg_test GPU SOURCES ${CMAKE_SOURCE_DIR}/core/tests/alchemist/df_attn_hpg_test.cpp)
+set_tests_properties(df_attn_hpg_test PROPERTIES RUN_SERIAL TRUE)
 engine_test(attn_test GPU SOURCES attn_test.cpp)
 engine_test(qwen4_qsa_selection_test GPU SOURCES qwen4_qsa_selection_test.cpp)
 engine_test(yarn_kernel_test GPU SOURCES yarn_kernel_test.cpp)
@@ -153,6 +157,16 @@ add_test(NAME dflash_drafts_api_test COMMAND dflash_drafts_api_test /models/Qwen
 set_tests_properties(dflash_drafts_api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900
   ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
 add_dependencies(dflash_drafts_api_test ${kernels})
+
+# The draft path end to end with the switch on and off: the tokens a greedy decode gives, the draft pass's time and the
+# rate, one server an arm (the switch is read at a process's start).
+add_executable(dflash_fast_perf_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_fast_perf_test.c)
+target_link_libraries(dflash_fast_perf_test PRIVATE engine)
+target_include_directories(dflash_fast_perf_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME dflash_fast_perf_test COMMAND dflash_fast_perf_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(dflash_fast_perf_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800 RUN_SERIAL TRUE
+  FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(dflash_fast_perf_test ${kernels})
 
 add_executable(dflash_drafts_perf_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_perf_test.c)
 target_link_libraries(dflash_drafts_perf_test PRIVATE engine)
