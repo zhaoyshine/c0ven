@@ -28,6 +28,29 @@ std::string lower(std::string s) {
 
 uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
 
+// With unit activations these blocks expose rounding the scale before the weight.
+std::vector<uint8_t> cancellation_block(uint32_t type) {
+  std::vector<uint8_t> b(quant_block_bytes(type), 0);
+  if (type == QT_Q6_K) {
+    // Alternating groups of 16 give 3 * 5 and 5 * -3. One 4 in place of a 5 leaves a sum of 3d.
+    for (uint32_t i = 0; i < 128; i++) b[i] = i % 32 < 16 ? 0x33 : 0x55;
+    b[16] = 0x54;
+    std::fill_n(b.data() + quant_field_offset(type, 1), 64, 0xaa);
+    for (uint32_t i = 0; i < 16; i++) b[quant_field_offset(type, 2) + i] = i % 2 ? (uint8_t)-3 : 5;
+    const uint16_t d = ggml_fp32_to_fp16(1026.0f / (1 << 20));
+    std::memcpy(b.data() + quant_field_offset(type, 3), &d, sizeof(d));
+  } else {
+    // In each group q = 8, scale = 62, min = 20. Q5_K's high bits stay zero.
+    const uint16_t dm[] = {ggml_fp32_to_fp16(1031.0f / (1 << 23)), ggml_fp32_to_fp16(1652.0f / (1 << 19))};
+    std::memcpy(b.data(), dm, sizeof(dm));
+    std::fill_n(b.data() + 4, 4, 0xfe);
+    std::fill_n(b.data() + 8, 4, 0x54);
+    std::fill_n(b.data() + 12, 4, 0x4e);
+    std::fill_n(b.data() + quant_field_offset(type, 0), 128, 0x88);
+  }
+  return b;
+}
+
 struct Checker {
   int failures = 0;
   void check(const char *what, const std::vector<double> &ref, const uint16_t *got) {
@@ -163,13 +186,13 @@ int main() {
 
   // moe_down_t on values f0 .. f0 + half of each of E rows of F values (the file's layout).
   auto down = [&](uint32_t type, const std::string &name, const uint8_t *dd, uint32_t F, uint32_t half, uint32_t f0,
-                  bool file) {
+                  bool file, bool ones = false) {
     const uint32_t qk = quant_block_values(type);
     const uint64_t rb = (uint64_t)F / qk * quant_block_bytes(type);
     std::vector<uint16_t> Hh((size_t)nasg * half), Hp(Hh.size());
     std::vector<double> hf(Hh.size());
     for (size_t i = 0; i < Hh.size(); i++) {
-      Hh[i] = ggml_fp32_to_fp16(normal(rng) * 0.1f);
+      Hh[i] = ggml_fp32_to_fp16(ones ? 1.0f : normal(rng) * 0.1f);
       hf[i] = ggml_fp16_to_fp32(Hh[i]);
     }
     for (size_t i = 0; i < Hh.size(); i++) Hp[i] = Hh[i - i % half + sigma((uint32_t)(i % half))];
@@ -223,6 +246,14 @@ int main() {
       gate_up(type, "random blocks", g.data(), u.data(), F / 2, F / 2, file);
       down(type, "random blocks", d.data(), F, F / 2, F / 2, file);
     }
+  }
+
+  for (uint32_t type : {QT_Q4_K, QT_Q5_K, QT_Q6_K}) {
+    const auto block = cancellation_block(type);
+    constexpr uint32_t F = 1024;
+    std::vector<uint8_t> d(E * F / quant_block_values(type) * block.size());
+    for (size_t i = 0; i < d.size(); i += block.size()) std::memcpy(d.data() + i, block.data(), block.size());
+    for (bool file : {false, true}) down(type, "scale cancellation", d.data(), F, F / 2, F / 2, file, true);
   }
 
   std::string path = test::model_path();

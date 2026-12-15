@@ -45,7 +45,7 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | --- | --- | --- |
 | 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `split_decode_test`, `split_decode_gate_off_test`, `split_single_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `list_shared_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
-| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `bf16_row_tile_test`, `hc_split_test`, `moe_grf_test`, `mv_maxt1_test`, `big_tile_test`, `attn_test`, `vision_test` | |
+| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `bf16_row_tile_test`, `hc_split_test`, `moe_grf_test`, `mv_maxt1_test`, `big_tile_test`, `attn_test`, `kv16_test`, `vision_test` | |
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/` | free-running |
 | 6 | `batch_test`, `pack_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
@@ -130,6 +130,12 @@ Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--
 | 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs instead | a B run fails; B1 is slower than A1 by more than twice the scenario's spread (short 1.5%, four 10%, mixed 4%); or every B run of a scenario is slower than every A run after two rounds |
 | 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
+
+With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
+a second pair of dumps with `prompt=512`. Each arm reads the first 511 tokens of each segment on the prompt path
+and scores the rest from position 511 (zero-based). The two comparisons have separate rows in `summary.md`.
+The IQ3_S threshold applies to the full set. A prompt suffix dump must have finite scores. `kl_test --ab`
+requires matching positions in each segment and reports the paired change on that suffix.
 
 A run fails when its server exits or logs an error, a request ends with an error or without a finish, no token comes
 for 60 s while a request is open, a scenario takes over twice its A run's time, the host swaps out over 1 GiB more

@@ -22,7 +22,7 @@ import statistics
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,8 +53,8 @@ EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
 QWEN4_GPU_TESTS = (
     "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "qwen4_features|qwen4_qsa_selection|qwen4_dflash_provider_gpu|qwen4_dflash|"
-    "qwen4_mtp_provider_gpu|qwen4_kl)_test$"
+    "kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
+    "qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
 )
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
@@ -831,9 +831,8 @@ class Check:
         rounds = "1 ABBA round" if len(runs) == 4 else f"{len(runs) // 4} ABBA rounds"
         return Step("3. Quick round", f"{screen}{rounds}, deployed: short, four, mixed", "pass"), runs
 
-    def step4(self, quick: list[Run]) -> list[Step]:
+    def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
-        steps: list[Step] = []
         if claim == "decode":
             runs = list(quick)
             while len(runs) < 8:
@@ -844,19 +843,20 @@ class Check:
                 signs = {s: apart(self.times(runs, "A", s), self.times(runs, "B", s)) for s in QUICK}
             rounds = len(runs) // 4
             ran = f"decode, {rounds} rounds deployed: short, four, mixed"
-            steps.append(self.claim_step(ran, signs, runs, QUICK))
+            yield self.claim_step(ran, signs, runs, QUICK)
         elif claim == "prompt":
             runs = self.needs("long", lambda: self.round("one-slot", ["long"]))
             self.save_base(runs)
             signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
-            steps.append(self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"]))
+            yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
         elif claim == "near-full":
             runs = self.needs("long-two", lambda: self.round("deployed", ["long-two"]))
             signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
-            steps.append(self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"]))
+            yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
         if self.args.rounding:
-            steps.append(self.kl_ab())
-        return steps
+            yield self.kl_ab()
+            if claim == "prompt":
+                yield self.kl_ab(prompt=512)
 
     def needs(self, scenario: str, then: Callable[[], list[Run]]) -> list[Run]:
         if scenario in self.missing:
@@ -871,38 +871,44 @@ class Check:
             raise Stop(f"no gain: {verdict}")
         return Step("4. Claim", ran, verdict)
 
-    def kl_ab(self) -> Step:
+    def kl_ab(self, prompt: int = 0) -> Step:
+        mode = f"prompt={prompt}" if prompt else "decode only"
+        prefix = f"kl-prompt-{prompt}" if prompt else "kl"
+        model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
+        env = os.environ | {model_var: str(self.args.model.resolve())}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
-        dumps = {arm: self.out / f"kl-{arm}.bin" for arm in "AB"}
+        dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
-            say(f"{test} dump, {arm}")
-            log = self.out / f"kl-{arm}.log"
+            say(f"{test} dump, {mode}, {arm}")
+            log = dump.with_suffix(".log")
             with log.open("wb") as f:
                 cmd = [
                     str(self.tree(arm) / f"build/core/tests/{test}"),
                     "../reference/kl-set.jsonl",
                     str(base),
                     "2",
-                    "0",
+                    str(prompt),
                     str(dump),
                 ]
-                rc = subprocess.run(cmd, check=False, cwd=self.tree(arm) / "build", stdout=f, stderr=subprocess.STDOUT)
-                rc = rc.returncode
+                rc = subprocess.run(
+                    cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
+                ).returncode
             if rc:
-                raise Stop(f"{test} on {arm} rc {rc} ({log})")
+                raise Stop(f"{test} {mode} on {arm} rc {rc} ({log})")
         out = subprocess.run(
             [str(self.b / f"build/core/tests/{test}"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
             check=False,
             capture_output=True,
             text=True,
         )
-        (self.out / "kl-ab.log").write_text(out.stdout + out.stderr)
+        log = self.out / f"{prefix}-ab.log"
+        log.write_text(out.stdout + out.stderr)
         last = (out.stdout.strip().splitlines() or [f"rc {out.returncode}"])[-1]
-        say(f"  {last}")
+        say(f"  {mode}: {last}")
         if out.returncode:
-            raise Stop(f"{test} --ab: {last}")
-        return Step("4. Rounding", f"`{test} --ab` against main's dump", last)
+            raise Stop(f"{test} --ab {mode}: {last} ({log})")
+        return Step("4. Rounding", f"`{test} --ab` against main's dump, {mode}", last)
 
     def step5(self, ran: set[str]) -> Step:
         results: list[str] = []

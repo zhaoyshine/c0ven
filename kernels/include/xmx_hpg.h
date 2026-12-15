@@ -12,6 +12,13 @@ typedef int8 xmx_a_t;
 static inline float8 xmx_dpas_f16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
 }
+
+// For the first DPAS of a block with a live accumulator. IGC's Wa_18023229625 writes a dummy
+// product to the same destination. A zero src0 keeps the live sum out of that register.
+static inline float8 xmx_dpas_f16_first(xmx_a_t a, int8 b, float8 sum) {
+  return sum + xmx_dpas_f16(a, b, (float8)0.0f);
+}
+
 static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
 }
@@ -72,12 +79,15 @@ static inline xmx_a_t xmx_idx_qa(__global const ushort *q, uint row0, uint row1,
 #define XMX_QGEMM_SLM_ARG , xmx_qg_a
 #define XMX_QGEMM_LOAD_A(u, X, K, end_row, ldx, k0, row0, nt, a) \
   xmx_qgemm_load_a((u), xmx_qg_a, (X), (K), (end_row), (ldx), (k0), (row0), (nt), (a))
+#define XMX_QGEMM_STAGE_A(u, X, K, end_row, ldx, k0, row0, nt) \
+  xmx_qgemm_stage_a((u), xmx_qg_a, (X), (end_row), (ldx), (k0), (row0), (nt))
+#define XMX_QGEMM_LOAD_A_HALF(u, h, X, K, end_row, ldx, k0, row0, nt, a) \
+  xmx_qgemm_load_a_half((u), xmx_qg_a, (h), (nt), (a))
 
-static inline void xmx_qgemm_load_a(uint step_u, __local uint *slm, __global const ushort *X, uint K, uint end_row,
-                                    uint ldx, uint k0, uint row0, uint nt, xmx_a_t a[2][8]) {
-  (void)K;
+static inline void xmx_qgemm_stage_a(uint step_u, __local uint *slm, __global const ushort *X, uint end_row,
+                                     uint ldx, uint k0, uint row0, uint nt) {
   __local uint *buf = slm + (step_u & 1u) * (2 * 64 * 8);
-  const uint lid = get_local_id(0), lane = sg_lane();
+  const uint lid = get_local_id(0);
   const uint total = nt * 8 * 16;
   for (uint idx = lid; idx < total; idx += 64) {
     const uint r = idx >> 4, cp = idx & 15u, h = cp >> 3, p = cp & 7u;
@@ -86,13 +96,33 @@ static inline void xmx_qgemm_load_a(uint step_u, __local uint *slm, __global con
     buf[(h * 64 + r) * 8 + p] = val;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint h = 0; h < 2; h++) {
-    __local const uint *src = buf + h * 64 * 8;
-    for (uint i = 0; i < nt; i++) {
-      int8 v;
-      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) v[m] = (int)src[(8 * i + m) * 8 + lane];
-      a[h][i] = v;
-    }
+}
+
+static inline void xmx_qgemm_load_a_half(uint step_u, __local uint *slm, uint h, uint nt, xmx_a_t a[8]) {
+  __local const uint *src = slm + (step_u & 1u) * (2 * 64 * 8) + h * 64 * 8;
+  const uint lane = sg_lane();
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) {
+    int8 v;
+    __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) v[m] = (int)src[(8 * i + m) * 8 + lane];
+    a[i] = v;
+  }
+}
+
+static inline void xmx_qgemm_load_a(uint step_u, __local uint *slm, __global const ushort *X, uint K, uint end_row,
+                                    uint ldx, uint k0, uint row0, uint nt, xmx_a_t a[2][8]) {
+  (void)K;
+  xmx_qgemm_stage_a(step_u, slm, X, end_row, ldx, k0, row0, nt);
+  for (uint h = 0; h < 2; h++) xmx_qgemm_load_a_half(step_u, slm, h, nt, a[h]);
+}
+
+static inline void xmx_qgemm_write_halves(ushort h[8], __global half *Y, uint rows, uint end_row, uint row0,
+                                          uint row_s, uint t_start, uint i, uint hsigma, bool block2d) {
+  (void)block2d;
+  if (row0 + sg_lane() >= rows) return;
+  const uint col = hsigma ? ((row_s & ~3u) | ((row_s & 1u) << 1) | ((row_s >> 1) & 1u)) : row_s;
+  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+    const uint t = t_start + 8 * i + m;
+    if (t < end_row) ((__global ushort *)Y)[(ulong)t * rows + col] = h[m];
   }
 }
 

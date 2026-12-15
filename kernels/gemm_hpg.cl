@@ -26,10 +26,10 @@ static inline float post(float x, uint mode) {
   return x;
 }
 
-// Same 14-argument contract and launch geometry as kernels/gemm.cl; 16 * GEMM_SG work-items form HPG_SG 8-lane sub-groups.
+// Same 16-argument contract and launch geometry as kernels/gemm.cl; 16 * GEMM_SG work-items form HPG_SG 8-lane sub-groups.
 REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
                                __global const uint *ntok, __global float *Y, uint ldy, uint yhalf, uint mode, float scale,
-                               __global ushort *Y2, uint band) {
+                               __global ushort *Y2, uint band, uint y2_r0, uint y2_r1) {
   __local uint la[2][8 * TM * 8];
   __local uint lb[HPG_SG][8][9];
   const uint lane = sg_lane(), sg = sg_id();
@@ -100,11 +100,12 @@ REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ld
             Y[(ulong)t * ldy + n] = r[m];
         }
       }
-      if (Y2 && yhalf) {
+      if (Y2 && yhalf && t0 + 8 * i < y2_r1 && t0 + 8 * i + 8 > y2_r0) {
         const bool y2_blk = (ldy % 8 == 0) && (((ulong)Y2) % 16 == 0) && col0 + 8 <= N;
         for (uint m = 0; m < 8; m++) {
           const uint t = t0 + 8 * i + m;
           if (t >= T) break;
+          if (t < y2_r0 || t >= y2_r1) continue;
           if (y2_blk)
             intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + col0, h[m]);
           else if (n < N)

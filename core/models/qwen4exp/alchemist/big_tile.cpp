@@ -106,11 +106,12 @@ bool Model::big_self_check(uint32_t c) {
     *dT = f.ntok;
     const uint32_t yh = f.yhalf ? 1u : 0u;
     uint16_t *r2 = f.yhalf ? dR2 : nullptr, *y2 = f.yhalf ? dY2 : nullptr;
+    uint32_t r2_r1 = r2 ? f.mrows : zero;
     L.copy(dW, W.data(), W.size() * 2);
     L.copy(dX, X.data(), X.size() * 2);
     L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
-             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.ldy, yh, zero, 1.0f, r2, zero}, (f.N + 127) / 128,
-             (f.mrows + 63) / 64, 1, 64);
+             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.ldy, yh, zero, 1.0f, r2, zero, zero, r2_r1},
+             (f.N + 127) / 128, (f.mrows + 63) / 64, 1, 64);
     L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, (ks + 7) / 8, nbw, 1, 64, 1, 1);
     L.launch(kernel(c, "pack", "pack_a"), {dX, f.mrows, f.K, f.K, ks, dT, dXp}, (ks + 7) / 8, nbx, 1, 64, 1, 1);
     L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),

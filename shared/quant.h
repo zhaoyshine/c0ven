@@ -182,7 +182,9 @@ SHARED_FN u64 quant_run_offset(u32 t, u32 f, u64 n) {
 // Whether the prompt path's expert kernels (kernels/quant/qgemm.cl) take a type's values in the order sigma, the
 // middle two of every four swapped (kernels/quant/decode.h, decode_unit_pairs), or in their own order. Their
 // activations are stored in the same order.
-SHARED_FN u32 quant_pairs_sigma(u32 t) { return t == QT_IQ2_S || t == QT_IQ3_XXS || t == QT_IQ3_S; }
+SHARED_FN u32 quant_pairs_sigma(u32 t) {
+  return t == QT_IQ2_S || t == QT_IQ3_XXS || t == QT_IQ3_S || t == QT_Q4_K || t == QT_Q5_K || t == QT_Q6_K;
+}
 
 // The codebooks, packed into one buffer the core uploads to each card (from ggml-common.h at the pinned commit;
 // QUANT_FORMATS.md, "The codebooks").

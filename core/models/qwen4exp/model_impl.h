@@ -20,7 +20,7 @@ namespace detail {
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;  // [start, start + count)
 
 inline constexpr uint32_t kSgSize = 16;  // the kernels' SG_SIZE
-inline constexpr uint32_t kAttXmxSubGroups = 16;  // p_attn_xmx's sub-groups a work-group (prompt_attn.cl)
+inline constexpr uint32_t kAttXmxSubGroups = Q_ATT_XMX_SG;
 // The fewest rows of a prompt chunk at which the two cards split the hyper-connections
 // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split).
 inline constexpr uint32_t kHcSplitRows = 2048;
@@ -262,6 +262,9 @@ struct Model::PromptCard {
   float *rr = nullptr;  // the streams' 1 / rms, per row
   // So do DeltaNet and attention.
   float *m = nullptr, *z = nullptr, *u = nullptr, *raw = nullptr;
+  uint16_t *u16 = nullptr, *z16 = nullptr, *raw16 = nullptr;
+  uint16_t *gdn_wu = nullptr, *gdn_kt = nullptr;
+  float *gdn_gam = nullptr;
   float *Q = nullptr, *K = nullptr, *V = nullptr, *iq = nullptr, *scores = nullptr, *bscores = nullptr;
   uint32_t *blocks = nullptr, *cells = nullptr, *ncells = nullptr;
   uint32_t *cand = nullptr, *cand_peer = nullptr;  // the indexer's candidates: this card's, and the other card's

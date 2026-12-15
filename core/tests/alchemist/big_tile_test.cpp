@@ -130,7 +130,8 @@ int main() {
                              s.K);
     if (!tail_x) std::printf("FAIL pack_a T %u/%u N %u K %u: wrote past active rows\n", s.ntok, s.mrows, s.N, s.K);
     L.launch(lib.get(card, s.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
-             {dW, s.N, s.K, s.K, dX, s.K, dT, (void *)dY1, s.N, yh, zero, 1.0f, y2a, zero}, (s.N + 127) / 128,
+             {dW, s.N, s.K, s.K, dX, s.K, dT, (void *)dY1, s.N, yh, zero, 1.0f, y2a, zero, zero,
+              y2a ? s.mrows : zero}, (s.N + 127) / 128,
              (s.mrows + 63) / 64, 1, 64);
     L.launch(lib.get(card, s.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
              {dWp, dXp, s.N, s.K, dT, (void *)dYb, s.N, yh, zero, 1.0f, (s.N + 127) / 128, y2b, s.mrows, s.band},
@@ -188,7 +189,7 @@ int main() {
       L.copy(dW, W.data(), W.size() * 2);
       L.copy(dX, X.data(), X.size() * 2);
       L.launch(lib.get(card, "gemm_bf16_t4n2s11", "gemm"),
-               {dW, N, K, K, dX, K, dT, dY1, s.ldy, 0u, 0u, 1.0f, static_cast<float *>(nullptr), 0u},
+               {dW, N, K, K, dX, K, dT, dY1, s.ldy, 0u, 0u, 1.0f, static_cast<float *>(nullptr), 0u, 0u, 0u},
                (N + 16 * 2 * 11 - 1) / (16 * 2 * 11), (s.mrows + 31) / 32, 1, 16 * 11);
       L.launch(lib.get(card, "pack", "pack_b"), {dW, N, K, ks, dWp}, (ks + 7) / 8, (N + 7) / 8, 1, 64);
       for (uint32_t off = 0; off < s.mrows; off += band) {
@@ -312,7 +313,7 @@ int main() {
       const uint32_t pband = (uint64_t)s.N * s.K * 2 > (18u << 20) ? 4 : 0;
       auto plain = [&](ze::List &list) {
         list.launch(lib.get(card, s.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
-                    {dW, s.N, s.K, s.K, dX, s.K, dT, (void *)dYp, s.N, 0u, 0u, 1.0f, (void *)nullptr, pband},
+                    {dW, s.N, s.K, s.K, dX, s.K, dT, (void *)dYp, s.N, 0u, 0u, 1.0f, (void *)nullptr, pband, 0u, 0u},
                     (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
       };
       auto tile = [&](ze::List &list) {

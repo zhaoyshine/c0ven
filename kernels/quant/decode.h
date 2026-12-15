@@ -525,6 +525,133 @@ static inline uint8 unit_raw(__global const uchar *W, ulong n, ulong k, uint s) 
 }
 #endif
 
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K
+#define HAS_KBLOCK_RAW 1
+
+typedef struct {
+  uint4 sc;  // Q4_K/Q5_K: scales[0..11] in s0..s2, dm in s3; Q6_K: 16 signed int8 scales in s0..s3
+#if QTYPE == QT_Q5_K || QTYPE == QT_Q6_K
+  uint8 qh;
+#endif
+#if QTYPE == QT_Q6_K
+  float d;
+#endif
+} kblock_t;
+
+static inline kblock_t kblock_load(__global const uchar *W, ulong n, ulong k, uint s) {
+  kblock_t b;
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K
+  (void)s;
+#if QTYPE == QT_Q4_K
+  __global const uchar *sc = FIELD(1, k), *dm = FIELD(2, k);
+#else
+  __global const uchar *qh = FIELD(1, k), *sc = FIELD(2, k), *dm = FIELD(3, k);
+#ifndef LAYOUT_FILE
+  b.qh = vload8(0, (__global const uint *)qh);
+#else
+  for (uint i = 0; i < 8; i++) b.qh[i] = dec_u32(qh + 4 * i);
+#endif
+#endif
+  b.sc = (uint4)(dec_u32(sc), dec_u32(sc + 4), dec_u32(sc + 8), dec_u32(dm));
+#elif QTYPE == QT_Q6_K
+  __global const uchar *qh = FIELD(1, k) + 32 * (s / 4), *sc = FIELD(2, k);
+#ifndef LAYOUT_FILE
+  b.qh = vload8(0, (__global const uint *)qh);
+#else
+  for (uint i = 0; i < 8; i++) b.qh[i] = dec_u32(qh + 4 * i);
+#endif
+  b.sc = (uint4)(dec_u32(sc), dec_u32(sc + 4), dec_u32(sc + 8), dec_u32(sc + 12));
+  b.d = ld_half(FIELD(3, k));
+#endif
+  return b;
+}
+
+static inline uint8 kqs_load(__global const uchar *W, ulong n, ulong k, uint s) {
+#if QTYPE == QT_Q6_K
+  __global const uchar *p = FIELD(0, k) + 64 * (s / 4) + 32 * (s & 1);
+#else
+  __global const uchar *p = FIELD(0, k) + 32 * (s / 2);
+#endif
+#ifndef LAYOUT_FILE
+  return vload8(0, (__global const uint *)p);
+#else
+  uint8 r;
+  for (uint i = 0; i < 8; i++) r[i] = dec_u32(p + 4 * i);
+  return r;
+#endif
+}
+
+// Keep the scale and minimum in float until the final weight. They can nearly cancel.
+typedef struct {
+  float a, b;
+} kscale_t;
+
+static inline kscale_t kraw_scale(kblock_t b, uint s) {
+  kscale_t r;
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K
+  const uint sh = 8 * (s & 3u);
+  uint scale, minv;
+  if (s < 4) {
+    scale = (b.sc.s0 >> sh) & 63u;
+    minv = (b.sc.s1 >> sh) & 63u;
+  } else {
+    scale = ((b.sc.s2 >> sh) & 15u) | (((b.sc.s0 >> (sh + 6)) & 3u) << 4);
+    minv = ((b.sc.s2 >> (sh + 4)) & 15u) | (((b.sc.s1 >> (sh + 6)) & 3u) << 4);
+  }
+  const float d = (float)as_half((ushort)(b.sc.s3 & 0xffffu));
+  const float dmin = (float)as_half((ushort)(b.sc.s3 >> 16));
+  r.a = d * (float)scale;
+  r.b = dmin * (float)minv;
+#elif QTYPE == QT_Q6_K
+  const uint wsc = (s < 2) ? b.sc.s0 : (s < 4) ? b.sc.s1 : (s < 6) ? b.sc.s2 : b.sc.s3;
+  const int s0 = (char)((wsc >> (16 * (s & 1u))) & 0xffu);
+  const int s1 = (char)((wsc >> (16 * (s & 1u) + 8)) & 0xffu);
+  r.a = b.d * (float)s0;
+  r.b = b.d * (float)s1;
+#endif
+  return r;
+}
+
+static inline int8 kraw_pairs_half(kblock_t b, uint8 qs, kscale_t sc, uint s, uint half_idx) {
+  uint p[8];
+  const uint i0 = 4 * half_idx;
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K
+  (void)b;
+  const uint shift = 4 * (s & 1u);
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
+    const uint idx = i0 + i;
+    const uint x = qs[idx] >> shift;
+    uint q0 = x & 15u, q1 = (x >> 8) & 15u, q2 = (x >> 16) & 15u, q3 = (x >> 24) & 15u;
+#if QTYPE == QT_Q5_K
+    const uint h = b.qh[idx] >> s;
+    q0 |= (h & 1u) << 4;
+    q1 |= ((h >> 8) & 1u) << 4;
+    q2 |= ((h >> 16) & 1u) << 4;
+    q3 |= ((h >> 24) & 1u) << 4;
+#endif
+    const half4 hv = convert_half4((float4)((float)q0, (float)q2, (float)q1, (float)q3) * sc.a - sc.b);
+    p[2 * i] = as_uint(hv.s01);
+    p[2 * i + 1] = as_uint(hv.s23);
+  }
+#elif QTYPE == QT_Q6_K
+  const uint q4 = s & 3u, lshift = 4 * (q4 >> 1), hshift = 2 * q4;
+  const float sc2 = half_idx ? sc.b : sc.a;
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
+    const uint idx = i0 + i;
+    const uint xl = qs[idx] >> lshift, xh = b.qh[idx] >> hshift;
+    const int q0 = (int)((xl & 15u) | ((xh & 3u) << 4)) - 32;
+    const int q1 = (int)(((xl >> 8) & 15u) | (((xh >> 8) & 3u) << 4)) - 32;
+    const int q2 = (int)(((xl >> 16) & 15u) | (((xh >> 16) & 3u) << 4)) - 32;
+    const int q3 = (int)(((xl >> 24) & 15u) | (((xh >> 24) & 3u) << 4)) - 32;
+    const half4 hv = convert_half4((float4)((float)q0, (float)q2, (float)q1, (float)q3) * sc2);
+    p[2 * i] = as_uint(hv.s01);
+    p[2 * i + 1] = as_uint(hv.s23);
+  }
+#endif
+  return as_int8(vload8(0, p));
+}
+#endif
+
 #if QTYPE == QT_IQ2_S || QTYPE == QT_IQ3_XXS || QTYPE == QT_IQ3_S
 #define HAS_UNIT_RAW 1
 

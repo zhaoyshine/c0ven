@@ -19,6 +19,7 @@
 #define Q_ATT_SCALE (1.0f / 16.0f)  // attention's 1 / sqrt(Q_ATT_D); shape.cpp asserts it
 
 #define Q_ATT_SLOTS 8  // eight query heads per KV head; one XMX tile
+#define Q_ATT_XMX_SG 16  // p_attn_xmx's sub-groups a work-group; its queries' local memory is sized for them
 
 #define Q_IDX_CELLS (Q_IDX_TOPK + Q_IDX_BLOCK - 1)  // row stride: whole blocks and an unfinished tail
 #define Q_IDX_BLOCKS (Q_IDX_TOPK / Q_IDX_BLOCK)

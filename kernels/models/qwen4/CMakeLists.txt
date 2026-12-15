@@ -9,6 +9,8 @@ engine_add_kernel_module(qwen4_35b_attn SOURCE kernels/models/qwen4/prompt_attn.
                          SOURCE_HPG kernels/models/qwen4/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread ${qwen4_sizes} -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4)
 engine_add_kernel_module(qwen4_35b_gdn SOURCE kernels/models/qwen4/prompt_gdn.cl OPTIONS ${qwen4_sizes})
+engine_add_kernel_module(qwen4_35b_gdn_chunk SOURCE kernels/models/qwen4/prompt_gdn_chunk.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread ${qwen4_sizes})
 engine_add_kernel_module(qwen4_35b_dflash SOURCE kernels/models/qwen4/dflash.cl OPTIONS ${qwen4_sizes})
 engine_add_kernel_module(qwen4_35b_vision SOURCE kernels/models/qwen4/vision.cl OPTIONS ${qwen4_sizes})
 engine_add_kernel_module(qwen4_35b_vision_attn SOURCE kernels/models/qwen4/vision_attn.cl

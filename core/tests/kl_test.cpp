@@ -180,13 +180,17 @@ Stats compare(const Dump &base, const Dump &test, const std::vector<SetRow> &set
   return all;
 }
 
-int finish(const Stats &all) {
+int finish(const Stats &all, [[maybe_unused]] bool suffix_dump) {
   EXPECT(all.n && std::isfinite(all.mean_kl()) && std::isfinite(all.nll_b) && std::isfinite(all.nll_t),
          "no finite quality result");
 #ifdef TEST_QWEN4
   std::puts("Qwen4: report only; no calibrated quality gate");
 #else
-  // The IQ3_S gate is calibrated against the Flash-Next checkpoint (ADR-0054).
+  // ADR-0054 calibrates the IQ3_S gate on the full set. A prompt dump covers only the suffix scored by --ab.
+  if (suffix_dump) {
+    std::puts("Prompt suffix dump: compare matching positions with --ab");
+    return 0;
+  }
   constexpr double kMaxKL = 0.170, kMinTop1 = 0.835;
   EXPECT(all.mean_kl() <= kMaxKL && (double)all.top1 / all.n >= kMinTop1,
          "outside the gate (mean KL at most %.3f, top-1 at least %.1f%%)", kMaxKL, 100 * kMinTop1);
@@ -198,16 +202,21 @@ int finish(const Stats &all) {
 // After against before, position by position over the same positions: the change in mean KL with a 95% interval
 // (1.96 standard errors of the mean of the differences), and the positions whose top token each one matches alone.
 int ab(const Dump &base, const Dump &before, const Dump &after, const std::vector<SetRow> &set) {
+  EXPECT(before.size() == after.size(), "different segment counts");
+  for (size_t i = 0; i < before.size(); i++)
+    EXPECT(before[i].first == after[i].first && before[i].n == after[i].n,
+           "segment %zu: different scored positions", i);
   std::printf("before\n");
   const Stats a = compare(base, before, set);
   std::printf("after\n");
   const Stats b = compare(base, after, set);
-  EXPECT(a.n == b.n, "%llu positions before, %llu after", (unsigned long long)a.n, (unsigned long long)b.n);
+  EXPECT(a.n >= 2, "need at least two positions for a paired interval");
   double m = 0, v = 0;
   for (size_t i = 0; i < a.n; i++) m += b.kls[i] - a.kls[i];
   m /= (double)a.n;
   for (size_t i = 0; i < a.n; i++) v += (b.kls[i] - a.kls[i] - m) * (b.kls[i] - a.kls[i] - m);
   const double half = 1.96 * std::sqrt(v / (double)(a.n - 1) / (double)a.n);
+  EXPECT(std::isfinite(m) && std::isfinite(half), "no finite paired interval");
   std::printf("mean KL %+.6f (95%% interval %+.6f to %+.6f), top-1 %+.2f points\n", m, m - half, m + half,
               100.0 * ((double)b.top1 - (double)a.top1) / (double)a.n);
   return 0;
@@ -301,5 +310,5 @@ int main(int argc, char **argv) {
     }
   }
   if (argc > 5) write_dump(argv[5], out);
-  return finish(compare(base, out, set));
+  return finish(compare(base, out, set), argc > 5 && prompt > 1);
 }

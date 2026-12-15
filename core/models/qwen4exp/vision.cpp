@@ -319,7 +319,7 @@ void Model::encode_image(const Image &im, float *out) {
     const uint32_t band = (uint64_t)n * k * 2 > (18u << 20) ? 4 : 0;
     Card &card = group_card(0, c);
     card.vc->list->launch(kernel(card.dev, "gemm_bf16", "gemm"),
-                          {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, band},
+                          {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, band, zero, zero},
                           (n + 127) / 128, (rows + 63) / 64, 1, 64);
   };
   // Card c takes windows [w0[c], w0[c + 1]): R[c] rows from row r0[c].

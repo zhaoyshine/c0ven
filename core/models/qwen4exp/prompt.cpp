@@ -34,7 +34,7 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
   return std::min(b, tmax);
 }
 
-// p_kv16's groups along the positions, each taking every kKv16Groups-th one.
+// p_kv16 strides by groups of four head rows, or by pages for a streamed cache.
 constexpr uint32_t kKv16Groups = 4096;
 
 // The most tiles the experts' assignments can take: every expert's last tile may be partial.
@@ -105,24 +105,38 @@ void Model::load_prompt(Card &card) {
     P.pk = reinterpret_cast<float *>(r);
     P.N = reinterpret_cast<float *>(r + align256(T * shape_.hc_dim() * 4));
   }
-  // Region B: DeltaNet (m, z, u, raw) or attention (Q, K, V, iq, scores, blocks, bscores, cells).
+  // Region B: DeltaNet (z, u, raw, and m aliased with gdn_wu, gdn_kt, gdn_gam) or attention (Q, K, V, iq, scores,
+  // blocks, bscores, cells).
   {
     // The scores of this card's blocks only, as p_idx_score_xmx writes them: rows nbl apart.
     const uint64_t nbl = (opt_.max_ctx / shape_.idx_block + card.C - 1) / card.C;
-    uint64_t gdn[] = {T * card.nch * 4, T * card.nvh * shape_.gdn_d * 4, T * card.nch * 4,
-                      T * card.nvh * shape_.gdn_d * 4};
+    const uint64_t gdn_chunks = (T + 63) / 64 + PROMPT_MAX_RUNS;
+    const uint64_t m_bytes = T * card.nch * 4;
+    const uint64_t wu_bytes = T * 2 * card.nvh * shape_.gdn_d * 2;
+    const uint64_t kt_bytes = (uint64_t)card.nkh * gdn_chunks * shape_.gdn_d * 64 * 2;
+    const uint64_t gam_bytes = (uint64_t)card.nvh * gdn_chunks * 128 * 4;
+    const uint64_t gdn_live[] = {T * card.nvh * shape_.gdn_d * 4, T * card.nch * 4,
+                                 T * card.nvh * shape_.gdn_d * 4};
+    const uint64_t wy_bytes = align256(wu_bytes) + align256(kt_bytes) + align256(gam_bytes);
     uint64_t att[] = {T * card.nq * 2 * shape_.att_key * 4, T * card.nkv * shape_.att_key * 4,
                       T * card.nkv * shape_.att_key * 4,
                       T * (shape_.idx_h + 1) * shape_.idx_d * 4, T * nbl * 4, T * (shape_.idx_blocks() + 1) * 4,
                       T * (shape_.idx_blocks() + 1) * 4, T * shape_.idx_cells() * 4};
-    uint64_t sg = 0, sa = 0;
-    for (uint64_t b : gdn) sg += align256(b);
+    uint64_t sg = std::max(align256(m_bytes), wy_bytes), sa = 0;
+    for (uint64_t b : gdn_live) sg += align256(b);
     for (uint64_t b : att) sa += align256(b);
     P.reg_bytes[1] = std::max(sg, sa);
     uint8_t *r = P.reg[1] = dev(P.reg_bytes[1]);
     uint8_t *at = r;
-    float **gp[] = {&P.m, &P.z, &P.u, &P.raw};
-    for (int i = 0; i < 4; i++) *gp[i] = reinterpret_cast<float *>(at), at += align256(gdn[i]);
+    float **gp[] = {&P.z, &P.u, &P.raw};
+    for (int i = 0; i < 3; i++) *gp[i] = reinterpret_cast<float *>(at), at += align256(gdn_live[i]);
+    P.z16 = reinterpret_cast<uint16_t *>(P.z);
+    P.u16 = reinterpret_cast<uint16_t *>(P.u);
+    P.raw16 = reinterpret_cast<uint16_t *>(P.raw);
+    P.m = reinterpret_cast<float *>(at);
+    P.gdn_wu = reinterpret_cast<uint16_t *>(at);
+    P.gdn_kt = reinterpret_cast<uint16_t *>(at + align256(wu_bytes));
+    P.gdn_gam = reinterpret_cast<float *>(at + align256(wu_bytes) + align256(kt_bytes));
     at = r;
     void **ap[] = {(void **)&P.Q, (void **)&P.K, (void **)&P.V, (void **)&P.iq, (void **)&P.scores,
                    (void **)&P.blocks, (void **)&P.bscores, (void **)&P.cells};
@@ -471,7 +485,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       if (opt_.trace)
         L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
       const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
-      L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
+      uint32_t y2_r1 = y2 ? rows : zero;
+      L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band, zero, y2_r1},
                (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
                1, sig);
     };
@@ -631,18 +646,42 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
     if (!Ly.attn) {
       const uint32_t nch = card.nch, nvo = card.nvh * shape_.gdn_d;
+      const bool hpg = rt_->cards()[dev].is_hpg();
       dense(Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
-      dense(Ly.z, P.x16, shape_.embd, P.z, nvo, false);
+      dense(Ly.z, P.x16, shape_.embd, hpg ? (void *)P.z : (void *)P.z16, nvo, !hpg);
       gemm(true, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 0, one, nullptr, 4, 1);
-      L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
-               1, 64);
-      L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
-               64);
-      L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
-      L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
-      L.launch(kernel(dev, "qwen4exp_gdn", "p_gdn_recur"),
-               {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
-      L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
+      if (hpg) {
+        L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
+                 1, 64);
+        L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
+                 64);
+        L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
+        L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
+        L.launch(kernel(dev, "qwen4exp_gdn", "p_gdn_recur"),
+                 {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
+        L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
+      } else {
+        const uint32_t chunks = (T + 63) / 64;
+        const uint32_t max_chunks = chunks + PROMPT_MAX_RUNS;
+        const uint64_t wu_stride = T;
+        L.launch(kernel(dev, "qwen4exp_gdn_chunk", "p_gdn_conv_norm_f16"),
+                 {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nkh, card.nvh, runs_p, P.u16},
+                 2 * card.nkh + card.nvh, chunks, runs, 64);
+        L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
+                 64);
+        L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
+        L.launch(kernel(dev, "qwen4exp_gdn_chunk", "p_gdn_wy_prep"),
+                 {P.u16, nch, P.gb, card.nkh, card.nvh, runs_p, P.gdn_wu, wu_stride, P.gdn_kt, P.gdn_gam, max_chunks},
+                 card.nvh, chunks, runs, 128);
+        L.launch(kernel(dev, "qwen4exp_gdn_chunk", "p_gdn_state_recur"),
+                 {P.u16, nch, P.gdn_wu, wu_stride, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw16, P.gdn_kt,
+                  P.gdn_gam, max_chunks},
+                 card.nvh, shape_.gdn_d / 32, runs, 64);
+        L.launch(kernel(dev, "qwen4exp_gdn_chunk", "p_gdn_intra_out"),
+                 {P.u16, nch, P.gb, P.gdn_wu, wu_stride, card.nkh, card.nvh, runs_p, P.raw16, P.z16, Ly.ssm_norm,
+                  P.o16},
+                 card.nvh, chunks, runs, 64);
+      }
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
@@ -694,7 +733,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
       for (uint32_t r = 0; r < runs; r++) {
         L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
-                 (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
+                 1, kKv16Groups, 1, 64);
         L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);

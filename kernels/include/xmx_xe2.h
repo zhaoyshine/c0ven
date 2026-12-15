@@ -15,16 +15,12 @@ static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) { return dpas_bf
 
 // Reads an 8-row by 16-column tile of 16-bit values from base[row0..row0+7][k0..k0+15] with 0 padding past height.
 static inline xmx_a_t xmx_load_a8(__global const ushort *base, uint K, uint height, uint k0, uint row0) {
-  ushort a[8];
-  intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)base, K * 2, height, K * 2, (int2)(k0, row0), a);
-  return as_short8(vload8(0, a));
+  return sg_load_16b_8x16(base, K * 2, height, K * 2, k0, row0);
 }
 
 // Reads 16 columns of B (rows n0..n0+15 of W at columns k0..k0+15, stride ldw), transposed into DPAS B layout.
 static inline int8 xmx_load_b(__global const ushort *W, uint K, uint N, uint ldw, uint k0, uint n0) {
-  uint b[8];
-  sg_load_cols16(W, K * 2, N, ldw * 2, k0 / 2, n0, b);
-  return as_int8(vload8(0, b));
+  return sg_load_16b_t16x16(W, K * 2, N, ldw * 2, k0, n0);
 }
 
 // Stores one 32-element Q8_1 unit from local float row32 into global quantized activation row a.
@@ -48,14 +44,43 @@ static inline xmx_a_t xmx_idx_qa(__global const ushort *q, uint row0, uint row1,
 #define XMX_QGEMM_SLM_ARG
 #define XMX_QGEMM_LOAD_A(u, X, K, end_row, ldx, k0, row0, nt, a) \
   xmx_qgemm_load_a((X), (K), (end_row), (ldx), (k0), (row0), (nt), (a))
+#define XMX_QGEMM_STAGE_A(u, X, K, end_row, ldx, k0, row0, nt) ((void)0)
+#define XMX_QGEMM_LOAD_A_HALF(u, h, X, K, end_row, ldx, k0, row0, nt, a) \
+  xmx_qgemm_load_a_half((X), (K), (end_row), (ldx), (k0) + 16 * (h), (row0), (nt), (a))
+
+static inline void xmx_qgemm_load_a_half(__global const ushort *X, uint K, uint end_row, uint ldx, uint k0, uint row0,
+                                         uint nt, xmx_a_t a[8]) {
+  __attribute__((opencl_unroll_hint)) for (uint c = 0; c < nt / 4; c++) {
+    ushort buf[32];
+    sg_load_rows32(X, K * 2, end_row, ldx * 2, k0, row0 + 32 * c, buf);
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 4; k++) a[4 * c + k] = as_short8(vload8(k, buf));
+  }
+}
 
 static inline void xmx_qgemm_load_a(__global const ushort *X, uint K, uint end_row, uint ldx, uint k0, uint row0,
                                     uint nt, xmx_a_t a[2][8]) {
-  for (uint h = 0; h < 2; h++) {
-    for (uint c = 0; c < nt / 4; c++) {
-      ushort buf[32];
-      sg_load_rows32(X, K * 2, end_row, ldx * 2, k0 + 16 * h, row0 + 32 * c, buf);
-      for (uint k = 0; k < 4; k++) a[h][4 * c + k] = as_short8(vload8(k, buf));
+  for (uint h = 0; h < 2; h++) xmx_qgemm_load_a_half(X, K, end_row, ldx, k0 + 16 * h, row0, nt, a[h]);
+}
+
+// Writes one 8x16 DPAS output tile of pre-packed fp16 values to Y[t.start + 8*i ..][r0 .. r0+15], permuting columns
+// by sigma4 across sub-group lanes when hsigma != 0.
+static inline void xmx_qgemm_write_halves(ushort h[8], __global half *Y, uint rows, uint end_row, uint row0,
+                                          uint row_s, uint t_start, uint i, uint hsigma, bool block2d) {
+  const uint lane = sg_lane();
+  if (block2d) {
+    ushort out[8];
+    if (hsigma) {
+      const uint src = (lane & ~3u) | ((lane & 1u) << 1) | ((lane >> 1) & 1u);
+      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) out[m] = intel_sub_group_shuffle(h[m], src);
+    } else {
+      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) out[m] = h[m];
+    }
+    sg_store_rows8((__global ushort *)Y, rows * 2, end_row, rows * 2, row0, t_start + 8 * i, out);
+  } else if (row0 + lane < rows) {
+    const uint col = hsigma ? ((row_s & ~3u) | ((row_s & 1u) << 1) | ((row_s >> 1) & 1u)) : row_s;
+    __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+      const uint t = t_start + 8 * i + m;
+      if (t < end_row) ((__global ushort *)Y)[(ulong)t * rows + col] = h[m];
     }
   }
 }
@@ -63,19 +88,11 @@ static inline void xmx_qgemm_load_a(__global const ushort *X, uint K, uint end_r
 // Writes one 8x16 DPAS output tile of fp16 values to Y[t.start + 8*i ..][r0 .. r0+15], clamped to end_row and rows.
 static inline void xmx_qgemm_write_tile(float8 acc, __global half *Y, uint rows, uint end_row, uint row0, uint row_s,
                                         uint t_start, uint i, bool block2d) {
-  const uint r = row0 + sg_lane();
   float y[8];
   vstore8(acc, 0, y);
-  if (block2d) {
-    ushort h[8];
-    for (uint m = 0; m < 8; m++) h[m] = as_ushort(convert_half(y[m]));
-    sg_store_rows8((__global ushort *)Y, rows * 2, end_row, rows * 2, row0, t_start + 8 * i, h);
-  } else if (r < rows) {
-    for (uint m = 0; m < 8; m++) {
-      const uint t = t_start + 8 * i + m;
-      if (t < end_row) Y[(ulong)t * rows + row_s] = convert_half(y[m]);
-    }
-  }
+  ushort h[8];
+  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) h[m] = as_ushort(convert_half(y[m]));
+  xmx_qgemm_write_halves(h, Y, rows, end_row, row0, row_s, t_start, i, 0, block2d);
 }
 
 #endif

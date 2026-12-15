@@ -19,6 +19,7 @@
 #define RT_SG 32
 #include "route.h"
 
+#include "qwen-family/kv16.h"
 #include "qwen-family/rotary.h"
 
 // The table's entry for chunk row t.
@@ -545,55 +546,13 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
   if (lid == 0) ncells[t] = Q_IDX_CELLS;
 }
 
-// The 8-bit K and V of every cached position (up to the run's end) as fp16, for p_attn_xmx (prompt_attn.cl): kh and
-// vh hold [position][nkv][256], each found through the page table pt. Not for a short run, which attends from the
-// 8-bit cache (p_attn_rows). Groups (nkv * Q_ATT_D / 32, any), 64: one work-item per Q8_0 block of K or V, group y
-// taking positions y, y + groups, and so on.
-__kernel void p_kv16(__global const uchar *kc, __global const uchar *vc, __global const uint *pt, uint npp, uint nkv,
-                     __global const PromptPlan *pp, __global half *kh, __global half *vh,
-                     __global const uchar *hk, __global const uchar *hv) {
-  const uint g = get_global_id(0), end = pp->pos0 + pp->n;
-  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];  // the streamed path's page, K then V
-  if (pp->n <= PROMPT_SHORT_RUN) return;
-  if (hk) {
-    // Streamed: the prefix is read from the host copy a page at a time, the group's lanes reading 16-byte words
-    // into local memory and converting from there. A lane reading its block's bytes one by one made each byte a
-    // PCIe transaction: 0.6 GB/s, a 255k prompt 150 to 227 s.
-    const uint lid = get_local_id(0), W = get_local_size(0);
-    const uint words = KV_PAGE_CELLS * nkv * KV_HEAD_BYTES / 16, nb = KV_PAGE_CELLS * nkv * (Q_ATT_D / 32);
-    const uint gid = get_group_id(0) * get_num_groups(1) + get_group_id(1), ng = get_num_groups(0) * get_num_groups(1);
-    for (uint pi = gid; pi * KV_PAGE_CELLS < end; pi += ng) {
-      const uint pos = pi * KV_PAGE_CELLS, page = kv_page(pt, npp, pp->slot, pos);
-      __global const uint4 *sk = (__global const uint4 *)hk + (ulong)page * words;
-      __global const uint4 *sv = (__global const uint4 *)hv + (ulong)page * words;
-      for (uint i = lid; i < words; i += W) buf[i] = sk[i], buf[words + i] = sv[i];
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (uint j = lid; j < 2 * nb; j += W) {
-        const bool is_v = j >= nb;
-        const uint b = is_v ? j - nb : j, per = nkv * (Q_ATT_D / 32), c = b / per, h = (b % per) / (Q_ATT_D / 32),
-                   blk = b % (Q_ATT_D / 32);
-        if (pos + c >= end) continue;
-        __local const uchar *lb = (__local const uchar *)(buf + (is_v ? words : 0)) + (c * nkv + h) * KV_HEAD_BYTES +
-                                  blk * Q8_BLOCK;
-        const float d = vload_half(0, (__local const half *)lb);
-        __global half *out = (is_v ? vh : kh) + ((ulong)(pos + c) * nkv + h) * Q_ATT_D + 32 * blk;
-        for (uint i = 0; i < 32; i++) out[i] = convert_half(d * (float)((__local const char *)lb)[2 + i]);
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    return;
-  }
-  if (g >= 2 * nkv * (Q_ATT_D / 32)) return;
-  bool is_v = g >= nkv * (Q_ATT_D / 32);
-  uint b = is_v ? g - nkv * (Q_ATT_D / 32) : g;  // block within the position's nkv heads
-  for (uint pos = get_group_id(1); pos < end; pos += get_num_groups(1)) {
-    __global const uchar *blk = (is_v ? vc : kc) +
-                                kv_cell(kv_page(pt, npp, pp->slot, pos), pos) * nkv * KV_HEAD_BYTES +
-                                (b / (Q_ATT_D / 32)) * KV_HEAD_BYTES + (b % (Q_ATT_D / 32)) * Q8_BLOCK;
-    float d = vload_half(0, (__global const half *)blk);
-    __global half *out = (is_v ? vh : kh) + ((ulong)pos * nkv) * Q_ATT_D + 32 * b;
-    for (uint i = 0; i < 32; i++) out[i] = convert_half(d * (float)((__global const char *)blk)[2 + i]);
-  }
+// Long runs attend to the whole prefix in fp16, kh and vh indexed by [position][nkv][256].
+// Short runs read the paged Q8_0 cache directly. Groups (1, any), 64 work-items.
+REQD_SG __kernel void p_kv16(__global const uchar *kc, __global const uchar *vc, __global const uint *pt, uint npp,
+                             uint nkv, __global const PromptPlan *pp, __global half *kh, __global half *vh,
+                             __global const uchar *hk, __global const uchar *hv) {
+  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];
+  qwen_kv16(kc, vc, pt, npp, nkv, pp, kh, vh, hk, hv, buf);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
