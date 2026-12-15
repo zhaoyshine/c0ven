@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include "prof/prof.h"
+
 namespace engine::ze {
 
 // Throws std::runtime_error naming the call and the result code.
@@ -43,6 +45,7 @@ struct Card {
   uint32_t copy_ordinal = UINT32_MAX;  // a copy-only group, if the card has one
   uint64_t timer_hz = 0;          // the global timestamp's ticks per second
   uint64_t timestamp_mask = 0;    // its valid bits
+  uint64_t kernel_ts_mask = 0;    // kernel timestamps' valid bits
   uint32_t shared_system = 0;     // sharedSystemAllocCapabilities: how the card reaches the host's own memory
   uint32_t device_id = 0;
   uint32_t ip_version = 0;        // ze_device_ip_version_ext_t: architecture << 22 | release << 14 | revision
@@ -228,6 +231,12 @@ class List {
   void label(std::string name) { label_ = std::move(name); }  // names the next launch in the trace instead
   const std::vector<std::string> &trace_names() const { return trace_names_; }
 
+  // Runtime profile (docs/PROFILING.md): a kernel-timestamp event per launch, the launches emitted after the fence.
+  // mode 1 emits one span per layer, 2 one per launch.
+  void enable_gpu_profile(uint32_t mode, size_t max_launches);
+  void profile_layer(uint32_t layer) { prof_layer_ = layer; }
+  void emit_prof(uint32_t part);
+
   void split();                       // regular lists: close the current part and start another on the same queue
   void close();                       // regular lists: end recording
   void execute();                     // regular lists: submit on the card's queue (does not wait)
@@ -257,6 +266,8 @@ class List {
   };
   std::atomic<std::thread::id> user_{};
 
+  ze_event_handle_t prof_event(size_t i);
+
   Runtime &rt_;
   uint32_t card_;
   uint32_t ordinal_;
@@ -272,6 +283,24 @@ class List {
   uint64_t *trace_ = nullptr;
   size_t trace_cap_ = 0;
   std::vector<std::string> trace_names_;
+
+  bool prof_ = false;
+  uint32_t prof_mode_ = 0;
+  uint32_t prof_layer_ = UINT32_MAX;
+  size_t prof_cap_ = 0;
+  uint64_t prof_kernel_mask_ = ~0ull;
+  std::vector<prof::GpuLaunch> prof_launches_;
+  std::vector<ze_event_handle_t> prof_events_;
+  std::vector<ze_event_pool_handle_t> prof_pools_;
+  std::vector<size_t> prof_part_begin_{0};
+  std::vector<uint64_t> prof_parent_, prof_trace_;
+  std::vector<uint32_t> prof_slot_, prof_plan_;
+  std::vector<bool> prof_emitted_;
+  std::vector<bool> prof_submitted_;
+  std::vector<uint64_t> prof_ns_;
+  uint64_t prof_prev_end_ns_ = 0, prof_prev_parent_ = 0, prof_prev_trace_ = 0;
+  uint32_t prof_prev_part_ = 0, prof_prev_slot_ = UINT32_MAX, prof_prev_plan_ = 0;
+  bool prof_has_prev_ = false;
   std::string label_;
 };
 

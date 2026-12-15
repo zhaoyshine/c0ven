@@ -55,6 +55,7 @@ uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const Confi
 
 std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const ConfirmedRun> runs,
                                              std::span<const DraftRequest> requests, ProposalSampler &sampler) {
+  PROF_SCOPE_ARGS("draft.dflash", kDraft, requests.size(), runs.size());
   std::vector<Proposal> result(requests.size());
   std::array<DfBlock, STEP_MAX_ROWS> blocks;
   std::array<uint32_t, STEP_MAX_ROWS> request;

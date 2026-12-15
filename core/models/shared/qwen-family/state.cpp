@@ -8,6 +8,7 @@
 #include <string>
 
 #include "model_impl.h"
+#include "prof/prof.h"
 
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/page_runs.h"
@@ -19,12 +20,14 @@ using namespace detail;
 uint64_t Model::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
 
 void Model::save_slot(uint32_t slot, uint8_t *dst) {
+  PROF_SCOPE_ARGS("io.state.save", kIo, slot, 0);
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   qwen_family::read_fixed_state(cards_, slot, dst);
 }
 
 void Model::load_slot(uint32_t slot, const uint8_t *src) {
+  PROF_SCOPE_ARGS("io.state.load", kIo, slot, 0);
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   qwen_family::write_fixed_state(cards_, slot, src);
@@ -34,6 +37,7 @@ void *Model::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
 void Model::free_pinned(void *p) { rt_->free(p); }
 
 void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
+  PROF_SCOPE_ARGS("io.page.table", kIo, slot, n);
   if (slot >= opt_.slots || first > npp_ || n > npp_ - first) throw std::runtime_error("pages out of the slot's table");
   for (uint32_t i = 0; i < n; i++)
     if (pages[i] >= kv_pages_ || pages[i] % page_classes_ != (first + i) % page_classes_)
@@ -49,6 +53,7 @@ void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint
 }
 
 void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
+  PROF_SCOPE_ARGS("io.page.copy", kIo, from, to);
   if (from >= kv_pages_ || to >= kv_pages_ || from % page_classes_ != to % page_classes_ || cells >= KV_PAGE_CELLS)
     throw std::runtime_error("copy between pages out of range");
   if (cells == 0 || from == to) return;
@@ -91,6 +96,7 @@ uint64_t Model::kv_page_bytes() const {
 }
 
 void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
+  PROF_SCOPE_ARGS("io.page.read", kIo, n, 0);
   for (uint32_t i = 0; i < n; i++)
     if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
   if (n == 0) return;
@@ -119,6 +125,7 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
 }
 
 void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
+  PROF_SCOPE_ARGS("io.page.write", kIo, n, 0);
   for (uint32_t i = 0; i < n; i++)
     if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
   if (n == 0) return;

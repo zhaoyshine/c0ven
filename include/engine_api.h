@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 26
+#define ENGINE_API_VERSION 27
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -310,6 +310,19 @@ typedef struct {
   uint64_t lookup_accepted;
 } engine_slot_stats;
 
+/* The profiler's totals since open (docs/PROFILING.md): the spans written, those its rings dropped (and so are
+ * missing from the file), the bytes written, and the file parts. The profile is always on. */
+typedef struct {
+  uint64_t spans;
+  uint64_t dropped;
+  uint64_t bytes;
+  uint64_t files;
+  uint32_t enabled;
+  uint32_t level;
+  uint32_t gpu;
+  uint32_t stacks;
+} engine_profile_stats;
+
 /* Loads the model and allocates everything. Blocks until ready. */
 ENGINE_API engine_status engine_open(const engine_config *config, engine_info *info, engine_ctx **out);
 
@@ -336,6 +349,10 @@ typedef struct {
  * it. Copies the pixels, which the engine thread gives the model with admit's reset. Before the slot's first plan, and
  * before restore; at most image_tokens_max tokens an image. */
 ENGINE_API engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_image *images, uint32_t n);
+
+/* Tags an admitted slot with the control plane's request id and arrival time (the steady clock), so the profile's
+ * request, plan and token spans name the request. 0 clears it. Does not change scheduling. */
+ENGINE_API engine_status engine_tag_request(engine_ctx *e, uint32_t slot, uint64_t request_id, uint64_t received_ns);
 
 /* Frees a slot. A slot named in a plan still queued is skipped. */
 ENGINE_API engine_status engine_release(engine_ctx *e, uint32_t slot);
@@ -393,6 +410,9 @@ ENGINE_API engine_status engine_read_timing(engine_ctx *e, engine_timing *buf, u
 
 /* Copies the counters into *out. Awake or asleep. */
 ENGINE_API engine_status engine_read_stats(engine_ctx *e, engine_stats *out);
+
+/* Copies the profiler's totals into *out; zeros when it is off. */
+ENGINE_API engine_status engine_read_profile(engine_ctx *e, engine_profile_stats *out);
 
 /* Copies an admitted slot's counters into *out; ENGINE_BAD_ARGUMENT for a slot not admitted. */
 ENGINE_API engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, engine_slot_stats *out);

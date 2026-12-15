@@ -388,6 +388,8 @@ class Scheduler:
                     ),
                     r.prompt,
                     r.images,
+                    trace_id=r.rid,
+                    received_ns=int(r.arrived * 1e9),
                 )
             except EngineError as exc:
                 self.state.release(seq.slot)

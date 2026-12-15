@@ -10,6 +10,7 @@
 #include <string>
 
 #include "models/qwen4exp/alchemist/pref.h"
+#include "prof/prof.h"
 #include "util/alchemist/spin_pool.h"
 
 namespace engine {
@@ -88,6 +89,7 @@ void Pool::work(int cpu) {
 }
 
 void Pool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
+  PROF_SCOPE_ARGS("cpu.pool", kCpuPool, n, (uint64_t)size());
   if (spin_) {
     spin_->run(n, f);
   } else {
