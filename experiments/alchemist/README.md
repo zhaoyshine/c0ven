@@ -83,6 +83,10 @@
 
 路径：`experiments/alchemist/decode-vec/`。文件名：`decode_vec.h`；`matvec_vec.cl`。方法或行数：`iq4_unpack`（第 114 行）的 `vload4`；`decode_unit`（第 150 行）里 Q8_0 的 `vload8`、Q4_0/Q5_0/Q5_1、Q3_K/Q5_K/Q6_K（各 `vload4`×2）、Q4_K 的 `vload8`、Q2_0/IQ3_XXS/IQ3_S 的 `vload2`、IQ2_S 的 `ld_u32`；`load_act`（第 510 行）的 `vload4`×2；`matvec_vec.cl` 的 `row_dot`（第 48 行）、`row_dot_g`（第 119 行）的 `if (t >= ntok) break;`。优化前行为：逐字段 `dec_u32`，MAXT 个 token 迭代全部展开、每个体判空。优化后行为：整块读、越过行数即退出，输出逐位相同（90 组 `memcmp == 0`）。优化前耗时：MAXT=1（一行步用的模块）Q4_K 3,072×2,560 14.340 µs、Q5_K 16.645、Q6_K 124,160×2,560 651.770、IQ4_XS 320×2,560 5.037、IQ4_NL 2,560×320 4.609、Q8_0 4.051；MAXT=8 的 dense Q4_K ntok 1/6 为 17.418/27.932 µs。优化后耗时：14.274（1.005x）、16.632（1.001x）、651.864（1.000x）、5.048（0.998x）、4.653（0.990x）、4.059（0.998x）：MAXT=1 下提前退出是死代码，这一档就是向量化读本身，等于无收益；MAXT=8 的 dense 快 1.19x/1.07x，但 head 在 ntok=6 慢 1.6%，一行步在接线前已是 MAXT=1 模块（与 break 版同级），加权 6 行步约省 0.16 ms、1 行步 0 ms，不抵 fork 一个头文件与 18 个模块的代价。本机双 A770 手动复测并确认：不接线。
 
+**df.blocks 退避跳过**
+
+路径：`experiments/alchemist/df-skip/`。文件名：`stop_trace.c`、`replay.py`。方法或行数：每 plan 读 `engine_stats` 差值，记逐轮 stop 与耗时；`replay.py` 重放 (trigger_streak, skip_steps)。优化前行为：每个请求都跑 5 层 block pass（中位 5.0 ms）加 lm_head。优化后行为：规格的触发条件“kStopP 且 0 草案”在 150 与 163 轮里一次都没出现，状态机不会置位；“accept 0 的轮”占 10.7%/19.6% 但下一轮再浪费的概率 0.000/0.125（基准 0.080/0.144），不聚集。优化前耗时：一轮 77.2 ms 出 3.33 token，加 5.0 ms draft pass 为 24.7 ms/token；普通步 33.3 ms 出 1 token，加一次 context pass 为 33.4。优化后耗时：规格策略 0 次触发、0 收益；其余信号 × (2,1)/(2,2)/(3,2)/(1,1) 的净得失在 ±1.6% 以内，多数为负。
+
 ## 正优化但是不bit for bit
 
 **hc_down ksplit 8 → 16**
@@ -141,10 +145,6 @@
 
 路径：main-alchemist 的 `core/models/qwen4exp/model.cpp` 与 `kernels/models/qwen4exp/CMakeLists.txt`（本分支无实验）。文件名：`model.cpp`。方法或行数：`q4_256` 用于 `gdn_recur`（第 1552 行，仅 `W == 1`）、`attn_split`（第 1595 行）、`router_group`（第 1620 行）；模块 `qwen4exp_256`/`_256_r8`。优化前行为：`q4`，默认 GRF。优化后行为：这三个入口用每线程 256 GRF 的模块。优化前耗时：未测。优化后耗时：未测；`layer-grf/` 只测了 `hc_up_mix_xmx`（1.00–1.01x）。
 
-**`df_attn` 每子组打分**
-
-路径：main-alchemist 的 `kernels/models/qwen4exp/dflash.cl`（本分支无实验）。文件名：`dflash.cl`。方法或行数：`df_attn`（第 162 行）；`for (i = sg; i < m; i += nsg)`，每子组算一个 cell，`intel_sub_group_block_read8` 读 kv，`sub_group_reduce_add` 归约。优化前行为：每个工作项算 `DF_PAIRS / 2` 个 cell 的分数，无子组归约。优化后行为：每子组一个 cell，子组内点积后归约。优化前耗时：未测。优化后耗时：未测。
-
 ## 已接线
 
 **热池自旋等待**
@@ -154,6 +154,10 @@
 **交换降频与交换池单线程**
 
 路径：`experiments/alchemist/cpu-swap-vram/`。文件名：`bench.py`、`start.sh`。方法或行数：`swap_cadence_due`（`core/models/qwen4exp/alchemist/swap_tuning.h:12`）的 `kSwapMinPlans` 16、`kSwapMaxPlans` 32；`swap_pool_`（`core/models/qwen4exp/swap.cpp:230`）1 个 worker。优化前行为：单写者每 4 个 plan 一轮，至多每 16 个；交换池 3 个 worker。优化后行为：每 16 个 plan 一轮，至多每 32 个；交换池 1 个 worker。优化前耗时：生产构建 512 token decode 45.41 tok/s（6 次，40.98–48.15）。优化后耗时：58.14 tok/s（6 次，53.00–61.96）；profiler 构建 `swap.round` 2.23 → 0.55 ms/步，交换轮数 386 → 103。
+
+**df_attn 子组块读**
+
+路径：`experiments/alchemist/df-attn-sg/`；生产 `kernels/models/qwen4exp/alchemist/df_attn_hpg.cl`。文件名：`df_attn_sg.cl`、`df_attn_hpg.cl`。方法或行数：`df_attn_hpg`（第 22 行），每 sub-group 一个 cell，`sg_read_f32_8` 一次读 128 个 float，4 路 FMA，4 对打包一次 `intel_sub_group_shuffle_xor` 归约；`core/models/qwen4exp/dflash.cpp:358` 的开关分支。优化前行为：每 work-item 一个 cell 的一半 pair，8 次 `vload16` 跨步读。优化后行为：cell 只读一次；`part` 与上游差 ≤9.5e-6，`df_merge` 之后 ≤6.0e-7；fork 自身两次运行 token 一致（与上游臂的文本因 fork 既有 BF16 舍入差异而不同，记录不断言）。优化前耗时：n=2048、块 1/2/6 行为 140.4/148.7/168.0 µs。优化后耗时：71.2/89.0/152.9 µs（1.97x/1.67x/1.10x）；8 行块（客户端把 draft_max 设到 7）0.96x，fork 默认 5 个草案是 6 行块。
 
 ## 已确认待实施
 
